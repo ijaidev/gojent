@@ -7,7 +7,8 @@
 //
 // The command is self-contained: it launches itself in server mode, connects
 // over stdio with an explicit environment allowlist, lists the server's tools,
-// calls the echo tool, and prints the mapped result.
+// calls the echo tool, prints the mapped result, and fetches a resource and a
+// prompt through the host APIs.
 package main
 
 import (
@@ -19,6 +20,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/ijaidev/gojent/core/llm"
 	"github.com/ijaidev/gojent/core/tool"
 	"github.com/ijaidev/gojent/mcp"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -92,6 +94,66 @@ func run() error {
 		return err
 	}
 	fmt.Printf("result: %s\n", result.Text())
+
+	if err := printContext(ctx, client); err != nil {
+		return err
+	}
+
+	afterContext, err := client.Tools()
+	if err != nil {
+		return err
+	}
+	fmt.Printf("tools after context fetch: %d\n", len(afterContext))
+	return nil
+}
+
+// printContext lists and reads resources, then gets a prompt. Resources and
+// prompts are host APIs; they never become model tools.
+func printContext(ctx context.Context, client *mcp.Client) error {
+	resources, err := client.Resources(ctx, "demo")
+	if err != nil {
+		return err
+	}
+	for _, resource := range resources {
+		fmt.Printf("resource %s: %s (%s)\n", resource.Name, resource.URI, resource.MIMEType)
+		contents, err := client.ReadResource(ctx, "demo", resource.URI)
+		if err != nil {
+			return err
+		}
+		for _, content := range contents {
+			switch part := content.Part.(type) {
+			case *llm.TextPart:
+				fmt.Printf("  text: %s\n", part.Text)
+			case *llm.FilePart:
+				fmt.Printf("  file: %s (%d bytes)\n", part.MIMEType, len(part.Data))
+			default:
+				fmt.Printf("  part: %s\n", content.Part.PartType())
+			}
+		}
+	}
+
+	templates, err := client.ResourceTemplates(ctx, "demo")
+	if err != nil {
+		return err
+	}
+	for _, template := range templates {
+		fmt.Printf("template %s: %s\n", template.Name, template.URITemplate)
+	}
+
+	prompts, err := client.Prompts(ctx, "demo")
+	if err != nil {
+		return err
+	}
+	for _, prompt := range prompts {
+		fmt.Printf("prompt %s: %s\n", prompt.Name, prompt.Description)
+	}
+	resolved, err := client.GetPrompt(ctx, "demo", "greet", map[string]string{"name": "Gojent"})
+	if err != nil {
+		return err
+	}
+	for _, message := range resolved.Messages {
+		fmt.Printf("  %s: %s\n", message.Role, message.Text())
+	}
 	return nil
 }
 
@@ -128,6 +190,46 @@ func serve() {
 		}
 		return &sdk.CallToolResult{
 			Content: []sdk.Content{&sdk.TextContent{Text: input.Text}},
+		}, nil
+	})
+
+	server.AddResource(&sdk.Resource{
+		URI:         "demo://greeting",
+		Name:        "greeting",
+		Description: "A greeting from the example server.",
+		MIMEType:    "text/plain",
+	}, func(_ context.Context, request *sdk.ReadResourceRequest) (*sdk.ReadResourceResult, error) {
+		return &sdk.ReadResourceResult{Contents: []*sdk.ResourceContents{{
+			URI:      request.Params.URI,
+			MIMEType: "text/plain",
+			Text:     "hello from a resource",
+		}}}, nil
+	})
+	server.AddResourceTemplate(&sdk.ResourceTemplate{
+		URITemplate: "demo://notes/{name}",
+		Name:        "note",
+		Description: "One named note.",
+		MIMEType:    "text/plain",
+	}, func(_ context.Context, request *sdk.ReadResourceRequest) (*sdk.ReadResourceResult, error) {
+		return &sdk.ReadResourceResult{Contents: []*sdk.ResourceContents{{
+			URI:      request.Params.URI,
+			MIMEType: "text/plain",
+			Text:     "note",
+		}}}, nil
+	})
+	server.AddPrompt(&sdk.Prompt{
+		Name:        "greet",
+		Description: "Greets one person.",
+		Arguments: []*sdk.PromptArgument{{
+			Name:     "name",
+			Required: true,
+		}},
+	}, func(_ context.Context, request *sdk.GetPromptRequest) (*sdk.GetPromptResult, error) {
+		return &sdk.GetPromptResult{
+			Messages: []*sdk.PromptMessage{{
+				Role:    "user",
+				Content: &sdk.TextContent{Text: "Hello, " + request.Params.Arguments["name"] + "!"},
+			}},
 		}, nil
 	})
 
