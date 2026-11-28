@@ -65,6 +65,9 @@ type ResourceContent struct {
 // The list is cached and refreshed when the server signals a resources list
 // change or after Reconnect.
 func (c *Client) Resources(ctx context.Context, server string) ([]Resource, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	srv, err := c.lookupServer(server)
 	if err != nil {
 		return nil, err
@@ -104,6 +107,9 @@ func (c *Client) Resources(ctx context.Context, server string) ([]Resource, erro
 // following pagination. The list is cached and refreshed when the server
 // signals a resources list change or after Reconnect.
 func (c *Client) ResourceTemplates(ctx context.Context, server string) ([]ResourceTemplate, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	srv, err := c.lookupServer(server)
 	if err != nil {
 		return nil, err

@@ -519,10 +519,11 @@ client := mcp.New(mcp.WithCatalogChangeHandler(func(change mcp.CatalogChange) {
 }))
 ```
 
-`client.Reconnect(ctx, "workspace")` replaces one server's session: it closes
-the old session before dialing, refreshes the tool catalog, and leaves every
-other server usable. `Close` closes each session, subprocess or HTTP stream,
-and notification stream.
+`client.Reconnect(ctx, "workspace")` replaces one server's session: it cancels
+and closes the old session before dialing, refreshes the tool catalog, and
+leaves every other server usable. Catalog callbacks run off the notification
+path, so they may call `Reconnect`. `Close` closes each session, subprocess or
+HTTP stream, and notification stream, then waits for in-flight callbacks.
 
 This release supports stdio and Streamable HTTP transports, rich tool results,
 elicitation, catalog refresh, explicit reconnect, and the resources and prompts

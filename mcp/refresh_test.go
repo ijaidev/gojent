@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -231,25 +232,139 @@ func TestFailedCatalogRefreshKeepsPreviousCatalog(t *testing.T) {
 	}
 }
 
-func TestCloseStopsCatalogNotifications(t *testing.T) {
+func TestReconnectCancelsBlockedCatalogRefresh(t *testing.T) {
+	var lists atomic.Int32
+	var blockOnce sync.Once
+	blocked := make(chan struct{})
+	oldSession := &fakeSession{}
+	oldSession.list = func(ctx context.Context) (*sdk.ListToolsResult, error) {
+		if lists.Add(1) == 1 {
+			return &sdk.ListToolsResult{Tools: []*sdk.Tool{{
+				Name:        "old",
+				InputSchema: map[string]any{"type": "object"},
+			}}}, nil
+		}
+		blockOnce.Do(func() { close(blocked) })
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	newSession := &fakeSession{tools: []*sdk.Tool{{
+		Name:        "fresh",
+		InputSchema: map[string]any{"type": "object"},
+	}}}
+
+	var dials atomic.Int32
+	client := newClient(func(context.Context, ServerConfig, notifications) (session, error) {
+		if dials.Add(1) == 1 {
+			return oldSession, nil
+		}
+		return newSession, nil
+	})
+	t.Cleanup(func() { _ = client.Close() })
+	connectServer(t, client, "test")
+
+	srv, err := client.lookupServer("test")
+	if err != nil {
+		t.Fatalf("lookup: %v", err)
+	}
+	refreshDone := make(chan error, 1)
+	go func() {
+		refreshDone <- client.refreshCatalogLocked(context.Background(), srv, CatalogTools)
+	}()
+	select {
+	case <-blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("catalog refresh did not start")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	reconnectDone := make(chan error, 1)
+	go func() { reconnectDone <- client.Reconnect(ctx, "test") }()
+
+	select {
+	case err := <-reconnectDone:
+		if err != nil {
+			t.Fatalf("reconnect: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Reconnect blocked behind an unresponsive catalog refresh")
+	}
+
+	select {
+	case err := <-refreshDone:
+		if err == nil {
+			t.Fatal("blocked refresh succeeded after cancellation")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocked refresh did not return")
+	}
+	if !oldSession.isClosed() {
+		t.Fatal("old session is not closed after reconnect")
+	}
+	if newSession.isClosed() {
+		t.Fatal("new session is closed after reconnect")
+	}
+	tools, err := client.Tools()
+	if err != nil {
+		t.Fatalf("tools: %v", err)
+	}
+	if got := toolNames(tools); !equalStrings(got, []string{"test_fresh"}) {
+		t.Fatalf("tools = %v, want [test_fresh]", got)
+	}
+}
+
+func TestCatalogChangeHandlerCanReconnect(t *testing.T) {
 	server := sdk.NewServer(&sdk.Implementation{Name: "test", Version: "1"}, nil)
 	addTextTool(server, "echo", "Echo text.", echoHandler)
 
-	changes := make(chan CatalogChange, 4)
-	client := newClient(
+	reconnected := make(chan error, 1)
+	var client *Client
+	client = newClient(
 		inMemoryDial(map[string]*sdk.Server{"test": server}),
-		WithCatalogChangeHandler(func(change CatalogChange) { changes <- change }),
+		WithCatalogChangeHandler(func(CatalogChange) {
+			reconnected <- client.Reconnect(context.Background(), "test")
+		}),
 	)
+	t.Cleanup(func() { _ = client.Close() })
 	connectServer(t, client, "test")
+
+	addTextTool(server, "fresh", "A newly added tool.", echoHandler)
+
+	select {
+	case err := <-reconnected:
+		if err != nil {
+			t.Fatalf("reconnect from catalog callback: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("catalog callback deadlocked in Reconnect")
+	}
+	tools, err := client.Tools()
+	if err != nil {
+		t.Fatalf("tools: %v", err)
+	}
+	if got := toolNames(tools); !equalStrings(got, []string{"test_echo", "test_fresh"}) {
+		t.Fatalf("tools = %v, want both tools", got)
+	}
+}
+
+func TestClosedClientDropsCatalogNotifications(t *testing.T) {
+	var calls atomic.Int32
+	client := New(WithCatalogChangeHandler(func(CatalogChange) { calls.Add(1) }))
+
+	client.notifyCatalogChange(CatalogChange{Server: "test", Kind: CatalogTools})
+	client.callbackWG.Wait()
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("callbacks before close = %d, want 1", got)
+	}
+
 	if err := client.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-
-	addTextTool(server, "after-close", "Added after close.", echoHandler)
-	select {
-	case change := <-changes:
-		t.Fatalf("catalog notification after close: %+v", change)
-	case <-time.After(100 * time.Millisecond):
+	client.notifyCatalogChange(CatalogChange{Server: "test", Kind: CatalogTools})
+	client.callbackWG.Wait()
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("callbacks after close = %d, want only the pre-close callback", got)
 	}
 }
 

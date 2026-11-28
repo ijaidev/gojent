@@ -240,11 +240,11 @@ type Option func(*Client)
 
 // WithCatalogChangeHandler registers the host callback invoked after a server
 // signals that its tools, resources, or prompts list changed and the client
-// refreshes the affected catalog. The callback runs synchronously on the
-// server's notification path and should return quickly. It may call Tools,
-// Resources, Prompts, and Reconnect, but it must not call Close. A running
+// refreshes the affected catalog. The callback runs in its own goroutine, off
+// the SDK notification path, so it may call Tools, Resources, Prompts, and
+// Reconnect; it must not call Close. Callbacks may run concurrently. A running
 // agent keeps the tool list it was built with; the host opts in by rebuilding
-// from the new catalog. Callbacks for different servers may run concurrently.
+// from the new catalog. Close waits for in-flight callbacks.
 func WithCatalogChangeHandler(handler func(CatalogChange)) Option {
 	return func(client *Client) {
 		client.onCatalogChange = handler
@@ -300,6 +300,7 @@ type Client struct {
 	setupCtx    context.Context
 	setupCancel context.CancelFunc
 	setupWG     sync.WaitGroup
+	callbackWG  sync.WaitGroup
 
 	closeOnce sync.Once
 	closeErr  error
@@ -647,17 +648,19 @@ func (c *Client) Close() error {
 				errs = append(errs, fmt.Errorf("mcp: close server %q: %w", srv.config.Name, err))
 			}
 		}
+		// Callbacks run off the notification path. Wait for any in flight so
+		// Close does not return while the host is still being notified.
+		c.callbackWG.Wait()
 		c.closeErr = errors.Join(errs...)
 	})
 	return c.closeErr
 }
 
-// Reconnect replaces one connected server's session with a new one. It closes
-// the old session before dialing, so at most one session exists at a time, and
-// refreshes the tool catalog from the new session. A failed reconnect leaves
-// the server without a session; a later Reconnect retries from the same
-// configuration. Resource and prompt caches are cleared so the next host call
-// reads them from the new session.
+// Reconnect replaces one connected server's session with a new one. It
+// detaches and cancels the old session before doing any work, closes it, then
+// dials the replacement, so at most one session exists at a time. A failed
+// reconnect leaves the server without a session or catalog; a later Reconnect
+// retries from the same configuration.
 func (c *Client) Reconnect(ctx context.Context, name string) error {
 	if c == nil {
 		return ErrClientClosed
@@ -689,18 +692,26 @@ func (c *Client) Reconnect(ctx context.Context, name string) error {
 		return err
 	}
 
-	// Detach the old session under the lifecycle lock, then close it with no
-	// adapter lock held. A notification handler blocked on lifecycle can then
-	// observe the missing session and return, so session Close can drain.
-	srv.lifecycle.Lock()
+	// Detach and cancel before touching lifecycle, which a catalog refresh can
+	// hold across a remote list call. The cancel releases that request, so an
+	// unresponsive server cannot block reconnect behind the refresh lock. While
+	// the session is detached, refreshes observe no session and return without
+	// touching the catalog.
 	srv.mu.Lock()
 	old := srv.session
 	cancelOld := srv.sessionCancel
 	srv.session = nil
 	srv.sessionCtx = nil
 	srv.sessionCancel = nil
+	srv.tools = nil
+	srv.instructions = ""
+	srv.resources = nil
+	srv.resourceTemplates = nil
+	srv.resourcesLoaded = false
+	srv.templatesLoaded = false
+	srv.prompts = nil
+	srv.promptsLoaded = false
 	srv.mu.Unlock()
-	srv.lifecycle.Unlock()
 	if cancelOld != nil {
 		cancelOld()
 	}
@@ -709,18 +720,52 @@ func (c *Client) Reconnect(ctx context.Context, name string) error {
 			return fmt.Errorf("mcp: reconnect %q: close old session: %w", name, err)
 		}
 	}
+	if err := connectCtx.Err(); err != nil {
+		return err
+	}
 
-	srv.lifecycle.Lock()
-	sess, err := c.dial(connectCtx, srv.config, c.notifications(srv))
+	// The session stays detached while dialing, so a notification refresh sees
+	// nil and returns; install the replacement and its catalog atomically.
+	dialCtx, dialCancel := withDeadline(connectCtx, srv.timeouts.Connect)
+	sess, err := c.dial(dialCtx, srv.config, c.notifications(srv))
+	switch {
+	case err == nil && sess == nil:
+		err = errors.New("mcp: dial returned no session")
+	case err == nil:
+		if ctxErr := dialCtx.Err(); errors.Is(ctxErr, context.DeadlineExceeded) {
+			err = ctxErr
+		} else if ctxErr := connectCtx.Err(); ctxErr != nil {
+			err = ctxErr
+		}
+	}
 	if err != nil {
-		srv.lifecycle.Unlock()
+		err = operationError("connect", err, connectCtx, dialCtx)
+	}
+	dialCancel()
+	if err != nil {
 		return fmt.Errorf("mcp: reconnect %q: %w", name, err)
 	}
-	tools, err := listTools(connectCtx, sess)
+
+	catalogCtx, catalogCancel := withDeadline(connectCtx, srv.timeouts.Catalog)
+	tools, err := listTools(catalogCtx, sess)
+	if err == nil {
+		if ctxErr := catalogCtx.Err(); errors.Is(ctxErr, context.DeadlineExceeded) {
+			err = ctxErr
+		} else if ctxErr := connectCtx.Err(); ctxErr != nil {
+			err = ctxErr
+		}
+	}
 	if err != nil {
-		srv.lifecycle.Unlock()
+		err = operationError("list tools", err, connectCtx, catalogCtx)
+	}
+	catalogCancel()
+	if err != nil {
 		_ = sess.Close()
 		return fmt.Errorf("mcp: reconnect %q: %w", name, err)
+	}
+	if err := connectCtx.Err(); err != nil {
+		_ = sess.Close()
+		return err
 	}
 
 	instructions := ""
@@ -735,14 +780,7 @@ func (c *Client) Reconnect(ctx context.Context, name string) error {
 	srv.sessionCancel = sessionCancel
 	srv.tools = tools
 	srv.instructions = instructions
-	srv.resourcesLoaded = false
-	srv.resources = nil
-	srv.resourceTemplates = nil
-	srv.templatesLoaded = false
-	srv.promptsLoaded = false
-	srv.prompts = nil
 	srv.mu.Unlock()
-	srv.lifecycle.Unlock()
 	return nil
 }
 
@@ -821,17 +859,31 @@ func (c *Client) refreshCatalog(ctx context.Context, srv *server, kind CatalogKi
 	if errors.Is(change.Err, errRefreshObsolete) {
 		return
 	}
+	c.notifyCatalogChange(change)
+}
 
-	if c.onCatalogChange == nil {
+// notifyCatalogChange hands a catalog change to the host off the SDK
+// notification path. Running the callback in its own goroutine lets a host
+// call Reconnect from the callback without blocking the session close that
+// reconnect performs. Close waits for in-flight callbacks and drops new ones.
+func (c *Client) notifyCatalogChange(change CatalogChange) {
+	handler := c.onCatalogChange
+	if handler == nil {
 		return
 	}
-	c.mu.RLock()
-	closed := c.closed
-	c.mu.RUnlock()
-	if closed {
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
 		return
 	}
-	c.onCatalogChange(change)
+	c.callbackWG.Add(1)
+	c.mu.Unlock()
+
+	go func() {
+		defer c.callbackWG.Done()
+		handler(change)
+	}()
 }
 
 func (c *Client) refreshCatalogLocked(ctx context.Context, srv *server, kind CatalogKind) error {

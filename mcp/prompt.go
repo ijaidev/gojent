@@ -54,6 +54,9 @@ type PromptResult struct {
 // list is cached and refreshed when the server signals a prompts list change or
 // after Reconnect.
 func (c *Client) Prompts(ctx context.Context, server string) ([]Prompt, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	srv, err := c.lookupServer(server)
 	if err != nil {
 		return nil, err
