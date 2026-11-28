@@ -446,7 +446,8 @@ prompt, err := client.GetPrompt(ctx, "workspace", prompts[0].Name,
 if err != nil {
 	return err
 }
-// prompt.Messages are llm.Message values; pass them to agent.GenerateMessages.
+// prompt.Messages are llm.Message values; pass them to
+// (*agent.Agent).GenerateMessages.
 ```
 
 `Env` is the complete child environment allowlist; the child also receives a
