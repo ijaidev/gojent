@@ -7,7 +7,8 @@
 //
 // The command is self-contained: it launches itself in server mode, connects
 // over stdio with an explicit environment allowlist, lists the server's tools,
-// calls the echo tool, and prints the mapped result.
+// calls the echo tool, then calls a tool that returns an image and a large text
+// result and prints the mapped parts and truncation marker.
 package main
 
 import (
@@ -17,8 +18,10 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 	"time"
 
+	"github.com/ijaidev/gojent/core/llm"
 	"github.com/ijaidev/gojent/core/tool"
 	"github.com/ijaidev/gojent/mcp"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -51,9 +54,10 @@ func run() error {
 	}()
 
 	statuses, err := client.Connect(ctx, []mcp.ServerConfig{{
-		Name:    "demo",
-		Command: executable,
-		Env:     []string{"GOJENT_MCP_EXAMPLE_SERVER=1"},
+		Name:           "demo",
+		Command:        executable,
+		Env:            []string{"GOJENT_MCP_EXAMPLE_SERVER=1"},
+		MaxResultBytes: 512,
 	}})
 	if err != nil {
 		return err
@@ -92,6 +96,31 @@ func run() error {
 		return err
 	}
 	fmt.Printf("result: %s\n", result.Text())
+
+	mixed := findTool(tools, "demo_mixed")
+	if mixed == nil {
+		return errors.New("the demo server did not expose demo_mixed")
+	}
+	fmt.Printf("calling %s...\n", mixed.Spec().Name)
+	result, err = mixed.Execute(ctx, tool.Call{
+		ID:        "example-mixed",
+		Name:      mixed.Spec().Name,
+		Arguments: json.RawMessage(`{}`),
+	})
+	if err != nil {
+		return err
+	}
+	for _, part := range result.Content {
+		switch part := part.(type) {
+		case *llm.TextPart:
+			fmt.Printf("text part: %d bytes\n", len(part.Text))
+			if strings.Contains(part.Text, mcp.TruncationMarker) {
+				fmt.Println("truncation marker present")
+			}
+		case *llm.FilePart:
+			fmt.Printf("file part: %s (%d bytes)\n", part.MIMEType, len(part.Data))
+		}
+	}
 	return nil
 }
 
@@ -128,6 +157,18 @@ func serve() {
 		}
 		return &sdk.CallToolResult{
 			Content: []sdk.Content{&sdk.TextContent{Text: input.Text}},
+		}, nil
+	})
+	server.AddTool(&sdk.Tool{
+		Name:        "mixed",
+		Description: "Returns an image followed by a large text payload.",
+		InputSchema: map[string]any{"type": "object"},
+	}, func(context.Context, *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+		return &sdk.CallToolResult{
+			Content: []sdk.Content{
+				&sdk.ImageContent{Data: []byte{0x89, 'P', 'N', 'G'}, MIMEType: "image/png"},
+				&sdk.TextContent{Text: strings.Repeat("m", 2048)},
+			},
 		}, nil
 	})
 

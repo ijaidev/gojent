@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ijaidev/gojent/core/llm"
 	"github.com/ijaidev/gojent/core/tool"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -105,21 +106,28 @@ func TestToolErrorResult(t *testing.T) {
 	}
 }
 
-func TestUnsupportedContentIsExplicit(t *testing.T) {
+func TestExecuteMapsRichContentAndBoundsIt(t *testing.T) {
 	server := sdk.NewServer(&sdk.Implementation{Name: "test", Version: "1"}, nil)
 	server.AddTool(&sdk.Tool{
-		Name:        "image",
-		Description: "Returns an image.",
+		Name:        "mixed",
+		Description: "Returns an image and a large text.",
 		InputSchema: map[string]any{"type": "object"},
 	}, func(context.Context, *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
 		return &sdk.CallToolResult{
-			Content: []sdk.Content{&sdk.ImageContent{Data: []byte{1, 2, 3}, MIMEType: "image/png"}},
+			Content: []sdk.Content{
+				&sdk.ImageContent{Data: []byte{0x89, 'P', 'N', 'G'}, MIMEType: "image/png"},
+				&sdk.TextContent{Text: strings.Repeat("m", 64)},
+			},
 		}, nil
 	})
 
 	client := newClient(inMemoryDial(map[string]*sdk.Server{"test": server}))
 	t.Cleanup(func() { _ = client.Close() })
-	if _, err := client.Connect(context.Background(), []ServerConfig{{Name: "test", Command: "unused"}}); err != nil {
+	if _, err := client.Connect(context.Background(), []ServerConfig{{
+		Name:           "test",
+		Command:        "unused",
+		MaxResultBytes: 16,
+	}}); err != nil {
 		t.Fatalf("connect: %v", err)
 	}
 	tools, err := client.Tools()
@@ -127,13 +135,25 @@ func TestUnsupportedContentIsExplicit(t *testing.T) {
 		t.Fatalf("tools: %v", err)
 	}
 
-	_, err = findTool(t, tools, "test_image").Execute(context.Background(), tool.Call{
+	result, err := findTool(t, tools, "test_mixed").Execute(context.Background(), tool.Call{
 		ID:        "call-1",
-		Name:      "test_image",
+		Name:      "test_mixed",
 		Arguments: json.RawMessage(`{}`),
 	})
-	if !errors.Is(err, ErrUnsupportedContent) {
-		t.Fatalf("error = %v, want ErrUnsupportedContent", err)
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	var file *llm.FilePart
+	for _, part := range result.Content {
+		if candidate, ok := part.(*llm.FilePart); ok {
+			file = candidate
+		}
+	}
+	if file == nil || file.MIMEType != "image/png" {
+		t.Fatalf("result has no image file part: %v", result.Content)
+	}
+	if got := result.Text(); !strings.Contains(got, TruncationMarker) {
+		t.Fatalf("result = %q, want a truncation marker", got)
 	}
 }
 
@@ -333,6 +353,9 @@ func TestConnectValidation(t *testing.T) {
 	}
 	if _, err := client.Connect(context.Background(), []ServerConfig{{Name: "a", Command: "unused", Env: []string{"NO_EQUALS"}}}); err == nil {
 		t.Fatal("invalid env succeeded")
+	}
+	if _, err := client.Connect(context.Background(), []ServerConfig{{Name: "a", Command: "unused", MaxResultBytes: -1}}); err == nil {
+		t.Fatal("negative result limit succeeded")
 	}
 	if _, err := client.Connect(context.Background(), []ServerConfig{
 		{Name: "a", Command: "unused"},
