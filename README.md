@@ -415,6 +415,41 @@ if err != nil {
 // mcpTools are tool.Tool values; pass them to agent.Config.Tools.
 ```
 
+Resources and prompts are host APIs, not model tools. Lists follow pagination,
+resource reads map text and binary content to `llm.TextPart` and `llm.FilePart`
+values, and prompt gets return ordinary `llm.Message` values for injection into
+a run:
+
+```go
+resources, err := client.Resources(ctx, "workspace")
+if err != nil {
+	return err
+}
+contents, err := client.ReadResource(ctx, "workspace", resources[0].URI)
+if err != nil {
+	return err
+}
+// contents[*].Part is an llm.TextPart or llm.FilePart.
+
+templates, err := client.ResourceTemplates(ctx, "workspace")
+if err != nil {
+	return err
+}
+_ = templates
+
+prompts, err := client.Prompts(ctx, "workspace")
+if err != nil {
+	return err
+}
+prompt, err := client.GetPrompt(ctx, "workspace", prompts[0].Name,
+	map[string]string{"topic": "Go"})
+if err != nil {
+	return err
+}
+// prompt.Messages are llm.Message values; pass them to
+// (*agent.Agent).GenerateMessages.
+```
+
 `Env` is the complete child environment allowlist; the child also receives a
 small platform minimum and no other host variables. Tools are named
 `<server>_<tool>` with ASCII normalization, and a name collision is an error
@@ -428,9 +463,9 @@ initialization. Gojent never adds it to an agent's system prompt, so the host
 decides how to present it. MCP tool annotations become advisory Gojent
 annotations; the existing policy and approver remain the final gate, and a hint
 never approves a call. MCP servers validate their own input schemas; the
-adapter does not apply Gojent's schema subset to them. This first release
-supports stdio servers and text tool results; Streamable HTTP, resources,
-prompts, elicitation, and rich content follow.
+adapter does not apply Gojent's schema subset to them. This release supports
+stdio servers, text tool results, and the resources and prompts host APIs;
+Streamable HTTP, elicitation, and rich tool results follow.
 
 ## Streaming
 

@@ -7,6 +7,10 @@
 // server instructions are exposed separately. Gojent's policy and approver
 // remain the final gate for every call.
 //
+// Resources and prompts stay host APIs: Resources, ResourceTemplates,
+// ReadResource, Prompts, and GetPrompt return Gojent parts and messages that
+// the host may inject into a run. They never enter the model's tool list.
+//
 // The adapter only connects to servers; it never serves MCP.
 package mcp
 
@@ -101,6 +105,11 @@ type ServerInstructions struct {
 type session interface {
 	ListTools(context.Context, *sdk.ListToolsParams) (*sdk.ListToolsResult, error)
 	CallTool(context.Context, *sdk.CallToolParams) (*sdk.CallToolResult, error)
+	ListResources(context.Context, *sdk.ListResourcesParams) (*sdk.ListResourcesResult, error)
+	ListResourceTemplates(context.Context, *sdk.ListResourceTemplatesParams) (*sdk.ListResourceTemplatesResult, error)
+	ReadResource(context.Context, *sdk.ReadResourceParams) (*sdk.ReadResourceResult, error)
+	ListPrompts(context.Context, *sdk.ListPromptsParams) (*sdk.ListPromptsResult, error)
+	GetPrompt(context.Context, *sdk.GetPromptParams) (*sdk.GetPromptResult, error)
 	InitializeResult() *sdk.InitializeResult
 	Close() error
 }
@@ -401,26 +410,38 @@ func dialStdio(ctx context.Context, config ServerConfig) (session, error) {
 }
 
 func listTools(ctx context.Context, sess session) ([]*sdk.Tool, error) {
-	var tools []*sdk.Tool
+	return listAll(ctx, "tools", func(ctx context.Context, cursor string) ([]*sdk.Tool, string, error) {
+		result, err := sess.ListTools(ctx, &sdk.ListToolsParams{Cursor: cursor})
+		if err != nil {
+			return nil, "", err
+		}
+		return result.Tools, result.NextCursor, nil
+	})
+}
+
+// listAll follows a paginated catalog to a complete list. A server that
+// repeats a cursor is reported rather than looping forever.
+func listAll[T any](ctx context.Context, kind string, fetch func(context.Context, string) ([]T, string, error)) ([]T, error) {
+	var items []T
 	seen := make(map[string]struct{})
 	cursor := ""
 	for {
-		result, err := sess.ListTools(ctx, &sdk.ListToolsParams{Cursor: cursor})
+		page, next, err := fetch(ctx, cursor)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, fmt.Errorf("mcp: list tools: %w", ctxErr)
+				return nil, fmt.Errorf("mcp: list %s: %w", kind, ctxErr)
 			}
-			return nil, fmt.Errorf("mcp: list tools: %w", err)
+			return nil, fmt.Errorf("mcp: list %s: %w", kind, err)
 		}
-		tools = append(tools, result.Tools...)
-		if result.NextCursor == "" {
-			return tools, nil
+		items = append(items, page...)
+		if next == "" {
+			return items, nil
 		}
-		if _, duplicate := seen[result.NextCursor]; duplicate {
-			return nil, fmt.Errorf("mcp: list tools: server repeated cursor %q", result.NextCursor)
+		if _, duplicate := seen[next]; duplicate {
+			return nil, fmt.Errorf("mcp: list %s: server repeated cursor %q", kind, next)
 		}
-		seen[result.NextCursor] = struct{}{}
-		cursor = result.NextCursor
+		seen[next] = struct{}{}
+		cursor = next
 	}
 }
 
