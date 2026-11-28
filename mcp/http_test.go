@@ -585,6 +585,84 @@ func TestHTTPRefusesSchemeDowngradeRedirect(t *testing.T) {
 	}
 }
 
+func TestHTTPRefusesRemotePlainHTTPRedirect(t *testing.T) {
+	const payload = `{"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"secret":"caller data"}}}`
+	for _, test := range []struct {
+		name   string
+		status int
+	}{
+		{name: "307", status: http.StatusTemporaryRedirect},
+		{name: "308", status: http.StatusPermanentRedirect},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			recorder := &bodyRedirectRecorder{
+				status:   test.status,
+				redirect: "http://remote.example/mcp",
+			}
+			client := httpClient(ServerConfig{
+				Name:       "loopback",
+				URL:        "http://127.0.0.1:9000/mcp",
+				Headers:    map[string]string{"X-API-Key": "static-key"},
+				HTTPClient: &http.Client{Transport: recorder},
+				Auth:       &rotatingAuth{token: "secret-token", next: "secret-token"},
+			})
+
+			_, err := client.Post("http://127.0.0.1:9000/mcp", "application/json", strings.NewReader(payload))
+			if !errors.Is(err, errInsecureTarget) {
+				t.Fatalf("error = %v, want errInsecureTarget", err)
+			}
+			if len(recorder.requests) != 1 {
+				t.Fatalf("requests = %d, want only the loopback request", len(recorder.requests))
+			}
+			request := recorder.requests[0]
+			if request.host != "127.0.0.1:9000" {
+				t.Fatalf("initial host = %q, want 127.0.0.1:9000", request.host)
+			}
+			if request.body != payload {
+				t.Fatalf("initial body = %q, want the tool-call payload", request.body)
+			}
+		})
+	}
+}
+
+func TestHTTPAllowsLoopbackPlainHTTPRedirect(t *testing.T) {
+	const payload = `{"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"secret":"caller data"}}}`
+	recorder := &bodyRedirectRecorder{
+		status:   http.StatusTemporaryRedirect,
+		redirect: "http://localhost:9001/mcp",
+	}
+	client := httpClient(ServerConfig{
+		Name:       "loopback",
+		URL:        "http://127.0.0.1:9000/mcp",
+		Headers:    map[string]string{"X-API-Key": "static-key"},
+		HTTPClient: &http.Client{Transport: recorder},
+		Auth:       &rotatingAuth{token: "secret-token", next: "secret-token"},
+	})
+
+	response, err := client.Post("http://127.0.0.1:9000/mcp", "application/json", strings.NewReader(payload))
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	_ = response.Body.Close()
+
+	if len(recorder.requests) != 2 {
+		t.Fatalf("requests = %d, want 2", len(recorder.requests))
+	}
+	first, second := recorder.requests[0], recorder.requests[1]
+	if first.body != payload || second.body != payload {
+		t.Fatalf("bodies = %q, %q, want the payload on both", first.body, second.body)
+	}
+	if second.host != "localhost:9001" {
+		t.Fatalf("redirect host = %q, want localhost:9001", second.host)
+	}
+	if first.authorization != "Bearer secret-token" || first.apiKey != "static-key" {
+		t.Fatalf("origin credentials = %q, %q, want the configured values", first.authorization, first.apiKey)
+	}
+	if second.authorization != "" || second.apiKey != "" {
+		t.Fatalf("redirect credentials = %q, %q, want none", second.authorization, second.apiKey)
+	}
+}
+
 func TestWhitespaceURLSelectsStdio(t *testing.T) {
 	client := New()
 	t.Cleanup(func() { _ = client.Close() })
@@ -758,6 +836,46 @@ func (r *redirectRecorder) RoundTrip(req *http.Request) (*http.Response, error) 
 	return &http.Response{
 		StatusCode: http.StatusOK,
 		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader("")),
+		Request:    req,
+	}, nil
+}
+
+type bodyRedirectRecorder struct {
+	status   int
+	redirect string
+	requests []recordedRequest
+}
+
+type recordedRequest struct {
+	host          string
+	body          string
+	authorization string
+	apiKey        string
+}
+
+func (r *bodyRedirectRecorder) RoundTrip(req *http.Request) (*http.Response, error) {
+	var body []byte
+	if req.Body != nil {
+		body, _ = io.ReadAll(req.Body)
+		_ = req.Body.Close()
+	}
+	r.requests = append(r.requests, recordedRequest{
+		host:          req.URL.Host,
+		body:          string(body),
+		authorization: req.Header.Get("Authorization"),
+		apiKey:        req.Header.Get("X-API-Key"),
+	})
+
+	status := http.StatusOK
+	header := make(http.Header)
+	if len(r.requests) == 1 {
+		status = r.status
+		header.Set("Location", r.redirect)
+	}
+	return &http.Response{
+		StatusCode: status,
+		Header:     header,
 		Body:       io.NopCloser(strings.NewReader("")),
 		Request:    req,
 	}, nil

@@ -43,6 +43,11 @@ var (
 	// scheme. Credentials are never applied across a scheme change, and an
 	// HTTPS-to-HTTP downgrade is refused before the request is sent.
 	errRedirectScheme = errors.New("refused a request with a different url scheme")
+
+	// errInsecureTarget reports a plain-HTTP request to a host that is not
+	// loopback. The body is never forwarded to an unconfigured remote host in
+	// cleartext.
+	errInsecureTarget = errors.New("refused a plain-http request to a non-loopback host")
 )
 
 // AuthRequiredError reports a server that requires authentication. Its text
@@ -155,6 +160,12 @@ func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// headers there; do not put them back, and do not hand a foreign host's
 	// challenge to this server's hook.
 	if !t.sameHost(req.URL) {
+		// A cross-host redirect replays the method and body. Refuse to send
+		// that body to an unconfigured plain-HTTP host; loopback targets stay
+		// available for local redirects.
+		if strings.EqualFold(req.URL.Scheme, "http") && !isLoopbackHost(req.URL.Hostname()) {
+			return nil, fmt.Errorf("mcp: server %q: %w", t.server, errInsecureTarget)
+		}
 		return t.next.RoundTrip(req)
 	}
 

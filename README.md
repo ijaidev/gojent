@@ -465,11 +465,12 @@ statuses, err := client.Connect(ctx, []mcp.ServerConfig{{
 Plain HTTP is accepted only for loopback hosts. The default client keeps Go's
 redirect policy; a custom `HTTPClient` is responsible for its own redirect and
 SSRF policy. Static headers and credentials are not forwarded to a different
-host after a redirect, and a scheme change is refused before anything is sent.
-`AuthHook.Apply` installs credentials on every request, and
-`AuthHook.Challenge` handles a 401 or 403 and may retry once. Hooks own token
-refresh and storage; the adapter never logs or returns header values. A server
-that requires credentials it cannot obtain reports `mcp.StatusAuthRequired`.
+host after a redirect, a scheme change is refused, and a cross-host redirect to
+plain HTTP is refused before the body is sent. `AuthHook.Apply` installs
+credentials on every request, and `AuthHook.Challenge` handles a 401 or 403 and
+may retry once. Hooks own token refresh and storage; the adapter never logs or
+returns header values. A server that requires credentials it cannot obtain
+reports `mcp.StatusAuthRequired`.
 
 `Env` is the complete child environment allowlist for stdio servers; the child
 also receives a small platform minimum and no other host variables. Tools are
