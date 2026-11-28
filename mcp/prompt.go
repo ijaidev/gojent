@@ -96,8 +96,8 @@ func (c *Client) Prompts(ctx context.Context, server string) ([]Prompt, error) {
 }
 
 // GetPrompt resolves one prompt with the given arguments. The server resolves
-// argument templating; every message maps to a Gojent message and content is
-// never dropped silently.
+// argument templating; every message maps to a Gojent message, content is never
+// dropped silently, and empty content is reported as ErrEmptyContent.
 func (c *Client) GetPrompt(ctx context.Context, server, name string, arguments map[string]string) (*PromptResult, error) {
 	if strings.TrimSpace(name) == "" {
 		return nil, errors.New("mcp: get prompt: name is required")
@@ -178,6 +178,9 @@ func mapPromptContent(content sdk.Content) ([]llm.Part, error) {
 		if item == nil {
 			return nil, errors.New("prompt content is nil text")
 		}
+		if item.Text == "" {
+			return nil, fmt.Errorf("%w: prompt text is empty", ErrEmptyContent)
+		}
 		return []llm.Part{llm.NewTextPart(item.Text)}, nil
 	case *sdk.ImageContent:
 		if item == nil {
@@ -185,6 +188,9 @@ func mapPromptContent(content sdk.Content) ([]llm.Part, error) {
 		}
 		if strings.TrimSpace(item.MIMEType) == "" {
 			return nil, fmt.Errorf("%w: image content has no MIME type", ErrUnsupportedContent)
+		}
+		if len(item.Data) == 0 {
+			return nil, fmt.Errorf("%w: image content has no data", ErrEmptyContent)
 		}
 		return []llm.Part{llm.FileFromBytes(append([]byte(nil), item.Data...), item.MIMEType)}, nil
 	case *sdk.AudioContent:
@@ -194,6 +200,9 @@ func mapPromptContent(content sdk.Content) ([]llm.Part, error) {
 		if strings.TrimSpace(item.MIMEType) == "" {
 			return nil, fmt.Errorf("%w: audio content has no MIME type", ErrUnsupportedContent)
 		}
+		if len(item.Data) == 0 {
+			return nil, fmt.Errorf("%w: audio content has no data", ErrEmptyContent)
+		}
 		return []llm.Part{llm.FileFromBytes(append([]byte(nil), item.Data...), item.MIMEType)}, nil
 	case *sdk.EmbeddedResource:
 		if item == nil {
@@ -201,14 +210,18 @@ func mapPromptContent(content sdk.Content) ([]llm.Part, error) {
 		}
 		mapped, err := mapResourceContent(item.Resource)
 		if err != nil {
-			return nil, fmt.Errorf("%w: embedded resource: %w", ErrUnsupportedContent, err)
+			return nil, fmt.Errorf("embedded resource: %w", err)
 		}
 		return []llm.Part{mapped.Part}, nil
 	case *sdk.ResourceLink:
 		if item == nil {
 			return nil, errors.New("prompt content is nil resource link")
 		}
-		return []llm.Part{llm.NewTextPart(resourceLinkText(item))}, nil
+		text := resourceLinkText(item)
+		if text == "" {
+			return nil, fmt.Errorf("%w: prompt resource link is empty", ErrEmptyContent)
+		}
+		return []llm.Part{llm.NewTextPart(text)}, nil
 	default:
 		return nil, fmt.Errorf("%w: prompt content %T", ErrUnsupportedContent, content)
 	}

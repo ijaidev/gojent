@@ -45,8 +45,13 @@ type ResourceTemplate struct {
 	MIMEType string
 }
 
+// ErrEmptyContent reports MCP content with no payload. Empty content cannot be
+// represented as a valid Gojent part, so it is an explicit error instead.
+var ErrEmptyContent = errors.New("mcp: empty content")
+
 // ResourceContent is one body returned by ReadResource. Text content maps to a
-// text part and binary content maps to a file part with a MIME type.
+// text part and binary content maps to a file part with a MIME type. Empty
+// content is an error rather than an invalid part.
 type ResourceContent struct {
 	// URI identifies the resource this content belongs to.
 	URI string
@@ -127,7 +132,8 @@ func (c *Client) ResourceTemplates(ctx context.Context, server string) ([]Resour
 }
 
 // ReadResource reads one resource from a server. Every returned content maps to
-// a text part or a file part with a MIME type; content is never dropped.
+// a text part or a file part with a MIME type; content is never dropped, and
+// empty payloads are reported as ErrEmptyContent.
 func (c *Client) ReadResource(ctx context.Context, server, uri string) ([]ResourceContent, error) {
 	if strings.TrimSpace(uri) == "" {
 		return nil, errors.New("mcp: read resource: uri is required")
@@ -163,12 +169,18 @@ func mapResourceContent(item *sdk.ResourceContents) (ResourceContent, error) {
 		return ResourceContent{}, errors.New("server returned nil content")
 	}
 	content := ResourceContent{URI: item.URI, MIMEType: item.MIMEType}
-	if len(item.Blob) > 0 {
+	if item.Blob != nil {
+		if len(item.Blob) == 0 {
+			return ResourceContent{}, fmt.Errorf("%w: resource %q has an empty binary payload", ErrEmptyContent, item.URI)
+		}
 		if content.MIMEType == "" {
 			content.MIMEType = "application/octet-stream"
 		}
 		content.Part = llm.FileFromBytes(append([]byte(nil), item.Blob...), content.MIMEType)
 		return content, nil
+	}
+	if item.Text == "" {
+		return ResourceContent{}, fmt.Errorf("%w: resource %q has empty text", ErrEmptyContent, item.URI)
 	}
 	content.Part = llm.NewTextPart(item.Text)
 	return content, nil

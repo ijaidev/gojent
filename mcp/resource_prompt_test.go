@@ -158,6 +158,69 @@ func TestUnsupportedPromptContentIsExplicit(t *testing.T) {
 	}
 }
 
+func TestEmptyResourceContentIsExplicit(t *testing.T) {
+	tests := []struct {
+		name    string
+		content *sdk.ResourceContents
+	}{
+		{name: "empty text", content: &sdk.ResourceContents{URI: "test://empty", MIMEType: "text/plain"}},
+		{name: "empty blob", content: &sdk.ResourceContents{URI: "test://empty", MIMEType: "image/png", Blob: []byte{}}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := mapResourceContent(test.content)
+			if !errors.Is(err, ErrEmptyContent) {
+				t.Fatalf("error = %v, want ErrEmptyContent", err)
+			}
+		})
+	}
+}
+
+func TestEmptyPromptContentIsExplicit(t *testing.T) {
+	tests := []struct {
+		name    string
+		content sdk.Content
+	}{
+		{name: "empty text", content: &sdk.TextContent{Text: ""}},
+		{name: "empty image", content: &sdk.ImageContent{Data: []byte{}, MIMEType: "image/png"}},
+		{name: "empty audio", content: &sdk.AudioContent{Data: []byte{}, MIMEType: "audio/wav"}},
+		{name: "empty embedded resource", content: &sdk.EmbeddedResource{Resource: &sdk.ResourceContents{URI: "test://empty"}}},
+		{name: "empty link", content: &sdk.ResourceLink{}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := mapPromptContent(test.content)
+			if !errors.Is(err, ErrEmptyContent) {
+				t.Fatalf("error = %v, want ErrEmptyContent", err)
+			}
+		})
+	}
+}
+
+func TestEmptyContentThroughClientIsExplicit(t *testing.T) {
+	server := sdk.NewServer(&sdk.Implementation{Name: "empty-test", Version: "1"}, nil)
+	server.AddResource(&sdk.Resource{URI: "test://empty", Name: "empty"}, func(_ context.Context, request *sdk.ReadResourceRequest) (*sdk.ReadResourceResult, error) {
+		return &sdk.ReadResourceResult{Contents: []*sdk.ResourceContents{{
+			URI:  request.Params.URI,
+			Text: "",
+		}}}, nil
+	})
+	server.AddPrompt(&sdk.Prompt{Name: "empty"}, func(context.Context, *sdk.GetPromptRequest) (*sdk.GetPromptResult, error) {
+		return &sdk.GetPromptResult{Messages: []*sdk.PromptMessage{{
+			Role:    "user",
+			Content: &sdk.TextContent{Text: ""},
+		}}}, nil
+	})
+
+	client := connectContextServer(t, server)
+	if _, err := client.ReadResource(context.Background(), "ctx", "test://empty"); !errors.Is(err, ErrEmptyContent) {
+		t.Fatalf("read error = %v, want ErrEmptyContent", err)
+	}
+	if _, err := client.GetPrompt(context.Background(), "ctx", "empty", nil); !errors.Is(err, ErrEmptyContent) {
+		t.Fatalf("prompt error = %v, want ErrEmptyContent", err)
+	}
+}
+
 func TestResourcesAndPromptsAddNoTools(t *testing.T) {
 	server := newContextServer()
 	client := connectContextServer(t, server)
