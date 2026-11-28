@@ -5,7 +5,8 @@
 // tools that implement github.com/ijaidev/gojent/core/tool. Per-server allow
 // and deny lists filter the catalog before naming and collision checks, and
 // server instructions are exposed separately. Gojent's policy and approver
-// remain the final gate for every call.
+// remain the final gate for every call. A tool call that needs host input
+// uses multi-round-trip elicitation and an optional ElicitationHandler.
 //
 // Resources and prompts stay host APIs: Resources, ResourceTemplates,
 // ReadResource, Prompts, and GetPrompt return Gojent parts and messages that
@@ -121,6 +122,9 @@ type server struct {
 	instructions string
 }
 
+// Option configures a Client at construction.
+type Option func(*Client)
+
 // Client owns MCP server sessions and their tool catalogs.
 //
 // Connect must be called once before Tools or any returned tool. Tools and
@@ -128,6 +132,8 @@ type server struct {
 // with Connect, Tools, and Execute and is idempotent.
 type Client struct {
 	dial func(context.Context, ServerConfig) (session, error)
+
+	elicitationHandler ElicitationHandler
 
 	mu        sync.RWMutex
 	servers   []*server
@@ -144,18 +150,24 @@ type Client struct {
 }
 
 // New creates a client that launches stdio servers.
-func New() *Client {
-	return newClient(dialStdio)
+func New(options ...Option) *Client {
+	return newClient(dialStdio, options...)
 }
 
-func newClient(dial func(context.Context, ServerConfig) (session, error)) *Client {
+func newClient(dial func(context.Context, ServerConfig) (session, error), options ...Option) *Client {
 	setupCtx, setupCancel := context.WithCancel(context.Background())
-	return &Client{
+	client := &Client{
 		dial:        dial,
 		byName:      make(map[string]*server),
 		setupCtx:    setupCtx,
 		setupCancel: setupCancel,
 	}
+	for _, option := range options {
+		if option != nil {
+			option(client)
+		}
+	}
+	return client
 }
 
 // Connect starts every configured server independently and lists its tools.
@@ -398,15 +410,34 @@ func dialStdio(ctx context.Context, config ServerConfig) (session, error) {
 	command.Dir = config.Dir
 	command.Env = env
 
-	client := sdk.NewClient(
-		&sdk.Implementation{Name: "gojent", Version: "dev"},
-		&sdk.ClientOptions{Capabilities: &sdk.ClientCapabilities{}},
-	)
+	client := newSDKClient()
 	sess, err := client.Connect(ctx, &sdk.CommandTransport{Command: command}, nil)
 	if err != nil {
 		return nil, fmt.Errorf("mcp: connect %q: %w", config.Name, err)
 	}
 	return sess, nil
+}
+
+// newSDKClient creates the SDK client used for every session. Multi-round-trip
+// requests are disabled because this adapter owns the elicitation loop and its
+// round bound; the SDK handler only answers server-initiated requests on
+// legacy revisions, where declining is the safe default.
+func newSDKClient() *sdk.Client {
+	return sdk.NewClient(
+		&sdk.Implementation{Name: "gojent", Version: "dev"},
+		&sdk.ClientOptions{
+			Capabilities: &sdk.ClientCapabilities{
+				Elicitation: &sdk.ElicitationCapabilities{
+					Form: &sdk.FormElicitationCapabilities{},
+					URL:  &sdk.URLElicitationCapabilities{},
+				},
+			},
+			MultiRoundTrip: &sdk.MultiRoundTripOptions{Disabled: true},
+			ElicitationHandler: func(context.Context, *sdk.ElicitRequest) (*sdk.ElicitResult, error) {
+				return &sdk.ElicitResult{Action: "decline"}, nil
+			},
+		},
+	)
 }
 
 func listTools(ctx context.Context, sess session) ([]*sdk.Tool, error) {
