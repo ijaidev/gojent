@@ -2,8 +2,10 @@
 //
 // It is a client adapter. A Client launches stdio servers, negotiates a
 // protocol revision, lists each server's tools, and exposes them as ordinary
-// tools that implement github.com/ijaidev/gojent/core/tool. Gojent's policy and
-// approver remain the final gate for every call.
+// tools that implement github.com/ijaidev/gojent/core/tool. Per-server allow
+// and deny lists filter the catalog before naming and collision checks, and
+// server instructions are exposed separately. Gojent's policy and approver
+// remain the final gate for every call.
 //
 // The adapter only connects to servers; it never serves MCP.
 package mcp
@@ -15,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -60,6 +63,14 @@ type ServerConfig struct {
 	// form. The child also receives a small platform minimum; it inherits no
 	// other host variables.
 	Env []string
+	// AllowedTools limits this server's tools to the listed MCP tool names. An
+	// empty list allows every tool. Names match the server's declared tool
+	// names exactly, before Gojent normalization.
+	AllowedTools []string
+	// DeniedTools hides the listed MCP tool names. Denying a name that is also
+	// allowed hides it. Names match the server's declared tool names exactly,
+	// before Gojent normalization.
+	DeniedTools []string
 }
 
 // ServerStatus reports one server's connection result.
@@ -75,6 +86,16 @@ type ServerStatus struct {
 	Err error
 }
 
+// ServerInstructions is the guidance one connected server returned during
+// initialization. It is exposed to the host; the adapter never adds it to an
+// agent's system prompt.
+type ServerInstructions struct {
+	// Name is the configured server name.
+	Name string
+	// Instructions is the server-provided text.
+	Instructions string
+}
+
 // session is the subset of an SDK client session used by the adapter. The SDK
 // session satisfies it; tests supply in-memory sessions.
 type session interface {
@@ -85,9 +106,10 @@ type session interface {
 }
 
 type server struct {
-	config  ServerConfig
-	session session
-	tools   []*sdk.Tool
+	config       ServerConfig
+	session      session
+	tools        []*sdk.Tool
+	instructions string
 }
 
 // Client owns MCP server sessions and their tool catalogs.
@@ -167,7 +189,8 @@ func (c *Client) Connect(ctx context.Context, configs []ServerConfig) ([]ServerS
 	defer stop()
 
 	statuses := make([]ServerStatus, 0, len(configs))
-	for _, config := range configs {
+	for index := range configs {
+		config := &configs[index]
 		status := ServerStatus{Name: config.Name}
 		if ctxErr := connectCtx.Err(); ctxErr != nil {
 			status.Status = StatusFailed
@@ -175,16 +198,23 @@ func (c *Client) Connect(ctx context.Context, configs []ServerConfig) ([]ServerS
 			statuses = append(statuses, status)
 			continue
 		}
-		sess, err := c.dial(connectCtx, config)
+		sess, err := c.dial(connectCtx, *config)
 		if err == nil {
 			var tools []*sdk.Tool
 			tools, err = listTools(connectCtx, sess)
 			if err == nil {
-				version := protocolVersion(sess)
+				initialization := sess.InitializeResult()
+				version := ""
+				instructions := ""
+				if initialization != nil {
+					version = initialization.ProtocolVersion
+					instructions = initialization.Instructions
+				}
 				err = c.addServer(&server{
-					config:  cloneConfig(config),
-					session: sess,
-					tools:   tools,
+					config:       cloneConfig(*config),
+					session:      sess,
+					tools:        tools,
+					instructions: instructions,
 				})
 				if err == nil {
 					status.Status = StatusConnected
@@ -239,6 +269,9 @@ func (c *Client) Tools() ([]tool.Tool, error) {
 	var tools []tool.Tool
 	for _, srv := range servers {
 		for _, definition := range srv.tools {
+			if !toolAllowed(srv.config, definition.Name) {
+				continue
+			}
 			name, err := toolName(srv.config.Name, definition.Name)
 			if err != nil {
 				return nil, fmt.Errorf("mcp: server %q: %w", srv.config.Name, err)
@@ -266,6 +299,39 @@ func (c *Client) Tools() ([]tool.Tool, error) {
 		}
 	}
 	return tools, nil
+}
+
+// Instructions returns the guidance that connected servers returned during
+// initialization, in configuration order. Servers without instructions are
+// omitted. The host decides how to present it; the adapter never changes an
+// agent's system prompt.
+func (c *Client) Instructions() []ServerInstructions {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed {
+		return nil
+	}
+	var instructions []ServerInstructions
+	for _, srv := range c.servers {
+		if srv.instructions == "" {
+			continue
+		}
+		instructions = append(instructions, ServerInstructions{
+			Name:         srv.config.Name,
+			Instructions: srv.instructions,
+		})
+	}
+	return instructions
+}
+
+func toolAllowed(config ServerConfig, name string) bool {
+	if len(config.AllowedTools) > 0 && !slices.Contains(config.AllowedTools, name) {
+		return false
+	}
+	return !slices.Contains(config.DeniedTools, name)
 }
 
 // Close closes every server session and waits for its subprocess to exit. It
@@ -358,16 +424,10 @@ func listTools(ctx context.Context, sess session) ([]*sdk.Tool, error) {
 	}
 }
 
-func protocolVersion(sess session) string {
-	if result := sess.InitializeResult(); result != nil {
-		return result.ProtocolVersion
-	}
-	return ""
-}
-
 func validateConfigs(configs []ServerConfig) error {
 	seen := make(map[string]string, len(configs))
-	for index, config := range configs {
+	for index := range configs {
+		config := &configs[index]
 		if strings.TrimSpace(config.Name) == "" {
 			return fmt.Errorf("mcp: server config %d: name is required", index)
 		}
@@ -394,6 +454,8 @@ func cloneConfig(config ServerConfig) ServerConfig {
 	clone := config
 	clone.Args = append([]string(nil), config.Args...)
 	clone.Env = append([]string(nil), config.Env...)
+	clone.AllowedTools = append([]string(nil), config.AllowedTools...)
+	clone.DeniedTools = append([]string(nil), config.DeniedTools...)
 	return clone
 }
 
