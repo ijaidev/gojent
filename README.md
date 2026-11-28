@@ -417,9 +417,17 @@ if err != nil {
 small platform minimum and no other host variables. Tools are named
 `<server>_<tool>` with ASCII normalization, and a name collision is an error
 before any model call. MCP servers validate their own input schemas; the
-adapter does not apply Gojent's schema subset to them. This first release
-supports stdio servers and text tool results; Streamable HTTP, resources,
-prompts, elicitation, and rich content follow.
+adapter does not apply Gojent's schema subset to them.
+
+`Timeouts` bounds connection setup, catalog requests, and tool calls; zero
+fields use the package defaults, and a negative value disables that deadline.
+The caller's context is always an earlier bound. `MaxResultBytes` (zero uses
+`mcp.DefaultMaxResultBytes`) caps a tool result's payload: text is truncated at
+a UTF-8 boundary and oversized media or structured content is replaced by an
+explicit marker instead of being dropped. Text, image, audio, embedded resource,
+and resource-link content map to Gojent text and file parts; `isError` results
+surface as tool errors. Streamable HTTP, resources, prompts, elicitation, and
+lifecycle refresh follow.
 
 ## Streaming
 
