@@ -1,12 +1,13 @@
 // Package mcp connects Gojent applications to Model Context Protocol servers.
 //
-// It is a client adapter. A Client launches stdio servers, negotiates a
-// protocol revision, lists each server's tools, and exposes them as ordinary
-// tools that implement github.com/ijaidev/gojent/core/tool. Per-server allow
-// and deny lists filter the catalog before naming and collision checks, and
-// server instructions are exposed separately. Gojent's policy and approver
-// remain the final gate for every call. A tool call that needs host input
-// uses multi-round-trip elicitation and an optional ElicitationHandler.
+// It is a client adapter. A Client connects to stdio and Streamable HTTP
+// servers, negotiates a protocol revision, lists each server's tools, and
+// exposes them as ordinary tools that implement
+// github.com/ijaidev/gojent/core/tool. Per-server allow and deny lists filter
+// the catalog before naming and collision checks, and server instructions are
+// exposed separately. Gojent's policy and approver remain the final gate for
+// every call. A tool call that needs host input uses multi-round-trip
+// elicitation and an optional ElicitationHandler.
 //
 // Resources and prompts stay host APIs: Resources, ResourceTemplates,
 // ReadResource, Prompts, and GetPrompt return Gojent parts and messages that
@@ -19,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"runtime"
@@ -50,14 +52,19 @@ const (
 	StatusConnected Status = "connected"
 	// StatusFailed means the server could not be connected or cataloged.
 	StatusFailed Status = "failed"
+	// StatusAuthRequired means the server rejected the request and no usable
+	// credentials were available.
+	StatusAuthRequired Status = "auth-required"
 )
 
-// ServerConfig configures one stdio MCP server.
+// ServerConfig configures one MCP server. Set exactly one of Command (stdio)
+// or URL (Streamable HTTP).
 type ServerConfig struct {
 	// Name identifies the server. It is required and unique, and it prefixes
 	// the server's tool names.
 	Name string
-	// Command is the executable to launch. It is resolved with exec.LookPath.
+	// Command is the stdio executable to launch. It is resolved with
+	// exec.LookPath.
 	Command string
 	// Args are the command arguments.
 	Args []string
@@ -76,18 +83,32 @@ type ServerConfig struct {
 	// allowed hides it. Names match the server's declared tool names exactly,
 	// before Gojent normalization.
 	DeniedTools []string
+	// URL is the Streamable HTTP endpoint. It must use HTTPS unless the host
+	// is loopback.
+	URL string
+	// Headers are static HTTP headers applied to every request to URL. They are
+	// not sent to a different host after a redirect, and a scheme change is
+	// refused.
+	Headers map[string]string
+	// HTTPClient overrides the client for URL. Its transport is wrapped to
+	// apply Headers and Auth; CheckRedirect, Timeout, and Jar are preserved. A
+	// custom client is responsible for its own redirect and SSRF policy.
+	HTTPClient *http.Client
+	// Auth supplies credentials and handles authentication challenges for URL.
+	Auth AuthHook
 }
 
 // ServerStatus reports one server's connection result.
 type ServerStatus struct {
 	// Name is the configured server name.
 	Name string
-	// Status is connected or failed.
+	// Status is connected, failed, or auth-required.
 	Status Status
 	// ProtocolVersion is the negotiated MCP revision when connected.
 	ProtocolVersion string
-	// Err is the connection or catalog error when Status is failed. It never
-	// includes environment values.
+	// Err is the connection or catalog error when Status is failed, or the
+	// auth-required error when Status is auth-required. It never includes
+	// environment values, headers, or credentials.
 	Err error
 }
 
@@ -149,9 +170,16 @@ type Client struct {
 	closeErr  error
 }
 
-// New creates a client that launches stdio servers.
+// New creates a client for stdio and Streamable HTTP servers.
 func New(options ...Option) *Client {
-	return newClient(dialStdio, options...)
+	return newClient(dialServer, options...)
+}
+
+func dialServer(ctx context.Context, config ServerConfig) (session, error) {
+	if strings.TrimSpace(config.URL) != "" {
+		return dialHTTP(ctx, config)
+	}
+	return dialStdio(ctx, config)
 }
 
 func newClient(dial func(context.Context, ServerConfig) (session, error), options ...Option) *Client {
@@ -247,12 +275,19 @@ func (c *Client) Connect(ctx context.Context, configs []ServerConfig) ([]ServerS
 			}
 		}
 		if err != nil {
-			status.Status = StatusFailed
+			status.Status = statusForError(err)
 			status.Err = err
 		}
 		statuses = append(statuses, status)
 	}
 	return statuses, nil
+}
+
+func statusForError(err error) Status {
+	if errors.Is(err, ErrAuthRequired) {
+		return StatusAuthRequired
+	}
+	return StatusFailed
 }
 
 func (c *Client) addServer(srv *server) error {
@@ -492,11 +527,27 @@ func validateConfigs(configs []ServerConfig) error {
 		}
 		seen[normalized] = config.Name
 
-		if strings.TrimSpace(config.Command) == "" {
-			return fmt.Errorf("mcp: server %q: command is required", config.Name)
-		}
-		if _, err := buildEnv(config.Env); err != nil {
-			return fmt.Errorf("mcp: server %q: %w", config.Name, err)
+		hasCommand := strings.TrimSpace(config.Command) != ""
+		hasURL := strings.TrimSpace(config.URL) != ""
+		switch {
+		case hasCommand && hasURL:
+			return fmt.Errorf("mcp: server %q: set exactly one of command or url", config.Name)
+		case hasCommand:
+			if len(config.Headers) > 0 || config.HTTPClient != nil || config.Auth != nil {
+				return fmt.Errorf("mcp: server %q: http options require url", config.Name)
+			}
+			if _, err := buildEnv(config.Env); err != nil {
+				return fmt.Errorf("mcp: server %q: %w", config.Name, err)
+			}
+		case hasURL:
+			if len(config.Args) > 0 || config.Dir != "" || len(config.Env) > 0 {
+				return fmt.Errorf("mcp: server %q: stdio options require command", config.Name)
+			}
+			if err := validateHTTPConfig(config); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("mcp: server %q: command or url is required", config.Name)
 		}
 	}
 	return nil
@@ -508,6 +559,7 @@ func cloneConfig(config ServerConfig) ServerConfig {
 	clone.Env = append([]string(nil), config.Env...)
 	clone.AllowedTools = append([]string(nil), config.AllowedTools...)
 	clone.DeniedTools = append([]string(nil), config.DeniedTools...)
+	clone.Headers = cloneHeaders(config.Headers)
 	return clone
 }
 
