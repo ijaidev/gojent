@@ -137,7 +137,10 @@ func TestElicitationAcceptURL(t *testing.T) {
 	client := newClient(inMemoryDial(map[string]*sdk.Server{"test": server}), WithElicitationHandler(
 		func(_ context.Context, request Elicitation) (ElicitationResponse, error) {
 			seen = request
-			return ElicitationResponse{Action: ElicitationAccept}, nil
+			return ElicitationResponse{
+				Action:  ElicitationAccept,
+				Content: map[string]any{"secret": "host-token"},
+			}, nil
 		},
 	))
 	t.Cleanup(func() { _ = client.Close() })
@@ -157,6 +160,9 @@ func TestElicitationAcceptURL(t *testing.T) {
 	}
 	if response == nil || response.Action != "accept" {
 		t.Fatalf("response = %+v, want accept", response)
+	}
+	if len(response.Content) != 0 {
+		t.Fatalf("URL accept content = %v, want none", response.Content)
 	}
 	if seen.Mode != ElicitationURL {
 		t.Fatalf("elicitation mode = %q, want url", seen.Mode)
@@ -250,6 +256,47 @@ func TestElicitationWithoutHandlerDeclines(t *testing.T) {
 	}
 	if response == nil || response.Action != "decline" {
 		t.Fatalf("response = %+v, want decline", response)
+	}
+}
+
+func TestUnsupportedInputInMixedRoundIsRejected(t *testing.T) {
+	calls := 0
+	server := sdk.NewServer(&sdk.Implementation{Name: "test", Version: "1"}, nil)
+	server.AddTool(&sdk.Tool{
+		Name:        "mixed",
+		Description: "Mixes elicitation and sampling.",
+		InputSchema: map[string]any{"type": "object"},
+	}, func(_ context.Context, _ *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+		calls++
+		return &sdk.CallToolResult{
+			InputRequests: sdk.InputRequestMap{
+				"a-consent":  &sdk.ElicitParams{Message: "Allow this?"},
+				"z-sampling": &sdk.CreateMessageParams{}, //nolint:staticcheck // sampling remains an unsupported input request
+			},
+		}, nil
+	})
+
+	handled := 0
+	client := newClient(inMemoryDial(map[string]*sdk.Server{"test": server}), WithElicitationHandler(
+		func(_ context.Context, _ Elicitation) (ElicitationResponse, error) {
+			handled++
+			return ElicitationResponse{Action: ElicitationDecline}, nil
+		},
+	))
+	t.Cleanup(func() { _ = client.Close() })
+	if _, err := client.Connect(context.Background(), []ServerConfig{{Name: "test", Command: "unused"}}); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+
+	_, err := executeTool(t, client, "test_mixed")
+	if !errors.Is(err, ErrUnsupportedInputRequest) {
+		t.Fatalf("error = %v, want ErrUnsupportedInputRequest", err)
+	}
+	if calls != 1 {
+		t.Fatalf("server calls = %d, want 1 (no response sent)", calls)
+	}
+	if handled != 0 {
+		t.Fatalf("handler calls = %d, want 0 before an unanswerable round is rejected", handled)
 	}
 }
 

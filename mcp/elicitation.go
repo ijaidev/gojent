@@ -101,17 +101,26 @@ func (c *Client) answerInputRequests(ctx context.Context, serverName string, req
 	sort.Strings(ids)
 
 	responses = make(sdk.InputResponseMap, len(requests))
-	for _, id := range ids {
+
+	// Validate every request before answering any of them. A mixed round is
+	// unanswerable, so rejecting it must not prompt the host or send a
+	// wrongly typed response.
+	params := make([]*sdk.ElicitParams, len(ids))
+	for index, id := range ids {
+		request, ok := requests[id].(*sdk.ElicitParams)
+		if !ok || request == nil {
+			return nil, nil, fmt.Errorf("%w: server %q request %q (%T)", ErrUnsupportedInputRequest, serverName, id, requests[id])
+		}
+		params[index] = request
+	}
+
+	for index, id := range ids {
 		if declined != nil {
 			responses[id] = &sdk.ElicitResult{Action: string(ElicitationDecline)}
 			continue
 		}
 
-		params, ok := requests[id].(*sdk.ElicitParams)
-		if !ok || params == nil {
-			return nil, nil, fmt.Errorf("%w: server %q request %q (%T)", ErrUnsupportedInputRequest, serverName, id, requests[id])
-		}
-		elicitation, err := mapElicitation(serverName, params)
+		elicitation, err := mapElicitation(serverName, params[index])
 		if err != nil {
 			return nil, nil, fmt.Errorf("mcp: server %q request %q: %w", serverName, id, err)
 		}
@@ -129,7 +138,11 @@ func (c *Client) answerInputRequests(ctx context.Context, serverName string, req
 
 		switch response.Action {
 		case ElicitationAccept:
-			responses[id] = &sdk.ElicitResult{Action: "accept", Content: response.Content}
+			result := &sdk.ElicitResult{Action: "accept"}
+			if elicitation.Mode == ElicitationForm {
+				result.Content = response.Content
+			}
+			responses[id] = result
 		case ElicitationDecline:
 			responses[id] = &sdk.ElicitResult{Action: "decline"}
 			declined = fmt.Errorf("%w: server %q request %q", ErrElicitationDeclined, serverName, id)
