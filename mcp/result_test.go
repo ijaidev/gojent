@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"reflect"
@@ -8,6 +9,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/ijaidev/gojent/core/agent"
 	"github.com/ijaidev/gojent/core/llm"
 	"github.com/ijaidev/gojent/core/tool"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -111,6 +113,66 @@ func TestMapResultStructuredWithContentIsChargedOnce(t *testing.T) {
 	}
 	if got := deliveredResultBytes(t, result); got > 128 {
 		t.Fatalf("delivered bytes = %d, want <= 128", got)
+	}
+}
+
+func TestStructuredResultDeliveredOnceAtAgentBoundary(t *testing.T) {
+	structured := map[string]string{"value": strings.Repeat("x", 60)}
+	server := sdk.NewServer(&sdk.Implementation{Name: "test", Version: "1"}, nil)
+	server.AddTool(&sdk.Tool{
+		Name:        "structured",
+		Description: "Returns structured content.",
+		InputSchema: map[string]any{"type": "object"},
+	}, func(context.Context, *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+		return &sdk.CallToolResult{StructuredContent: structured}, nil
+	})
+
+	client := newClient(inMemoryDial(map[string]*sdk.Server{"test": server}))
+	t.Cleanup(func() { _ = client.Close() })
+	if _, err := client.Connect(context.Background(), []ServerConfig{{
+		Name:           "test",
+		Command:        "unused",
+		MaxResultBytes: 128,
+	}}); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	tools, err := client.Tools()
+	if err != nil {
+		t.Fatalf("tools: %v", err)
+	}
+
+	model := &sequenceModel{responses: []*llm.Response{
+		callResponse("call-1", "test_structured"),
+		textResponse("done"),
+	}}
+	host, err := agent.New(agent.Config{Name: "host", Model: model, Tools: tools})
+	if err != nil {
+		t.Fatalf("agent.New: %v", err)
+	}
+	if _, err := host.Generate(context.Background(), "call it"); err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+
+	requests := model.Requests()
+	if len(requests) != 2 {
+		t.Fatalf("model calls = %d, want 2", len(requests))
+	}
+	result := findToolResult(t, requests[1].Messages, "call-1")
+	var delivered int64
+	for _, part := range result.Content {
+		if text, ok := part.(*llm.TextPart); ok {
+			delivered += int64(len(text.Text))
+		}
+	}
+	delivered += int64(len(result.Structured))
+	if delivered > 128 {
+		t.Fatalf("delivered bytes = %d, want <= 128", delivered)
+	}
+	if len(result.Structured) == 0 {
+		t.Fatal("structured data is missing from the delivered result")
+	}
+	if strings.Contains(result.Text(), `"value"`) {
+		t.Fatalf("tool result text = %q, want no duplicate JSON", result.Text())
 	}
 }
 
