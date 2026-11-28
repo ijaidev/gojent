@@ -18,9 +18,9 @@ var (
 	// ErrToolError reports a server tool result with isError set. The error text
 	// contains the server's text content so the model can correct itself.
 	ErrToolError = errors.New("mcp: server reported a tool error")
-	// ErrUnsupportedContent reports content the tracer cannot map to a Gojent
+	// ErrUnsupportedContent reports content the adapter cannot map to a Gojent
 	// part. Content is never dropped silently.
-	ErrUnsupportedContent = errors.New("mcp: unsupported tool content")
+	ErrUnsupportedContent = errors.New("mcp: unsupported content")
 )
 
 var errInvalidToolName = errors.New("mcp: invalid tool name")
