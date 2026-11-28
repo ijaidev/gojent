@@ -409,10 +409,7 @@ func inMemoryDial(servers map[string]*sdk.Server) func(context.Context, ServerCo
 			// client session closes the transport and stops Run.
 			_ = server.Run(context.Background(), serverTransport)
 		}()
-		client := sdk.NewClient(
-			&sdk.Implementation{Name: "test-client", Version: "1"},
-			&sdk.ClientOptions{Capabilities: &sdk.ClientCapabilities{}},
-		)
+		client := newSDKClient()
 		return client.Connect(ctx, clientTransport, nil)
 	}
 }

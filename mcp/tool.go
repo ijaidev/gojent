@@ -101,10 +101,7 @@ func (t *serverTool) Execute(ctx context.Context, call tool.Call) (tool.Result, 
 	callCtx, cancel := withDeadline(ctx, t.timeouts.Call)
 	defer cancel()
 
-	result, err := sess.CallTool(callCtx, &sdk.CallToolParams{
-		Name:      t.definition.Name,
-		Arguments: arguments,
-	})
+	result, err := t.call(callCtx, sess, arguments)
 	if err == nil && callCtx.Err() != nil {
 		// A call that returns after its deadline is still a timeout.
 		err = callCtx.Err()
@@ -127,6 +124,54 @@ func (t *serverTool) callError(parent, bounded context.Context, err error) error
 		return contextOperationError("tool "+t.name, ctxErr)
 	}
 	return fmt.Errorf("mcp: tool %s: %w", t.name, err)
+}
+
+// call sends the tool call and answers multi-round-trip input requests until
+// the server completes, the host declines, or the round bound is reached.
+func (t *serverTool) call(ctx context.Context, sess session, arguments any) (*sdk.CallToolResult, error) {
+	params := &sdk.CallToolParams{
+		Name:      t.definition.Name,
+		Arguments: arguments,
+	}
+	var declined error
+	answered := 0
+	for {
+		result, err := sess.CallTool(ctx, params)
+		if err != nil {
+			return nil, err
+		}
+		if result == nil || !result.NeedsInput() {
+			if declined != nil {
+				return nil, declined
+			}
+			return result, nil
+		}
+		if declined != nil {
+			// The decline was already delivered with the retry. A server that
+			// asks again does not get another chance.
+			return nil, declined
+		}
+		if answered >= maxElicitationRounds {
+			return nil, fmt.Errorf("%w: server %q exceeded %d rounds", ErrElicitationLimit, t.server, maxElicitationRounds)
+		}
+		if len(result.InputRequests) == 0 {
+			return nil, fmt.Errorf("mcp: server %q requested more input without an input request", t.server)
+		}
+
+		responses, declineErr, err := t.client.answerInputRequests(ctx, t.server, result.InputRequests)
+		if err != nil {
+			return nil, err
+		}
+		declined = declineErr
+		answered++
+
+		params = &sdk.CallToolParams{
+			Name:           t.definition.Name,
+			Arguments:      arguments,
+			InputResponses: responses,
+			RequestState:   result.RequestState,
+		}
+	}
 }
 
 func decodeArguments(raw json.RawMessage) (any, error) {

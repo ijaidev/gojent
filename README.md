@@ -476,7 +476,12 @@ Structured-only results carry the structured data plus a fixed marker text
 rather than duplicating the JSON as text. Text, image, audio, embedded
 resource, and resource-link content map to Gojent text and file parts;
 `isError` results surface as tool errors. Resources and prompts remain host
-APIs, never model tools. Streamable HTTP, elicitation, and lifecycle refresh
+APIs, never model tools.
+
+When a tool call asks for host input, `WithElicitationHandler` receives the
+form or URL elicitation. Retries are bounded, and a handler that declines,
+cancels, or returns an error produces a tool error; without a handler the
+client declines instead of blocking. Streamable HTTP and lifecycle refresh
 follow.
 
 ## Streaming
