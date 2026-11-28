@@ -503,13 +503,13 @@ func withDeadline(parent context.Context, timeout time.Duration) (context.Contex
 	return context.WithTimeout(parent, timeout)
 }
 
-// operationError classifies an error from an operation bounded by bounded,
-// which is derived from parent. The earlier deadline wins.
-func operationError(op string, err error, parent, bounded context.Context) error {
+// operationError classifies an error from an operation whose context is
+// derived from parent. The earlier deadline wins.
+func operationError(op string, err error, parent, derived context.Context) error {
 	if ctxErr := parent.Err(); ctxErr != nil {
 		return contextOperationError(op, ctxErr)
 	}
-	if ctxErr := bounded.Err(); ctxErr != nil {
+	if ctxErr := derived.Err(); ctxErr != nil {
 		return contextOperationError(op, ctxErr)
 	}
 	return fmt.Errorf("mcp: %s: %w", op, err)
