@@ -110,7 +110,10 @@ type ServerConfig struct {
 	// zero value uses the package defaults.
 	Timeouts Timeouts
 	// MaxResultBytes bounds the payload bytes of a tool result delivered to
-	// the model. Zero uses DefaultMaxResultBytes; a negative value is invalid.
+	// the model, including text, file data, file metadata, and structured
+	// data. When content does not fit, the fixed TruncationMarker is the only
+	// output allowed beyond this limit. Zero uses DefaultMaxResultBytes; a
+	// negative value is invalid.
 	MaxResultBytes int64
 }
 

@@ -59,7 +59,7 @@ func (t *serverTool) Execute(ctx context.Context, call tool.Call) (tool.Result, 
 		return tool.Result{}, errors.New("mcp: tool is not configured")
 	}
 	if err := ctx.Err(); err != nil {
-		return tool.Result{}, fmt.Errorf("mcp: tool %s: %w", t.name, err)
+		return tool.Result{}, contextOperationError("tool "+t.name, err)
 	}
 
 	sess, err := t.client.session(t.server)

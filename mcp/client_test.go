@@ -156,8 +156,11 @@ func TestExecuteMapsRichContentAndBoundsIt(t *testing.T) {
 	if !bytes.Equal(file.Data, []byte{0x89, 'P', 'N', 'G'}) {
 		t.Fatalf("image data = %v, want the decoded bytes", file.Data)
 	}
-	if got := result.Text(); !strings.Contains(got, TruncationMarker) {
-		t.Fatalf("result = %q, want a truncation marker", got)
+	if got, want := result.Text(), "mmm\n"+TruncationMarker; got != want {
+		t.Fatalf("result = %q, want %q", got, want)
+	}
+	if got := deliveredResultBytes(t, result); got > 16+int64(len(TruncationMarker)) {
+		t.Fatalf("delivered bytes = %d, want <= %d", got, 16+int64(len(TruncationMarker)))
 	}
 }
 

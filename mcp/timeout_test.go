@@ -162,7 +162,7 @@ func TestCallDeadlineAndReuse(t *testing.T) {
 	}
 	slow := findTool(t, tools, "test_slow")
 
-	_, err = slow.Execute(context.Background(), tool.Call{
+	first, err := slow.Execute(context.Background(), tool.Call{
 		ID:        "call-1",
 		Name:      "test_slow",
 		Arguments: json.RawMessage(`{}`),
@@ -172,6 +172,9 @@ func TestCallDeadlineAndReuse(t *testing.T) {
 	}
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("error = %v, want context.DeadlineExceeded", err)
+	}
+	if len(first.Content) != 0 || first.Data != nil {
+		t.Fatalf("late result = %#v, want an empty result", first)
 	}
 
 	result, err := slow.Execute(context.Background(), tool.Call{
@@ -184,6 +187,45 @@ func TestCallDeadlineAndReuse(t *testing.T) {
 	}
 	if got := result.Text(); got != "ok" {
 		t.Fatalf("result = %q, want ok", got)
+	}
+}
+
+func TestCallWithExpiredCallerDeadlineMatchesTimeout(t *testing.T) {
+	sess := &fakeSession{list: func(context.Context) (*sdk.ListToolsResult, error) {
+		return &sdk.ListToolsResult{Tools: []*sdk.Tool{{
+			Name:        "echo",
+			Description: "Echo text.",
+			InputSchema: map[string]any{"type": "object"},
+		}}}, nil
+	}}
+	client := newClient(func(context.Context, ServerConfig) (session, error) {
+		return sess, nil
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	if _, err := client.Connect(context.Background(), []ServerConfig{{
+		Name:    "test",
+		Command: "unused",
+	}}); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	tools, err := client.Tools()
+	if err != nil {
+		t.Fatalf("tools: %v", err)
+	}
+
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	_, err = findTool(t, tools, "test_echo").Execute(ctx, tool.Call{
+		ID:        "call-1",
+		Name:      "test_echo",
+		Arguments: json.RawMessage(`{}`),
+	})
+	if !errors.Is(err, ErrTimeout) {
+		t.Fatalf("error = %v, want ErrTimeout", err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("error = %v, want context.DeadlineExceeded", err)
 	}
 }
 

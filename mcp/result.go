@@ -17,11 +17,21 @@ import (
 const (
 	// DefaultMaxResultBytes bounds a mapped tool result when
 	// ServerConfig.MaxResultBytes is zero. It leaves room for a typical image
-	// while preventing multi-megabyte text floods.
+	// while preventing multi-megabyte text floods. The fixed TruncationMarker
+	// may follow the bounded payload.
 	DefaultMaxResultBytes int64 = 4 << 20
-	// TruncationMarker is the text that follows content omitted by the result
-	// size limit. An omission detail may precede it.
+	// TruncationMarker is the fixed text appended when content is omitted by
+	// the result size limit. It is the only output allowed beyond
+	// MaxResultBytes.
 	TruncationMarker = "[mcp: result truncated]"
+	// structuredResultMarker precedes structured data when it is the only
+	// content. The fixed text prevents the agent from encoding the same value
+	// as text a second time.
+	structuredResultMarker = "[mcp: structured result]"
+	// maxMIMETypeBytes and maxFilenameBytes bound server-provided file
+	// metadata before it is charged against the result budget.
+	maxMIMETypeBytes = 255
+	maxFilenameBytes = 255
 )
 
 func resolveMaxResultBytes(maxBytes int64) int64 {
@@ -43,8 +53,11 @@ type resultMapper struct {
 // mapResult converts an MCP tool result into the Gojent tool result contract.
 // Text becomes text parts, image and audio content become file parts, embedded
 // resources become text or file parts, resource links become explicit text,
-// and structured content becomes structured data. Content that does not fit in
-// maxBytes is truncated or omitted with an explicit marker.
+// and structured content becomes structured data. Structured content is
+// delivered once: when it is the only content, a fixed marker text prevents the
+// agent from also encoding it as JSON text. Content and server-provided
+// metadata that do not fit in maxBytes are omitted with the fixed
+// TruncationMarker, which is the only output allowed beyond the limit.
 func mapResult(result *sdk.CallToolResult, maxBytes int64) (tool.Result, error) {
 	if result == nil {
 		return tool.Result{}, nil
@@ -81,7 +94,7 @@ func mapResult(result *sdk.CallToolResult, maxBytes int64) (tool.Result, error) 
 			if unsupported == nil {
 				unsupported = fmt.Errorf("%w: %T", ErrUnsupportedContent, content)
 			}
-			mapper.text(fmt.Sprintf("[mcp: unsupported tool content: %T]", content))
+			mapper.text("[mcp: unsupported tool content]")
 		}
 	}
 
@@ -90,23 +103,32 @@ func mapResult(result *sdk.CallToolResult, maxBytes int64) (tool.Result, error) 
 		if err != nil {
 			return mapper.result(), fmt.Errorf("%w: encode structured content: %w", tool.ErrOutputEncode, err)
 		}
-		if int64(len(encoded)) <= mapper.remaining {
-			// When there is no unstructured content, expose the structured
-			// value as bounded JSON text as well, so Parts never encodes an
-			// unbounded value later.
+		charge := int64(len(encoded))
+		if len(mapper.parts) == 0 {
+			// A fixed marker keeps Parts from encoding the value as JSON text
+			// in addition to StructuredContent. Both delivered bytes are
+			// charged.
+			charge += int64(len(structuredResultMarker))
+		}
+		if charge <= mapper.remaining {
 			if len(mapper.parts) == 0 {
-				mapper.parts = append(mapper.parts, llm.NewTextPart(string(encoded)))
+				mapper.parts = append(mapper.parts, llm.NewTextPart(structuredResultMarker))
 			}
-			mapper.remaining -= int64(len(encoded))
+			mapper.remaining -= charge
 			mapper.data = result.StructuredContent
 		} else {
-			mapper.truncate(fmt.Sprintf("structured content, %d bytes", len(encoded)))
+			mapper.truncate()
 		}
 	}
 
 	mapped := mapper.result()
 	if result.IsError {
 		message := strings.TrimSpace(mapped.Text())
+		if message == structuredResultMarker {
+			// The marker is not error text; it only prevents duplicate
+			// structured delivery.
+			message = ""
+		}
 		if message == "" {
 			message = "no error text was returned"
 		}
@@ -166,39 +188,39 @@ func (m *resultMapper) text(value string) {
 	if m.remaining > 0 {
 		m.parts = append(m.parts, llm.NewTextPart(truncateUTF8(value, m.remaining)))
 	}
-	m.truncate("")
+	m.truncate()
 }
 
-// file adds a file part only after its payload fits the budget. An oversized
-// payload is never copied into a part; it becomes an explicit marker instead.
+// file adds a file part only after its payload and server-provided metadata fit
+// the budget. An oversized payload is never copied into a part; it becomes the
+// fixed truncation marker instead.
 func (m *resultMapper) file(data []byte, mimeType, filename string) {
 	if m.truncated {
 		return
 	}
 	mimeType = safeMIME(mimeType)
+	filename = safeFilename(filename)
 	if len(data) == 0 {
 		m.text(fmt.Sprintf("[mcp: empty %s content]", mimeType))
 		return
 	}
-	if int64(len(data)) <= m.remaining {
+	charge := int64(len(data)) + int64(len(mimeType)) + int64(len(filename))
+	if charge <= m.remaining {
 		part := llm.FileFromBytes(data, mimeType)
 		part.Filename = filename
 		m.parts = append(m.parts, part)
-		m.remaining -= int64(len(data))
+		m.remaining -= charge
 		return
 	}
-	m.truncate(fmt.Sprintf("%s content, %d bytes", mimeType, len(data)))
+	m.truncate()
 }
 
-func (m *resultMapper) truncate(detail string) {
+func (m *resultMapper) truncate() {
 	if m.truncated {
 		return
 	}
 	m.truncated = true
 	m.remaining = 0
-	if detail != "" {
-		m.parts = append(m.parts, llm.NewTextPart("[mcp: omitted "+detail+"]"))
-	}
 	m.parts = append(m.parts, llm.NewTextPart(TruncationMarker))
 }
 
@@ -218,16 +240,24 @@ func truncateUTF8(value string, limit int64) string {
 	return value[:cut]
 }
 
-// safeMIME returns a MIME type that a Gojent file part accepts. Servers can
-// send an empty or malformed value; file parts must still validate.
+// safeMIME returns a bounded MIME type that a Gojent file part accepts. Servers
+// can send an empty, malformed, or oversized value; file parts must still
+// validate and metadata must stay cheap.
 func safeMIME(mimeType string) string {
-	if mimeType == "" {
+	if mimeType == "" || len(mimeType) > maxMIMETypeBytes {
 		return "application/octet-stream"
 	}
 	if _, _, err := mime.ParseMediaType(mimeType); err != nil {
 		return "application/octet-stream"
 	}
 	return mimeType
+}
+
+func safeFilename(filename string) string {
+	if len(filename) <= maxFilenameBytes {
+		return filename
+	}
+	return truncateUTF8(filename, maxFilenameBytes)
 }
 
 func resourceFilename(uri string) string {

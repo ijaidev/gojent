@@ -422,12 +422,15 @@ adapter does not apply Gojent's schema subset to them.
 `Timeouts` bounds connection setup, catalog requests, and tool calls; zero
 fields use the package defaults, and a negative value disables that deadline.
 The caller's context is always an earlier bound. `MaxResultBytes` (zero uses
-`mcp.DefaultMaxResultBytes`) caps a tool result's payload: text is truncated at
-a UTF-8 boundary and oversized media or structured content is replaced by an
-explicit marker instead of being dropped. Text, image, audio, embedded resource,
-and resource-link content map to Gojent text and file parts; `isError` results
-surface as tool errors. Streamable HTTP, resources, prompts, elicitation, and
-lifecycle refresh follow.
+`mcp.DefaultMaxResultBytes`) caps the bytes delivered to the model: text, file
+data, server-provided file metadata, and structured data. Text is truncated at
+a UTF-8 boundary, and oversized content is replaced by the fixed
+`mcp.TruncationMarker`, which is the only output allowed beyond the cap.
+Structured-only results carry the structured data plus a fixed marker text
+rather than duplicating the JSON as text. Text, image, audio, embedded
+resource, and resource-link content map to Gojent text and file parts;
+`isError` results surface as tool errors. Streamable HTTP, resources, prompts,
+elicitation, and lifecycle refresh follow.
 
 ## Streaming
 

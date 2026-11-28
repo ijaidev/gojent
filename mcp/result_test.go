@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"encoding/json"
 	"errors"
 	"reflect"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ijaidev/gojent/core/llm"
+	"github.com/ijaidev/gojent/core/tool"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -70,23 +72,49 @@ func TestMapResultRichContent(t *testing.T) {
 	if strings.Contains(result.Text(), TruncationMarker) {
 		t.Fatalf("unexpected truncation marker: %q", result.Text())
 	}
+	if got := deliveredResultBytes(t, result); got > DefaultMaxResultBytes {
+		t.Fatalf("delivered bytes = %d, want <= %d", got, DefaultMaxResultBytes)
+	}
 }
 
-func TestMapResultStructuredOnly(t *testing.T) {
-	structured := map[string]any{"answer": "42"}
-	result, err := mapResult(&sdk.CallToolResult{StructuredContent: structured}, DefaultMaxResultBytes)
+func TestMapResultStructuredOnlyStaysWithinBudget(t *testing.T) {
+	structured := map[string]string{"value": strings.Repeat("x", 60)}
+	result, err := mapResult(&sdk.CallToolResult{StructuredContent: structured}, 128)
 	if err != nil {
 		t.Fatalf("map result: %v", err)
 	}
 	if !reflect.DeepEqual(result.Data, structured) {
 		t.Fatalf("data = %#v, want %#v", result.Data, structured)
 	}
-	if got := result.Text(); !strings.Contains(got, `"answer":"42"`) {
-		t.Fatalf("text = %q, want the bounded JSON representation", got)
+	if got := result.Text(); got != structuredResultMarker {
+		t.Fatalf("text = %q, want the fixed structured marker", got)
+	}
+	if got := deliveredResultBytes(t, result); got > 128 {
+		t.Fatalf("delivered bytes = %d, want <= 128", got)
 	}
 }
 
-func TestMapResultTruncatesText(t *testing.T) {
+func TestMapResultStructuredWithContentIsChargedOnce(t *testing.T) {
+	structured := map[string]string{"value": strings.Repeat("x", 60)}
+	result, err := mapResult(&sdk.CallToolResult{
+		Content:           []sdk.Content{&sdk.TextContent{Text: "hi"}},
+		StructuredContent: structured,
+	}, 128)
+	if err != nil {
+		t.Fatalf("map result: %v", err)
+	}
+	if !reflect.DeepEqual(result.Data, structured) {
+		t.Fatalf("data = %#v, want %#v", result.Data, structured)
+	}
+	if got := result.Text(); got != "hi" {
+		t.Fatalf("text = %q, want only the unstructured content", got)
+	}
+	if got := deliveredResultBytes(t, result); got > 128 {
+		t.Fatalf("delivered bytes = %d, want <= 128", got)
+	}
+}
+
+func TestMapResultTruncatesTextWithinBound(t *testing.T) {
 	result, err := mapResult(&sdk.CallToolResult{
 		Content: []sdk.Content{&sdk.TextContent{Text: "0123456789"}},
 	}, 8)
@@ -105,6 +133,9 @@ func TestMapResultTruncatesText(t *testing.T) {
 	if got := strings.Count(result.Text(), TruncationMarker); got != 1 {
 		t.Fatalf("markers = %d, want 1", got)
 	}
+	if got := deliveredResultBytes(t, result); got > 8+int64(len(TruncationMarker)) {
+		t.Fatalf("delivered bytes = %d, want <= %d", got, 8+int64(len(TruncationMarker)))
+	}
 }
 
 func TestMapResultTruncatesAtUTF8Boundary(t *testing.T) {
@@ -120,9 +151,12 @@ func TestMapResultTruncatesAtUTF8Boundary(t *testing.T) {
 	if got := result.Text(); !utf8.ValidString(got) {
 		t.Fatalf("text is not valid UTF-8: %q", got)
 	}
+	if got := deliveredResultBytes(t, result); got > 3+int64(len(TruncationMarker)) {
+		t.Fatalf("delivered bytes = %d, want <= %d", got, 3+int64(len(TruncationMarker)))
+	}
 }
 
-func TestMapResultOmitsOversizedFile(t *testing.T) {
+func TestMapResultOmitsOversizedFileWithinBound(t *testing.T) {
 	result, err := mapResult(&sdk.CallToolResult{
 		Content: []sdk.Content{
 			&sdk.TextContent{Text: "before"},
@@ -138,18 +172,72 @@ func TestMapResultOmitsOversizedFile(t *testing.T) {
 		}
 	}
 	text := result.Text()
-	if !strings.Contains(text, "before") {
-		t.Fatalf("text = %q, want the content before the omission", text)
+	if !strings.Contains(text, "before") || !strings.Contains(text, TruncationMarker) {
+		t.Fatalf("text = %q, want prior content and a truncation marker", text)
 	}
-	if !strings.Contains(text, "omitted image/png content, 64 bytes") {
-		t.Fatalf("text = %q, want an omission detail", text)
+	if strings.Contains(text, "image/png") {
+		t.Fatalf("text = %q, must not copy the server MIME type into the marker", text)
 	}
-	if !strings.Contains(text, TruncationMarker) {
-		t.Fatalf("text = %q, want a truncation marker", text)
+	if got := deliveredResultBytes(t, result); got > 16+int64(len(TruncationMarker)) {
+		t.Fatalf("delivered bytes = %d, want <= %d", got, 16+int64(len(TruncationMarker)))
 	}
 }
 
-func TestMapResultOmitsOversizedStructuredContent(t *testing.T) {
+func TestMapResultCapsServerMIME(t *testing.T) {
+	hugeMIME := `image/png; a="` + strings.Repeat("A", 64<<10) + `"`
+
+	result, err := mapResult(&sdk.CallToolResult{
+		Content: []sdk.Content{&sdk.ImageContent{Data: []byte{0x89, 'P', 'N', 'G'}, MIMEType: hugeMIME}},
+	}, 128)
+	if err != nil {
+		t.Fatalf("map result: %v", err)
+	}
+	file, ok := result.Content[0].(*llm.FilePart)
+	if !ok || file.MIMEType != "application/octet-stream" {
+		t.Fatalf("file = %#v, want the bounded MIME fallback", result.Content[0])
+	}
+	if got := deliveredResultBytes(t, result); got > 128 {
+		t.Fatalf("delivered bytes = %d, want <= 128", got)
+	}
+
+	result, err = mapResult(&sdk.CallToolResult{
+		Content: []sdk.Content{&sdk.ImageContent{Data: make([]byte, 100), MIMEType: hugeMIME}},
+	}, 8)
+	if err != nil {
+		t.Fatalf("map result: %v", err)
+	}
+	if len(result.Content) != 1 || result.Text() != TruncationMarker {
+		t.Fatalf("result = %#v, want only the truncation marker", result.Content)
+	}
+	if got := deliveredResultBytes(t, result); got > 8+int64(len(TruncationMarker)) {
+		t.Fatalf("delivered bytes = %d, want <= %d", got, 8+int64(len(TruncationMarker)))
+	}
+}
+
+func TestMapResultCapsServerFilename(t *testing.T) {
+	result, err := mapResult(&sdk.CallToolResult{
+		Content: []sdk.Content{&sdk.EmbeddedResource{Resource: &sdk.ResourceContents{
+			URI:      "file:///" + strings.Repeat("n", 64<<10) + ".txt",
+			MIMEType: "text/plain",
+			Blob:     []byte("x"),
+		}}},
+	}, 512)
+	if err != nil {
+		t.Fatalf("map result: %v", err)
+	}
+	file, ok := result.Content[0].(*llm.FilePart)
+	if !ok {
+		t.Fatalf("result = %#v, want a file part", result.Content)
+	}
+	if got := len(file.Filename); got > maxFilenameBytes {
+		t.Fatalf("filename = %d bytes, want <= %d", got, maxFilenameBytes)
+	}
+	if got := deliveredResultBytes(t, result); got > 512 {
+		t.Fatalf("delivered bytes = %d, want <= 512", got)
+	}
+}
+
+func TestMapResultOmitsOversizedStructuredContentWithinBound(t *testing.T) {
 	result, err := mapResult(&sdk.CallToolResult{
 		Content:           []sdk.Content{&sdk.TextContent{Text: "hi"}},
 		StructuredContent: map[string]string{"value": strings.Repeat("x", 64)},
@@ -160,12 +248,11 @@ func TestMapResultOmitsOversizedStructuredContent(t *testing.T) {
 	if result.Data != nil {
 		t.Fatalf("data = %#v, want nil for an oversized value", result.Data)
 	}
-	text := result.Text()
-	if !strings.Contains(text, "omitted structured content") {
-		t.Fatalf("text = %q, want an omission detail", text)
+	if got := result.Text(); !strings.Contains(got, TruncationMarker) {
+		t.Fatalf("text = %q, want a truncation marker", got)
 	}
-	if !strings.Contains(text, TruncationMarker) {
-		t.Fatalf("text = %q, want a truncation marker", text)
+	if got := deliveredResultBytes(t, result); got > 16+int64(len(TruncationMarker)) {
+		t.Fatalf("delivered bytes = %d, want <= %d", got, 16+int64(len(TruncationMarker)))
 	}
 }
 
@@ -209,4 +296,27 @@ func TestMapResultEmptyFileIsExplicit(t *testing.T) {
 	if got := result.Text(); !strings.Contains(got, "empty image/png content") {
 		t.Fatalf("text = %q, want an explicit empty-content marker", got)
 	}
+}
+
+// deliveredResultBytes counts the payload the agent delivers: text parts, file
+// data and metadata, and the structured data encoding.
+func deliveredResultBytes(t *testing.T, result tool.Result) int64 {
+	t.Helper()
+	var total int64
+	for _, part := range result.Content {
+		switch part := part.(type) {
+		case *llm.TextPart:
+			total += int64(len(part.Text))
+		case *llm.FilePart:
+			total += int64(len(part.Data)) + int64(len(part.MIMEType)) + int64(len(part.Filename))
+		}
+	}
+	if result.Data != nil {
+		encoded, err := json.Marshal(result.Data)
+		if err != nil {
+			t.Fatalf("encode structured data: %v", err)
+		}
+		total += int64(len(encoded))
+	}
+	return total
 }
