@@ -89,7 +89,7 @@ func (t *serverTool) Execute(ctx context.Context, call tool.Call) (tool.Result, 
 		return tool.Result{}, contextOperationError("tool "+t.name, err)
 	}
 
-	sess, err := t.client.session(t.server)
+	sess, sessionCtx, err := t.client.sessionContext(t.server)
 	if err != nil {
 		return tool.Result{}, fmt.Errorf("mcp: tool %s: %w", t.name, err)
 	}
@@ -97,9 +97,10 @@ func (t *serverTool) Execute(ctx context.Context, call tool.Call) (tool.Result, 
 	if err != nil {
 		return tool.Result{}, fmt.Errorf("mcp: tool %s: %w", t.name, err)
 	}
-
-	callCtx, cancel := withDeadline(ctx, t.timeouts.Call)
+	callCtx, cancel := t.client.operationContext(ctx, sessionCtx)
 	defer cancel()
+	callCtx, cancelDeadline := withDeadline(callCtx, t.timeouts.Call)
+	defer cancelDeadline()
 
 	result, err := t.call(callCtx, sess, arguments)
 	if err == nil && callCtx.Err() != nil {

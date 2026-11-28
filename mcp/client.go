@@ -17,6 +17,13 @@
 // ReadResource, Prompts, and GetPrompt return Gojent parts and messages that
 // the host may inject into a run. They never enter the model's tool list.
 //
+// A server's list-changed notification refreshes the affected catalog cache
+// and invokes the handler registered with WithCatalogChangeHandler. A running
+// agent keeps the tool
+// list it was built with, so the host opts in by rebuilding from the new
+// catalog. Reconnect replaces one server's session after closing the old one,
+// and Close stops every session, subprocess, and notification stream.
+//
 // The adapter only connects to servers; it never serves MCP.
 package mcp
 
@@ -63,6 +70,11 @@ var (
 	ErrTimeout = errors.New("mcp: timeout")
 )
 
+// errRefreshObsolete reports a catalog refresh that lost its session to a
+// reconnect or close. The notification is dropped rather than reported to the
+// host as a refresh failure.
+var errRefreshObsolete = errors.New("mcp: catalog refresh obsolete")
+
 // Status is a server connection state.
 type Status string
 
@@ -101,6 +113,30 @@ func (t Timeouts) resolve() Timeouts {
 		t.Call = DefaultCallTimeout
 	}
 	return t
+}
+
+// CatalogKind identifies one server catalog.
+type CatalogKind string
+
+const (
+	// CatalogTools is the server's tool catalog.
+	CatalogTools CatalogKind = "tools"
+	// CatalogResources is the server's resource and resource template catalog.
+	CatalogResources CatalogKind = "resources"
+	// CatalogPrompts is the server's prompt catalog.
+	CatalogPrompts CatalogKind = "prompts"
+)
+
+// CatalogChange reports the result of refreshing a catalog after a server
+// list-changed notification. A non-nil Err means the refresh failed and the
+// previous catalog was kept.
+type CatalogChange struct {
+	// Server is the configured server name whose catalog changed.
+	Server string
+	// Kind identifies the refreshed catalog.
+	Kind CatalogKind
+	// Err is the refresh error, or nil when the catalog was updated.
+	Err error
 }
 
 // ServerConfig configures one MCP server. Set exactly one of Command (stdio)
@@ -191,26 +227,68 @@ type session interface {
 	Close() error
 }
 
-type server struct {
-	config         ServerConfig
-	timeouts       Timeouts
-	maxResultBytes int64
-	session        session
-	tools          []*sdk.Tool
-	instructions   string
+// notifications carries a session's list-changed callbacks. The values are
+// called asynchronously by the SDK notification path.
+type notifications struct {
+	tools     func(context.Context)
+	resources func(context.Context)
+	prompts   func(context.Context)
 }
 
 // Option configures a Client at construction.
 type Option func(*Client)
 
-// Client owns MCP server sessions and their tool catalogs.
-//
-// Connect must be called once before Tools or any returned tool. Tools and
-// Execute are safe for concurrent use; Close is safe to call concurrently
-// with Connect, Tools, and Execute and is idempotent.
-type Client struct {
-	dial func(context.Context, ServerConfig) (session, error)
+// WithCatalogChangeHandler registers the host callback invoked after a server
+// signals that its tools, resources, or prompts list changed and the client
+// refreshes the affected catalog. The callback runs synchronously on the
+// server's notification path and should return quickly. It may call Tools,
+// Resources, Prompts, and Reconnect, but it must not call Close. A running
+// agent keeps the tool list it was built with; the host opts in by rebuilding
+// from the new catalog. Callbacks for different servers may run concurrently.
+func WithCatalogChangeHandler(handler func(CatalogChange)) Option {
+	return func(client *Client) {
+		client.onCatalogChange = handler
+	}
+}
 
+type dialFunc func(context.Context, ServerConfig, notifications) (session, error)
+
+type server struct {
+	config         ServerConfig
+	timeouts       Timeouts
+	maxResultBytes int64
+
+	// lifecycle serializes catalog refreshes, reconnect, and initial catalog
+	// loads. It is never held while closing a session or calling the host.
+	lifecycle sync.Mutex
+	// reconnectMu serializes Reconnect calls without blocking session close on
+	// a notification handler that is waiting for lifecycle.
+	reconnectMu sync.Mutex
+
+	// mu guards the mutable session and catalog state.
+	mu                sync.RWMutex
+	session           session
+	sessionCtx        context.Context
+	sessionCancel     context.CancelFunc
+	tools             []*sdk.Tool
+	instructions      string
+	resources         []Resource
+	resourceTemplates []ResourceTemplate
+	resourcesLoaded   bool
+	templatesLoaded   bool
+	prompts           []Prompt
+	promptsLoaded     bool
+}
+
+// Client owns MCP server sessions and their catalogs.
+//
+// Connect must be called once before Tools or any returned tool. Tools,
+// Resources, Prompts, Execute, Reconnect, and Close are safe for concurrent
+// use; Close is idempotent.
+type Client struct {
+	dial dialFunc
+
+	onCatalogChange    func(CatalogChange)
 	elicitationHandler ElicitationHandler
 
 	mu        sync.RWMutex
@@ -232,14 +310,14 @@ func New(options ...Option) *Client {
 	return newClient(dialServer, options...)
 }
 
-func dialServer(ctx context.Context, config ServerConfig) (session, error) {
+func dialServer(ctx context.Context, config ServerConfig, notify notifications) (session, error) {
 	if strings.TrimSpace(config.URL) != "" {
-		return dialHTTP(ctx, config)
+		return dialHTTP(ctx, config, notify)
 	}
-	return dialStdio(ctx, config)
+	return dialStdio(ctx, config, notify)
 }
 
-func newClient(dial func(context.Context, ServerConfig) (session, error), options ...Option) *Client {
+func newClient(dial dialFunc, options ...Option) *Client {
 	setupCtx, setupCancel := context.WithCancel(context.Background())
 	client := &Client{
 		dial:        dial,
@@ -306,9 +384,15 @@ func (c *Client) Connect(ctx context.Context, configs []ServerConfig) ([]ServerS
 			continue
 		}
 		timeouts := config.Timeouts.resolve()
+		srv := &server{
+			config:         cloneConfig(*config),
+			timeouts:       timeouts,
+			maxResultBytes: resolveMaxResultBytes(config.MaxResultBytes),
+		}
+		srv.lifecycle.Lock()
 
 		dialCtx, dialCancel := withDeadline(connectCtx, timeouts.Connect)
-		sess, err := c.dial(dialCtx, *config)
+		sess, err := c.dial(dialCtx, *config, c.notifications(srv))
 		switch {
 		case err == nil && sess == nil:
 			err = errors.New("mcp: dial returned no session")
@@ -332,6 +416,13 @@ func (c *Client) Connect(ctx context.Context, configs []ServerConfig) ([]ServerS
 		dialCancel()
 
 		if err == nil {
+			sessionCtx, sessionCancel := context.WithCancel(context.Background())
+			srv.mu.Lock()
+			srv.session = sess
+			srv.sessionCtx = sessionCtx
+			srv.sessionCancel = sessionCancel
+			srv.mu.Unlock()
+
 			var tools []*sdk.Tool
 			catalogCtx, catalogCancel := withDeadline(connectCtx, timeouts.Catalog)
 			tools, err = listTools(catalogCtx, sess)
@@ -357,22 +448,33 @@ func (c *Client) Connect(ctx context.Context, configs []ServerConfig) ([]ServerS
 					version = initialization.ProtocolVersion
 					instructions = initialization.Instructions
 				}
-				err = c.addServer(&server{
-					config:         cloneConfig(*config),
-					timeouts:       timeouts,
-					maxResultBytes: resolveMaxResultBytes(config.MaxResultBytes),
-					session:        sess,
-					tools:          tools,
-					instructions:   instructions,
-				})
+				srv.mu.Lock()
+				srv.tools = tools
+				srv.instructions = instructions
+				srv.mu.Unlock()
+
+				err = c.addServer(srv)
 				if err == nil {
 					status.Status = StatusConnected
 					status.ProtocolVersion = version
 				}
 			}
 			if err != nil {
-				_ = sess.Close()
+				srv.mu.Lock()
+				cancelSession := srv.sessionCancel
+				srv.session = nil
+				srv.sessionCtx = nil
+				srv.sessionCancel = nil
+				srv.tools = nil
+				srv.mu.Unlock()
+				if cancelSession != nil {
+					cancelSession()
+				}
 			}
+		}
+		srv.lifecycle.Unlock()
+		if err != nil && sess != nil {
+			_ = sess.Close()
 		}
 		if err != nil {
 			status.Status = statusForError(err)
@@ -409,13 +511,10 @@ func (c *Client) Tools() ([]tool.Tool, error) {
 		return nil, ErrClientClosed
 	}
 
-	c.mu.RLock()
-	if c.closed {
-		c.mu.RUnlock()
-		return nil, ErrClientClosed
+	servers, err := c.snapshotServers()
+	if err != nil {
+		return nil, err
 	}
-	servers := append([]*server(nil), c.servers...)
-	c.mu.RUnlock()
 
 	type source struct {
 		server string
@@ -424,7 +523,10 @@ func (c *Client) Tools() ([]tool.Tool, error) {
 	seen := make(map[string]source)
 	var tools []tool.Tool
 	for _, srv := range servers {
-		for _, definition := range srv.tools {
+		srv.mu.RLock()
+		definitions := append([]*sdk.Tool(nil), srv.tools...)
+		srv.mu.RUnlock()
+		for _, definition := range definitions {
 			if !toolAllowed(srv.config, definition.Name) {
 				continue
 			}
@@ -459,6 +561,15 @@ func (c *Client) Tools() ([]tool.Tool, error) {
 	return tools, nil
 }
 
+func (c *Client) snapshotServers() ([]*server, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed {
+		return nil, ErrClientClosed
+	}
+	return append([]*server(nil), c.servers...), nil
+}
+
 // Instructions returns the guidance that connected servers returned during
 // initialization, in configuration order. Servers without instructions are
 // omitted. The host decides how to present it; the adapter never changes an
@@ -467,19 +578,21 @@ func (c *Client) Instructions() []ServerInstructions {
 	if c == nil {
 		return nil
 	}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if c.closed {
+	servers, err := c.snapshotServers()
+	if err != nil {
 		return nil
 	}
 	var instructions []ServerInstructions
-	for _, srv := range c.servers {
-		if srv.instructions == "" {
+	for _, srv := range servers {
+		srv.mu.RLock()
+		text := srv.instructions
+		srv.mu.RUnlock()
+		if text == "" {
 			continue
 		}
 		instructions = append(instructions, ServerInstructions{
 			Name:         srv.config.Name,
-			Instructions: srv.instructions,
+			Instructions: text,
 		})
 	}
 	return instructions
@@ -504,19 +617,33 @@ func (c *Client) Close() error {
 		c.mu.Lock()
 		c.closed = true
 		c.setupCancel()
-		servers := c.servers
+		servers := append([]*server(nil), c.servers...)
 		c.servers = nil
 		c.byName = nil
 		c.mu.Unlock()
 
-		// Connect holds setupWG until every session it created is either
-		// registered or closed. Waiting here makes Close's subprocess
-		// guarantee hold even when setup is still dialing or listing.
+		// Setup operations hold setupWG until every session they created is
+		// either registered or closed. Waiting here makes Close's subprocess
+		// and stream guarantee hold even when a connect or reconnect is still
+		// dialing or listing.
 		c.setupWG.Wait()
 
 		var errs []error
 		for _, srv := range servers {
-			if err := srv.session.Close(); err != nil {
+			srv.mu.Lock()
+			sess := srv.session
+			cancelSession := srv.sessionCancel
+			srv.session = nil
+			srv.sessionCtx = nil
+			srv.sessionCancel = nil
+			srv.mu.Unlock()
+			if cancelSession != nil {
+				cancelSession()
+			}
+			if sess == nil {
+				continue
+			}
+			if err := sess.Close(); err != nil {
 				errs = append(errs, fmt.Errorf("mcp: close server %q: %w", srv.config.Name, err))
 			}
 		}
@@ -525,20 +652,247 @@ func (c *Client) Close() error {
 	return c.closeErr
 }
 
-func (c *Client) session(name string) (session, error) {
+// Reconnect replaces one connected server's session with a new one. It closes
+// the old session before dialing, so at most one session exists at a time, and
+// refreshes the tool catalog from the new session. A failed reconnect leaves
+// the server without a session; a later Reconnect retries from the same
+// configuration. Resource and prompt caches are cleared so the next host call
+// reads them from the new session.
+func (c *Client) Reconnect(ctx context.Context, name string) error {
+	if c == nil {
+		return ErrClientClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	srv, err := c.lookupServer(name)
+	if err != nil {
+		return err
+	}
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return ErrClientClosed
+	}
+	c.setupWG.Add(1)
+	c.mu.Unlock()
+	defer c.setupWG.Done()
+
+	connectCtx, cancel := c.operationContext(ctx)
+	defer cancel()
+
+	srv.reconnectMu.Lock()
+	defer srv.reconnectMu.Unlock()
+
+	if err := connectCtx.Err(); err != nil {
+		return err
+	}
+
+	// Detach the old session under the lifecycle lock, then close it with no
+	// adapter lock held. A notification handler blocked on lifecycle can then
+	// observe the missing session and return, so session Close can drain.
+	srv.lifecycle.Lock()
+	srv.mu.Lock()
+	old := srv.session
+	cancelOld := srv.sessionCancel
+	srv.session = nil
+	srv.sessionCtx = nil
+	srv.sessionCancel = nil
+	srv.mu.Unlock()
+	srv.lifecycle.Unlock()
+	if cancelOld != nil {
+		cancelOld()
+	}
+	if old != nil {
+		if err := old.Close(); err != nil {
+			return fmt.Errorf("mcp: reconnect %q: close old session: %w", name, err)
+		}
+	}
+
+	srv.lifecycle.Lock()
+	sess, err := c.dial(connectCtx, srv.config, c.notifications(srv))
+	if err != nil {
+		srv.lifecycle.Unlock()
+		return fmt.Errorf("mcp: reconnect %q: %w", name, err)
+	}
+	tools, err := listTools(connectCtx, sess)
+	if err != nil {
+		srv.lifecycle.Unlock()
+		_ = sess.Close()
+		return fmt.Errorf("mcp: reconnect %q: %w", name, err)
+	}
+
+	instructions := ""
+	if initialization := sess.InitializeResult(); initialization != nil {
+		instructions = initialization.Instructions
+	}
+	sessionCtx, sessionCancel := context.WithCancel(context.Background())
+
+	srv.mu.Lock()
+	srv.session = sess
+	srv.sessionCtx = sessionCtx
+	srv.sessionCancel = sessionCancel
+	srv.tools = tools
+	srv.instructions = instructions
+	srv.resourcesLoaded = false
+	srv.resources = nil
+	srv.resourceTemplates = nil
+	srv.templatesLoaded = false
+	srv.promptsLoaded = false
+	srv.prompts = nil
+	srv.mu.Unlock()
+	srv.lifecycle.Unlock()
+	return nil
+}
+
+func (c *Client) lookupServer(name string) (*server, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if c.closed {
 		return nil, ErrClientClosed
 	}
 	srv, ok := c.byName[name]
-	if !ok || srv.session == nil {
+	if !ok {
 		return nil, fmt.Errorf("mcp: server %q is not connected", name)
 	}
-	return srv.session, nil
+	return srv, nil
 }
 
-func dialStdio(ctx context.Context, config ServerConfig) (session, error) {
+// sessionContext returns the session and a context that ends when the session
+// is replaced or closed. Callers combine it with their own context so a
+// reconnect or Close can cancel the in-flight request instead of waiting for an
+// unresponsive server.
+func (c *Client) sessionContext(name string) (session, context.Context, error) {
+	srv, err := c.lookupServer(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	srv.mu.RLock()
+	defer srv.mu.RUnlock()
+	if srv.session == nil || srv.sessionCtx == nil {
+		return nil, nil, fmt.Errorf("mcp: server %q is not connected", name)
+	}
+	return srv.session, srv.sessionCtx, nil
+}
+
+// operationContext bounds setup, catalog, and call work by the caller's
+// context, client shutdown, and any extra session lifetime contexts. Close
+// cancels setupCtx, so in-flight work returns instead of leaving a session
+// behind.
+func (c *Client) operationContext(parent context.Context, extra ...context.Context) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
+	stops := []func() bool{context.AfterFunc(c.setupCtx, cancel)}
+	for _, other := range extra {
+		if other != nil {
+			stops = append(stops, context.AfterFunc(other, cancel))
+		}
+	}
+	return ctx, func() {
+		for _, stop := range stops {
+			stop()
+		}
+		cancel()
+	}
+}
+
+func (c *Client) notifications(srv *server) notifications {
+	return notifications{
+		tools: func(ctx context.Context) {
+			c.refreshCatalog(ctx, srv, CatalogTools)
+		},
+		resources: func(ctx context.Context) {
+			c.refreshCatalog(ctx, srv, CatalogResources)
+		},
+		prompts: func(ctx context.Context) {
+			c.refreshCatalog(ctx, srv, CatalogPrompts)
+		},
+	}
+}
+
+// refreshCatalog updates one cached catalog and tells the host. A refresh
+// failure keeps the previous catalog and is reported in CatalogChange.Err.
+func (c *Client) refreshCatalog(ctx context.Context, srv *server, kind CatalogKind) {
+	change := CatalogChange{Server: srv.config.Name, Kind: kind}
+	change.Err = c.refreshCatalogLocked(ctx, srv, kind)
+	if errors.Is(change.Err, errRefreshObsolete) {
+		return
+	}
+
+	if c.onCatalogChange == nil {
+		return
+	}
+	c.mu.RLock()
+	closed := c.closed
+	c.mu.RUnlock()
+	if closed {
+		return
+	}
+	c.onCatalogChange(change)
+}
+
+func (c *Client) refreshCatalogLocked(ctx context.Context, srv *server, kind CatalogKind) error {
+	srv.lifecycle.Lock()
+	defer srv.lifecycle.Unlock()
+
+	srv.mu.RLock()
+	sess := srv.session
+	sessionCtx := srv.sessionCtx
+	srv.mu.RUnlock()
+	if sess == nil {
+		return errRefreshObsolete
+	}
+	refreshCtx, cancel := c.operationContext(ctx, sessionCtx)
+	defer cancel()
+
+	switch kind {
+	case CatalogTools:
+		tools, err := listTools(refreshCtx, sess)
+		if err != nil {
+			return fmt.Errorf("mcp: refresh %s for %q: %w", kind, srv.config.Name, err)
+		}
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		if srv.session != sess {
+			return errRefreshObsolete
+		}
+		srv.tools = tools
+	case CatalogResources:
+		resources, templates, err := listResourceCatalogs(refreshCtx, srv.config.Name, sess)
+		if err != nil {
+			return fmt.Errorf("mcp: refresh %s for %q: %w", kind, srv.config.Name, err)
+		}
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		if srv.session != sess {
+			return errRefreshObsolete
+		}
+		srv.resources = resources
+		srv.resourceTemplates = templates
+		srv.resourcesLoaded = true
+		srv.templatesLoaded = true
+	case CatalogPrompts:
+		prompts, err := listPrompts(refreshCtx, srv.config.Name, sess)
+		if err != nil {
+			return fmt.Errorf("mcp: refresh %s for %q: %w", kind, srv.config.Name, err)
+		}
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		if srv.session != sess {
+			return errRefreshObsolete
+		}
+		srv.prompts = prompts
+		srv.promptsLoaded = true
+	default:
+		return fmt.Errorf("mcp: unknown catalog kind %q", kind)
+	}
+	return nil
+}
+
+func dialStdio(ctx context.Context, config ServerConfig, notify notifications) (session, error) {
 	env, err := buildEnv(config.Env)
 	if err != nil {
 		return nil, err
@@ -547,7 +901,7 @@ func dialStdio(ctx context.Context, config ServerConfig) (session, error) {
 	command.Dir = config.Dir
 	command.Env = env
 
-	client := newSDKClient()
+	client := newSDKClient(notify)
 	sess, err := client.Connect(ctx, &sdk.CommandTransport{Command: command}, nil)
 	if err != nil {
 		return nil, fmt.Errorf("mcp: connect %q: %w", config.Name, err)
@@ -558,23 +912,38 @@ func dialStdio(ctx context.Context, config ServerConfig) (session, error) {
 // newSDKClient creates the SDK client used for every session. Multi-round-trip
 // requests are disabled because this adapter owns the elicitation loop and its
 // round bound; the SDK handler only answers server-initiated requests on
-// legacy revisions, where declining is the safe default.
-func newSDKClient() *sdk.Client {
-	return sdk.NewClient(
-		&sdk.Implementation{Name: "gojent", Version: "dev"},
-		&sdk.ClientOptions{
-			Capabilities: &sdk.ClientCapabilities{
-				Elicitation: &sdk.ElicitationCapabilities{
-					Form: &sdk.FormElicitationCapabilities{},
-					URL:  &sdk.URLElicitationCapabilities{},
-				},
-			},
-			MultiRoundTrip: &sdk.MultiRoundTripOptions{Disabled: true},
-			ElicitationHandler: func(context.Context, *sdk.ElicitRequest) (*sdk.ElicitResult, error) {
-				return &sdk.ElicitResult{Action: "decline"}, nil
+// legacy revisions, where declining is the safe default. The list-changed
+// handlers feed the adapter's catalog refresh; the SDK subscribes only to the
+// catalogs the server advertises.
+func newSDKClient(notify notifications) *sdk.Client {
+	options := &sdk.ClientOptions{
+		Capabilities: &sdk.ClientCapabilities{
+			Elicitation: &sdk.ElicitationCapabilities{
+				Form: &sdk.FormElicitationCapabilities{},
+				URL:  &sdk.URLElicitationCapabilities{},
 			},
 		},
-	)
+		MultiRoundTrip: &sdk.MultiRoundTripOptions{Disabled: true},
+		ElicitationHandler: func(context.Context, *sdk.ElicitRequest) (*sdk.ElicitResult, error) {
+			return &sdk.ElicitResult{Action: "decline"}, nil
+		},
+	}
+	if notify.tools != nil {
+		options.ToolListChangedHandler = func(ctx context.Context, _ *sdk.ToolListChangedRequest) {
+			notify.tools(ctx)
+		}
+	}
+	if notify.resources != nil {
+		options.ResourceListChangedHandler = func(ctx context.Context, _ *sdk.ResourceListChangedRequest) {
+			notify.resources(ctx)
+		}
+	}
+	if notify.prompts != nil {
+		options.PromptListChangedHandler = func(ctx context.Context, _ *sdk.PromptListChangedRequest) {
+			notify.prompts(ctx)
+		}
+	}
+	return sdk.NewClient(&sdk.Implementation{Name: "gojent", Version: "dev"}, options)
 }
 
 func listTools(ctx context.Context, sess session) ([]*sdk.Tool, error) {

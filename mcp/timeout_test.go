@@ -41,7 +41,7 @@ func TestConnectDeadlineFailsOneServerAndKeepsTheOther(t *testing.T) {
 		}}}, nil
 	}}
 	late := &fakeSession{}
-	client := newClient(func(ctx context.Context, config ServerConfig) (session, error) {
+	client := newClient(func(ctx context.Context, config ServerConfig, _ notifications) (session, error) {
 		if config.Name == "slow" {
 			// Return a session late; Connect must still enforce the deadline
 			// and close it.
@@ -90,7 +90,7 @@ func TestCatalogDeadlineClosesSession(t *testing.T) {
 		<-ctx.Done()
 		return &sdk.ListToolsResult{}, nil
 	}}
-	client := newClient(func(context.Context, ServerConfig) (session, error) {
+	client := newClient(func(_ context.Context, _ ServerConfig, _ notifications) (session, error) {
 		return sess, nil
 	})
 	t.Cleanup(func() { _ = client.Close() })
@@ -144,7 +144,7 @@ func TestCallDeadlineAndReuse(t *testing.T) {
 			}, nil
 		},
 	}
-	client := newClient(func(context.Context, ServerConfig) (session, error) {
+	client := newClient(func(_ context.Context, _ ServerConfig, _ notifications) (session, error) {
 		return sess, nil
 	})
 	t.Cleanup(func() { _ = client.Close() })
@@ -198,7 +198,7 @@ func TestCallWithExpiredCallerDeadlineMatchesTimeout(t *testing.T) {
 			InputSchema: map[string]any{"type": "object"},
 		}}}, nil
 	}}
-	client := newClient(func(context.Context, ServerConfig) (session, error) {
+	client := newClient(func(_ context.Context, _ ServerConfig, _ notifications) (session, error) {
 		return sess, nil
 	})
 	t.Cleanup(func() { _ = client.Close() })
@@ -243,7 +243,7 @@ func TestCallHonorsEarlierCallerDeadline(t *testing.T) {
 			return nil, ctx.Err()
 		},
 	}
-	client := newClient(func(context.Context, ServerConfig) (session, error) {
+	client := newClient(func(_ context.Context, _ ServerConfig, _ notifications) (session, error) {
 		return sess, nil
 	})
 	t.Cleanup(func() { _ = client.Close() })

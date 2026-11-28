@@ -75,8 +75,8 @@ func (e *AuthRequiredError) Error() string {
 // Unwrap reports ErrAuthRequired.
 func (e *AuthRequiredError) Unwrap() error { return ErrAuthRequired }
 
-func dialHTTP(ctx context.Context, config ServerConfig) (session, error) {
-	client := newSDKClient()
+func dialHTTP(ctx context.Context, config ServerConfig, notify notifications) (session, error) {
+	client := newSDKClient(notify)
 	sess, err := client.Connect(ctx, &sdk.StreamableClientTransport{
 		Endpoint:   config.URL,
 		HTTPClient: httpClient(config),
