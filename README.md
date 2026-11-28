@@ -487,12 +487,25 @@ annotations; the existing policy and approver remain the final gate, and a hint
 never approves a call. MCP servers validate their own input schemas; the
 adapter does not apply Gojent's schema subset to them.
 
+`Timeouts` bounds connection setup, catalog requests, and tool calls; zero
+fields use the package defaults, and a negative value disables that deadline.
+The caller's context is always an earlier bound. `MaxResultBytes` (zero uses
+`mcp.DefaultMaxResultBytes`) caps the bytes delivered to the model: text, file
+data, server-provided file metadata, and structured data. Text is truncated at
+a UTF-8 boundary, and oversized content is replaced by the fixed
+`mcp.TruncationMarker`, which is the only output allowed beyond the cap.
+Structured-only results carry the structured data plus a fixed marker text
+rather than duplicating the JSON as text. Text, image, audio, embedded
+resource, and resource-link content map to Gojent text and file parts;
+`isError` results surface as tool errors. Resources and prompts remain host
+APIs, never model tools.
+
 When a tool call asks for host input, `WithElicitationHandler` receives the
 form or URL elicitation. Retries are bounded, and a handler that declines,
 cancels, or returns an error produces a tool error; without a handler the
 client declines instead of blocking. This release supports stdio and
-Streamable HTTP transports, text tool results, elicitation, and the resources
-and prompts host APIs; rich tool results follow.
+Streamable HTTP transports, rich tool results, elicitation, and the resources
+and prompts host APIs; lifecycle refresh follows.
 
 ## Streaming
 

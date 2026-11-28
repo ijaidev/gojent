@@ -3,11 +3,15 @@
 // It is a client adapter. A Client connects to stdio and Streamable HTTP
 // servers, negotiates a protocol revision, lists each server's tools, and
 // exposes them as ordinary tools that implement
-// github.com/ijaidev/gojent/core/tool. Per-server allow and deny lists filter
-// the catalog before naming and collision checks, and server instructions are
-// exposed separately. Gojent's policy and approver remain the final gate for
-// every call. A tool call that needs host input uses multi-round-trip
-// elicitation and an optional ElicitationHandler.
+// github.com/ijaidev/gojent/core/tool. Tool results map MCP text, media,
+// embedded resources, resource links, and structured content into Gojent text,
+// file, and data values, bounded by a configurable size limit. Connect,
+// catalog, and call operations honor per-server deadlines and the caller's
+// context. Per-server allow and deny lists filter the catalog before naming
+// and collision checks, and server instructions are exposed separately. A tool
+// call that needs host input uses multi-round-trip elicitation and an optional
+// ElicitationHandler. Gojent's policy and approver remain the final gate for
+// every call.
 //
 // Resources and prompts stay host APIs: Resources, ResourceTemplates,
 // ReadResource, Prompts, and GetPrompt return Gojent parts and messages that
@@ -28,9 +32,21 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ijaidev/gojent/core/tool"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+const (
+	// DefaultConnectTimeout bounds connection setup when Timeouts.Connect is
+	// zero.
+	DefaultConnectTimeout = 30 * time.Second
+	// DefaultCatalogTimeout bounds a catalog listing when Timeouts.Catalog is
+	// zero.
+	DefaultCatalogTimeout = 30 * time.Second
+	// DefaultCallTimeout bounds a tool call when Timeouts.Call is zero.
+	DefaultCallTimeout = 2 * time.Minute
 )
 
 var (
@@ -42,6 +58,9 @@ var (
 	// ErrToolNameCollision reports two server tools whose names normalize to
 	// the same Gojent tool name.
 	ErrToolNameCollision = errors.New("mcp: tool name collision")
+	// ErrTimeout reports a connection, catalog, or tool call deadline that
+	// expired. Errors also match context.DeadlineExceeded.
+	ErrTimeout = errors.New("mcp: timeout")
 )
 
 // Status is a server connection state.
@@ -56,6 +75,33 @@ const (
 	// credentials were available.
 	StatusAuthRequired Status = "auth-required"
 )
+
+// Timeouts bounds one server's connection setup, catalog requests, and tool
+// calls. The caller's context is always an upper bound.
+type Timeouts struct {
+	// Connect bounds connection setup. Zero uses DefaultConnectTimeout; a
+	// negative value disables the deadline.
+	Connect time.Duration
+	// Catalog bounds a complete catalog listing, including every page. Zero
+	// uses DefaultCatalogTimeout; a negative value disables the deadline.
+	Catalog time.Duration
+	// Call bounds each tool call. Zero uses DefaultCallTimeout; a negative
+	// value disables the deadline.
+	Call time.Duration
+}
+
+func (t Timeouts) resolve() Timeouts {
+	if t.Connect == 0 {
+		t.Connect = DefaultConnectTimeout
+	}
+	if t.Catalog == 0 {
+		t.Catalog = DefaultCatalogTimeout
+	}
+	if t.Call == 0 {
+		t.Call = DefaultCallTimeout
+	}
+	return t
+}
 
 // ServerConfig configures one MCP server. Set exactly one of Command (stdio)
 // or URL (Streamable HTTP).
@@ -75,6 +121,15 @@ type ServerConfig struct {
 	// form. The child also receives a small platform minimum; it inherits no
 	// other host variables.
 	Env []string
+	// Timeouts bound connection setup, catalog requests, and tool calls. The
+	// zero value uses the package defaults.
+	Timeouts Timeouts
+	// MaxResultBytes bounds the payload bytes of a tool result delivered to
+	// the model, including text, file data, file metadata, and structured
+	// data. When content does not fit, the fixed TruncationMarker is the only
+	// output allowed beyond this limit. Zero uses DefaultMaxResultBytes; a
+	// negative value is invalid.
+	MaxResultBytes int64
 	// AllowedTools limits this server's tools to the listed MCP tool names. An
 	// empty list allows every tool. Names match the server's declared tool
 	// names exactly, before Gojent normalization.
@@ -137,10 +192,12 @@ type session interface {
 }
 
 type server struct {
-	config       ServerConfig
-	session      session
-	tools        []*sdk.Tool
-	instructions string
+	config         ServerConfig
+	timeouts       Timeouts
+	maxResultBytes int64
+	session        session
+	tools          []*sdk.Tool
+	instructions   string
 }
 
 // Option configures a Client at construction.
@@ -203,8 +260,9 @@ func newClient(dial func(context.Context, ServerConfig) (session, error), option
 // statuses follow the config order; a per-server failure is reported on its
 // status instead of as the function error.
 //
-// Connect calls dial and list requests with ctx. It may be called only once;
-// reconnect is a separate operation.
+// Connect bounds each dial by the server's connect timeout and each catalog
+// listing by its catalog timeout, in addition to ctx. It may be called only
+// once; reconnect is a separate operation.
 func (c *Client) Connect(ctx context.Context, configs []ServerConfig) ([]ServerStatus, error) {
 	if c == nil {
 		return nil, ErrClientClosed
@@ -243,14 +301,54 @@ func (c *Client) Connect(ctx context.Context, configs []ServerConfig) ([]ServerS
 		status := ServerStatus{Name: config.Name}
 		if ctxErr := connectCtx.Err(); ctxErr != nil {
 			status.Status = StatusFailed
-			status.Err = ctxErr
+			status.Err = contextOperationError("connect", ctxErr)
 			statuses = append(statuses, status)
 			continue
 		}
-		sess, err := c.dial(connectCtx, *config)
+		timeouts := config.Timeouts.resolve()
+
+		dialCtx, dialCancel := withDeadline(connectCtx, timeouts.Connect)
+		sess, err := c.dial(dialCtx, *config)
+		switch {
+		case err == nil && sess == nil:
+			err = errors.New("mcp: dial returned no session")
+		case err == nil:
+			// A dial that returns after its deadline is still a timeout.
+			// Caller cancellation is also final; client shutdown is not, so
+			// addServer can report ErrClientClosed.
+			if ctxErr := dialCtx.Err(); errors.Is(ctxErr, context.DeadlineExceeded) {
+				err = ctxErr
+			} else if ctxErr := ctx.Err(); ctxErr != nil {
+				err = ctxErr
+			}
+		}
+		if err != nil {
+			err = operationError("connect", err, connectCtx, dialCtx)
+			if sess != nil {
+				_ = sess.Close()
+				sess = nil
+			}
+		}
+		dialCancel()
+
 		if err == nil {
 			var tools []*sdk.Tool
-			tools, err = listTools(connectCtx, sess)
+			catalogCtx, catalogCancel := withDeadline(connectCtx, timeouts.Catalog)
+			tools, err = listTools(catalogCtx, sess)
+			if err == nil {
+				// A catalog that returns after its deadline is still a
+				// timeout. Client shutdown is not final here, so addServer
+				// can report ErrClientClosed.
+				if ctxErr := catalogCtx.Err(); errors.Is(ctxErr, context.DeadlineExceeded) {
+					err = ctxErr
+				} else if ctxErr := ctx.Err(); ctxErr != nil {
+					err = ctxErr
+				}
+			}
+			if err != nil {
+				err = operationError("list tools", err, connectCtx, catalogCtx)
+			}
+			catalogCancel()
 			if err == nil {
 				initialization := sess.InitializeResult()
 				version := ""
@@ -260,10 +358,12 @@ func (c *Client) Connect(ctx context.Context, configs []ServerConfig) ([]ServerS
 					instructions = initialization.Instructions
 				}
 				err = c.addServer(&server{
-					config:       cloneConfig(*config),
-					session:      sess,
-					tools:        tools,
-					instructions: instructions,
+					config:         cloneConfig(*config),
+					timeouts:       timeouts,
+					maxResultBytes: resolveMaxResultBytes(config.MaxResultBytes),
+					session:        sess,
+					tools:          tools,
+					instructions:   instructions,
 				})
 				if err == nil {
 					status.Status = StatusConnected
@@ -346,11 +446,13 @@ func (c *Client) Tools() ([]tool.Tool, error) {
 				return nil, fmt.Errorf("mcp: server %q tool %q: %w", srv.config.Name, definition.Name, err)
 			}
 			tools = append(tools, &serverTool{
-				client:     c,
-				server:     srv.config.Name,
-				name:       name,
-				definition: definition,
-				schema:     schema,
+				client:         c,
+				server:         srv.config.Name,
+				name:           name,
+				definition:     definition,
+				schema:         schema,
+				timeouts:       srv.timeouts,
+				maxResultBytes: srv.maxResultBytes,
 			})
 		}
 	}
@@ -527,6 +629,9 @@ func validateConfigs(configs []ServerConfig) error {
 		}
 		seen[normalized] = config.Name
 
+		if config.MaxResultBytes < 0 {
+			return fmt.Errorf("mcp: server %q: max result bytes must not be negative", config.Name)
+		}
 		hasCommand := strings.TrimSpace(config.Command) != ""
 		hasURL := strings.TrimSpace(config.URL) != ""
 		switch {
@@ -551,6 +656,34 @@ func validateConfigs(configs []ServerConfig) error {
 		}
 	}
 	return nil
+}
+
+// withDeadline applies one operation's deadline. A non-positive timeout
+// disables it and leaves the parent's deadline authoritative.
+func withDeadline(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout <= 0 {
+		return context.WithCancel(parent)
+	}
+	return context.WithTimeout(parent, timeout)
+}
+
+// operationError classifies an error from an operation whose context is
+// derived from parent. The earlier deadline wins.
+func operationError(op string, err error, parent, derived context.Context) error {
+	if ctxErr := parent.Err(); ctxErr != nil {
+		return contextOperationError(op, ctxErr)
+	}
+	if ctxErr := derived.Err(); ctxErr != nil {
+		return contextOperationError(op, ctxErr)
+	}
+	return fmt.Errorf("mcp: %s: %w", op, err)
+}
+
+func contextOperationError(op string, err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%w: %s: %w", ErrTimeout, op, err)
+	}
+	return fmt.Errorf("mcp: %s: %w", op, err)
 }
 
 func cloneConfig(config ServerConfig) ServerConfig {

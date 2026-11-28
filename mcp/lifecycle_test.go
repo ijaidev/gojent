@@ -19,6 +19,7 @@ type fakeSession struct {
 	closeRelease chan struct{}
 	startOnce    sync.Once
 	list         func(context.Context) (*sdk.ListToolsResult, error)
+	call         func(context.Context, *sdk.CallToolParams) (*sdk.CallToolResult, error)
 }
 
 func (f *fakeSession) ListTools(ctx context.Context, _ *sdk.ListToolsParams) (*sdk.ListToolsResult, error) {
@@ -28,7 +29,10 @@ func (f *fakeSession) ListTools(ctx context.Context, _ *sdk.ListToolsParams) (*s
 	return &sdk.ListToolsResult{}, nil
 }
 
-func (f *fakeSession) CallTool(context.Context, *sdk.CallToolParams) (*sdk.CallToolResult, error) {
+func (f *fakeSession) CallTool(ctx context.Context, params *sdk.CallToolParams) (*sdk.CallToolResult, error) {
+	if f.call != nil {
+		return f.call(ctx, params)
+	}
 	return &sdk.CallToolResult{}, nil
 }
 

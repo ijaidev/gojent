@@ -9,7 +9,6 @@ import (
 	"io"
 	"strings"
 
-	"github.com/ijaidev/gojent/core/llm"
 	"github.com/ijaidev/gojent/core/tool"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -19,7 +18,8 @@ var (
 	// contains the server's text content so the model can correct itself.
 	ErrToolError = errors.New("mcp: server reported a tool error")
 	// ErrUnsupportedContent reports content the adapter cannot map to a Gojent
-	// part. Content is never dropped silently.
+	// part or payload. The result includes an explicit marker; content is never
+	// dropped silently.
 	ErrUnsupportedContent = errors.New("mcp: unsupported content")
 )
 
@@ -32,11 +32,13 @@ var _ tool.Tool = (*serverTool)(nil)
 // full JSON Schema dialect, so the adapter must not apply Gojent's subset
 // validator.
 type serverTool struct {
-	client     *Client
-	server     string
-	name       string
-	definition *sdk.Tool
-	schema     map[string]any
+	client         *Client
+	server         string
+	name           string
+	definition     *sdk.Tool
+	schema         map[string]any
+	timeouts       Timeouts
+	maxResultBytes int64
 }
 
 // Spec returns the tool description exposed to the model.
@@ -84,7 +86,7 @@ func (t *serverTool) Execute(ctx context.Context, call tool.Call) (tool.Result, 
 		return tool.Result{}, errors.New("mcp: tool is not configured")
 	}
 	if err := ctx.Err(); err != nil {
-		return tool.Result{}, fmt.Errorf("mcp: tool %s: %w", t.name, err)
+		return tool.Result{}, contextOperationError("tool "+t.name, err)
 	}
 
 	sess, err := t.client.session(t.server)
@@ -96,18 +98,32 @@ func (t *serverTool) Execute(ctx context.Context, call tool.Call) (tool.Result, 
 		return tool.Result{}, fmt.Errorf("mcp: tool %s: %w", t.name, err)
 	}
 
-	result, err := t.call(ctx, sess, arguments)
-	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return tool.Result{}, fmt.Errorf("mcp: tool %s: %w", t.name, ctxErr)
-		}
-		return tool.Result{}, fmt.Errorf("mcp: tool %s: %w", t.name, err)
+	callCtx, cancel := withDeadline(ctx, t.timeouts.Call)
+	defer cancel()
+
+	result, err := t.call(callCtx, sess, arguments)
+	if err == nil && callCtx.Err() != nil {
+		// A call that returns after its deadline is still a timeout.
+		err = callCtx.Err()
 	}
-	mapped, err := mapResult(result)
+	if err != nil {
+		return tool.Result{}, t.callError(ctx, callCtx, err)
+	}
+	mapped, err := mapResult(result, t.maxResultBytes)
 	if err != nil {
 		return mapped, fmt.Errorf("mcp: tool %s: %w", t.name, err)
 	}
 	return mapped, nil
+}
+
+func (t *serverTool) callError(parent, bounded context.Context, err error) error {
+	if ctxErr := parent.Err(); ctxErr != nil {
+		return contextOperationError("tool "+t.name, ctxErr)
+	}
+	if ctxErr := bounded.Err(); ctxErr != nil {
+		return contextOperationError("tool "+t.name, ctxErr)
+	}
+	return fmt.Errorf("mcp: tool %s: %w", t.name, err)
 }
 
 // call sends the tool call and answers multi-round-trip input requests until
@@ -183,49 +199,6 @@ func decodeArguments(raw json.RawMessage) (any, error) {
 		return nil, fmt.Errorf("%w: arguments must be a JSON object", tool.ErrInvalidInput)
 	}
 	return arguments, nil
-}
-
-func mapResult(result *sdk.CallToolResult) (tool.Result, error) {
-	if result == nil {
-		return tool.Result{}, nil
-	}
-
-	parts := make([]llm.Part, 0, len(result.Content))
-	var unsupported error
-	var text strings.Builder
-	for _, content := range result.Content {
-		textContent, ok := content.(*sdk.TextContent)
-		if !ok || textContent == nil {
-			if unsupported == nil {
-				unsupported = fmt.Errorf("%w: %T", ErrUnsupportedContent, content)
-			}
-			continue
-		}
-		if textContent.Text == "" {
-			continue
-		}
-		parts = append(parts, llm.NewTextPart(textContent.Text))
-		if text.Len() > 0 {
-			text.WriteString("\n")
-		}
-		text.WriteString(textContent.Text)
-	}
-
-	mapped := tool.Result{Content: parts}
-	if result.StructuredContent != nil {
-		mapped.Data = result.StructuredContent
-	}
-	if result.IsError {
-		message := strings.TrimSpace(text.String())
-		if message == "" {
-			message = "no error text was returned"
-		}
-		return mapped, fmt.Errorf("%w: %s", ErrToolError, message)
-	}
-	if unsupported != nil {
-		return mapped, unsupported
-	}
-	return mapped, nil
 }
 
 func toolName(server, name string) (string, error) {
