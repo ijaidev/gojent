@@ -261,7 +261,7 @@ cannot leave a transcript with unanswered tool calls.
 | [`core/tool`](core/tool) | `Tool`, typed `Config`, JSON Schema generation and validation. |
 | [`core/session`](core/session) | `Session` identity, the two-method `Store` contract, `Memory`. |
 | [`tools`](tools) | Ready-made filesystem, command, web, and task tools. |
-| [`mcp`](mcp) | Client adapter for stdio MCP servers (separate module). |
+| [`mcp`](mcp) | Client adapter for stdio and Streamable HTTP MCP servers (separate module). |
 | [`providers/mockllm`](providers/mockllm) | Deterministic model for tests and examples (root module). |
 | [`providers/anthropic`](providers/anthropic) | Anthropic Messages adapter (separate module). |
 | [`providers/google`](providers/google) | Google Gemini adapter (separate module). |
@@ -450,13 +450,34 @@ if err != nil {
 // (*agent.Agent).GenerateMessages.
 ```
 
-`Env` is the complete child environment allowlist; the child also receives a
-small platform minimum and no other host variables. Tools are named
-`<server>_<tool>` with ASCII normalization, and a name collision is an error
-before any model call. `AllowedTools` and `DeniedTools` match the server's
-declared tool names before normalization and are applied before collision
-detection; an empty allow list permits every tool, and a denied name wins over
-an allowed one.
+An HTTP server replaces `Command` with `URL` and optionally adds static
+`Headers`, an injected `HTTPClient`, and an `Auth` hook:
+
+```go
+statuses, err := client.Connect(ctx, []mcp.ServerConfig{{
+	Name:    "remote",
+	URL:     "https://mcp.example.com/mcp",
+	Headers: map[string]string{"X-API-Key": apiKey},
+	Auth:    hook, // implements mcp.AuthHook
+}})
+```
+
+Plain HTTP is accepted only for loopback hosts. The default client keeps Go's
+redirect policy; a custom `HTTPClient` is responsible for its own redirect and
+SSRF policy, and static headers and credentials are not forwarded to a
+different host after a redirect. `AuthHook.Apply` installs credentials on every
+request, and `AuthHook.Challenge` handles a 401 or 403 and may retry once.
+Hooks own token refresh and storage; the adapter never logs or returns header
+values. A server that requires credentials it cannot obtain reports
+`mcp.StatusAuthRequired`.
+
+`Env` is the complete child environment allowlist for stdio servers; the child
+also receives a small platform minimum and no other host variables. Tools are
+named `<server>_<tool>` with ASCII normalization, and a name collision is an
+error before any model call. `AllowedTools` and `DeniedTools` match the
+server's declared tool names before normalization and are applied before
+collision detection; an empty allow list permits every tool, and a denied name
+wins over an allowed one.
 
 `client.Instructions()` exposes the guidance each server returned during
 initialization. Gojent never adds it to an agent's system prompt, so the host
@@ -468,9 +489,9 @@ adapter does not apply Gojent's schema subset to them.
 When a tool call asks for host input, `WithElicitationHandler` receives the
 form or URL elicitation. Retries are bounded, and a handler that declines,
 cancels, or returns an error produces a tool error; without a handler the
-client declines instead of blocking. This release supports stdio servers, text
-tool results, elicitation, and the resources and prompts host APIs; Streamable
-HTTP and rich tool results follow.
+client declines instead of blocking. This release supports stdio and
+Streamable HTTP transports, text tool results, elicitation, and the resources
+and prompts host APIs; rich tool results follow.
 
 ## Streaming
 
