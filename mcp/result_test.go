@@ -99,8 +99,8 @@ func TestMapResultTruncatesText(t *testing.T) {
 	if got := result.Content[0].(*llm.TextPart).Text; got != "01234567" {
 		t.Fatalf("prefix = %q, want 01234567", got)
 	}
-	if got := result.Content[1].(*llm.TextPart).Text; got != TruncationMarker+"]" {
-		t.Fatalf("marker = %q, want %q", got, TruncationMarker+"]")
+	if got := result.Content[1].(*llm.TextPart).Text; got != TruncationMarker {
+		t.Fatalf("marker = %q, want %q", got, TruncationMarker)
 	}
 	if got := strings.Count(result.Text(), TruncationMarker); got != 1 {
 		t.Fatalf("markers = %d, want 1", got)

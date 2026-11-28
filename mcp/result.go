@@ -19,10 +19,9 @@ const (
 	// ServerConfig.MaxResultBytes is zero. It leaves room for a typical image
 	// while preventing multi-megabyte text floods.
 	DefaultMaxResultBytes int64 = 4 << 20
-	// TruncationMarker begins the text that replaces content omitted by the
-	// result size limit. A marker may append details, such as the omitted
-	// content type and size, before its closing bracket.
-	TruncationMarker = "[mcp: result truncated"
+	// TruncationMarker is the text that follows content omitted by the result
+	// size limit. An omission detail may precede it.
+	TruncationMarker = "[mcp: result truncated]"
 )
 
 func resolveMaxResultBytes(maxBytes int64) int64 {
@@ -101,7 +100,7 @@ func mapResult(result *sdk.CallToolResult, maxBytes int64) (tool.Result, error) 
 			mapper.remaining -= int64(len(encoded))
 			mapper.data = result.StructuredContent
 		} else {
-			mapper.truncate(fmt.Sprintf("omitted structured content, %d bytes", len(encoded)))
+			mapper.truncate(fmt.Sprintf("structured content, %d bytes", len(encoded)))
 		}
 	}
 
@@ -188,7 +187,7 @@ func (m *resultMapper) file(data []byte, mimeType, filename string) {
 		m.remaining -= int64(len(data))
 		return
 	}
-	m.truncate(fmt.Sprintf("omitted %s content, %d bytes", mimeType, len(data)))
+	m.truncate(fmt.Sprintf("%s content, %d bytes", mimeType, len(data)))
 }
 
 func (m *resultMapper) truncate(detail string) {
@@ -197,11 +196,10 @@ func (m *resultMapper) truncate(detail string) {
 	}
 	m.truncated = true
 	m.remaining = 0
-	marker := TruncationMarker + "]"
 	if detail != "" {
-		marker = TruncationMarker + ": " + detail + "]"
+		m.parts = append(m.parts, llm.NewTextPart("[mcp: omitted "+detail+"]"))
 	}
-	m.parts = append(m.parts, llm.NewTextPart(marker))
+	m.parts = append(m.parts, llm.NewTextPart(TruncationMarker))
 }
 
 // truncateUTF8 returns at most limit bytes of value without splitting a UTF-8
