@@ -19,10 +19,10 @@
 //
 // A server's list-changed notification refreshes the affected catalog cache
 // and invokes the handler registered with WithCatalogChangeHandler. A running
-// agent keeps the tool
-// list it was built with, so the host opts in by rebuilding from the new
-// catalog. Reconnect replaces one server's session after closing the old one,
-// and Close stops every session, subprocess, and notification stream.
+// agent keeps the tool list it was built with, so the host opts in by
+// rebuilding from the new catalog. Reconnect replaces one server's session
+// after closing the old one, and Close stops every session, subprocess, and
+// notification stream.
 //
 // The adapter only connects to servers; it never serves MCP.
 package mcp
