@@ -50,12 +50,49 @@ type PromptResult struct {
 	Messages []llm.Message
 }
 
-// Prompts returns one server's complete prompt list, following pagination.
+// Prompts returns one server's complete prompt list, following pagination. The
+// list is cached and refreshed when the server signals a prompts list change or
+// after Reconnect.
 func (c *Client) Prompts(ctx context.Context, server string) ([]Prompt, error) {
-	sess, err := c.session(server)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	srv, err := c.lookupServer(server)
 	if err != nil {
 		return nil, err
 	}
+	srv.lifecycle.Lock()
+	defer srv.lifecycle.Unlock()
+
+	srv.mu.RLock()
+	if srv.promptsLoaded {
+		prompts := clonePrompts(srv.prompts)
+		srv.mu.RUnlock()
+		return prompts, nil
+	}
+	sess := srv.session
+	sessionCtx := srv.sessionCtx
+	srv.mu.RUnlock()
+	if sess == nil {
+		return nil, fmt.Errorf("mcp: server %q is not connected", server)
+	}
+	listCtx, cancel := c.operationContext(ctx, sessionCtx)
+	defer cancel()
+
+	prompts, err := listPrompts(listCtx, server, sess)
+	if err != nil {
+		return nil, err
+	}
+	srv.mu.Lock()
+	if srv.session == sess {
+		srv.prompts = prompts
+		srv.promptsLoaded = true
+	}
+	srv.mu.Unlock()
+	return clonePrompts(prompts), nil
+}
+
+func listPrompts(ctx context.Context, server string, sess session) ([]Prompt, error) {
 	listed, err := listAll(ctx, "prompts", func(ctx context.Context, cursor string) ([]*sdk.Prompt, string, error) {
 		result, err := sess.ListPrompts(ctx, &sdk.ListPromptsParams{Cursor: cursor})
 		if err != nil {
@@ -95,6 +132,14 @@ func (c *Client) Prompts(ctx context.Context, server string) ([]Prompt, error) {
 	return prompts, nil
 }
 
+func clonePrompts(prompts []Prompt) []Prompt {
+	cloned := append([]Prompt(nil), prompts...)
+	for index := range cloned {
+		cloned[index].Arguments = append([]PromptArgument(nil), cloned[index].Arguments...)
+	}
+	return cloned
+}
+
 // GetPrompt resolves one prompt with the given arguments. The server resolves
 // argument templating; every message maps to a Gojent message, content is never
 // dropped silently, and empty content is reported as ErrEmptyContent.
@@ -102,16 +147,18 @@ func (c *Client) GetPrompt(ctx context.Context, server, name string, arguments m
 	if strings.TrimSpace(name) == "" {
 		return nil, errors.New("mcp: get prompt: name is required")
 	}
-	sess, err := c.session(server)
+	sess, sessionCtx, err := c.sessionContext(server)
 	if err != nil {
 		return nil, err
 	}
-	result, err := sess.GetPrompt(ctx, &sdk.GetPromptParams{
+	getCtx, cancel := c.operationContext(ctx, sessionCtx)
+	defer cancel()
+	result, err := sess.GetPrompt(getCtx, &sdk.GetPromptParams{
 		Name:      name,
 		Arguments: cloneArguments(arguments),
 	})
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
+		if ctxErr := getCtx.Err(); ctxErr != nil {
 			return nil, fmt.Errorf("mcp: get prompt %q: %w", name, ctxErr)
 		}
 		return nil, fmt.Errorf("mcp: get prompt %q: %w", name, err)

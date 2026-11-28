@@ -503,9 +503,31 @@ APIs, never model tools.
 When a tool call asks for host input, `WithElicitationHandler` receives the
 form or URL elicitation. Retries are bounded, and a handler that declines,
 cancels, or returns an error produces a tool error; without a handler the
-client declines instead of blocking. This release supports stdio and
-Streamable HTTP transports, rich tool results, elicitation, and the resources
-and prompts host APIs; lifecycle refresh follows.
+client declines instead of blocking.
+
+A server's tools, resources, or prompts list-changed notification refreshes the
+affected catalog and invokes the host callback. A running agent keeps the tool
+list it was built with; the host opts in by rebuilding from the new catalog:
+
+```go
+client := mcp.New(mcp.WithCatalogChangeHandler(func(change mcp.CatalogChange) {
+	if change.Err != nil {
+		log.Printf("%s %s refresh failed: %v", change.Server, change.Kind, change.Err)
+		return
+	}
+	// New runs can use client.Tools(), Resources(), or Prompts() again.
+}))
+```
+
+`client.Reconnect(ctx, "workspace")` replaces one server's session: it cancels
+and closes the old session before dialing, refreshes the tool catalog, and
+leaves every other server usable. Catalog callbacks run off the notification
+path, so they may call `Reconnect`. `Close` closes each session, subprocess or
+HTTP stream, and notification stream, then waits for in-flight callbacks.
+
+This release supports stdio and Streamable HTTP transports, rich tool results,
+elicitation, catalog refresh, explicit reconnect, and the resources and prompts
+host APIs.
 
 ## Streaming
 

@@ -62,11 +62,104 @@ type ResourceContent struct {
 }
 
 // Resources returns one server's complete resource list, following pagination.
+// The list is cached and refreshed when the server signals a resources list
+// change or after Reconnect.
 func (c *Client) Resources(ctx context.Context, server string) ([]Resource, error) {
-	sess, err := c.session(server)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	srv, err := c.lookupServer(server)
 	if err != nil {
 		return nil, err
 	}
+	srv.lifecycle.Lock()
+	defer srv.lifecycle.Unlock()
+
+	srv.mu.RLock()
+	if srv.resourcesLoaded {
+		resources := cloneResources(srv.resources)
+		srv.mu.RUnlock()
+		return resources, nil
+	}
+	sess := srv.session
+	sessionCtx := srv.sessionCtx
+	srv.mu.RUnlock()
+	if sess == nil {
+		return nil, fmt.Errorf("mcp: server %q is not connected", server)
+	}
+	listCtx, cancel := c.operationContext(ctx, sessionCtx)
+	defer cancel()
+
+	resources, err := listResources(listCtx, server, sess)
+	if err != nil {
+		return nil, err
+	}
+	srv.mu.Lock()
+	if srv.session == sess {
+		srv.resources = resources
+		srv.resourcesLoaded = true
+	}
+	srv.mu.Unlock()
+	return cloneResources(resources), nil
+}
+
+// ResourceTemplates returns one server's complete resource template list,
+// following pagination. The list is cached and refreshed when the server
+// signals a resources list change or after Reconnect.
+func (c *Client) ResourceTemplates(ctx context.Context, server string) ([]ResourceTemplate, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	srv, err := c.lookupServer(server)
+	if err != nil {
+		return nil, err
+	}
+	srv.lifecycle.Lock()
+	defer srv.lifecycle.Unlock()
+
+	srv.mu.RLock()
+	if srv.templatesLoaded {
+		templates := cloneTemplates(srv.resourceTemplates)
+		srv.mu.RUnlock()
+		return templates, nil
+	}
+	sess := srv.session
+	sessionCtx := srv.sessionCtx
+	srv.mu.RUnlock()
+	if sess == nil {
+		return nil, fmt.Errorf("mcp: server %q is not connected", server)
+	}
+	listCtx, cancel := c.operationContext(ctx, sessionCtx)
+	defer cancel()
+
+	templates, err := listResourceTemplates(listCtx, server, sess)
+	if err != nil {
+		return nil, err
+	}
+	srv.mu.Lock()
+	if srv.session == sess {
+		srv.resourceTemplates = templates
+		srv.templatesLoaded = true
+	}
+	srv.mu.Unlock()
+	return cloneTemplates(templates), nil
+}
+
+// listResourceCatalogs refreshes resources and templates together. A failure in
+// either list keeps the previous catalog.
+func listResourceCatalogs(ctx context.Context, server string, sess session) ([]Resource, []ResourceTemplate, error) {
+	resources, err := listResources(ctx, server, sess)
+	if err != nil {
+		return nil, nil, err
+	}
+	templates, err := listResourceTemplates(ctx, server, sess)
+	if err != nil {
+		return nil, nil, err
+	}
+	return resources, templates, nil
+}
+
+func listResources(ctx context.Context, server string, sess session) ([]Resource, error) {
 	listed, err := listAll(ctx, "resources", func(ctx context.Context, cursor string) ([]*sdk.Resource, string, error) {
 		result, err := sess.ListResources(ctx, &sdk.ListResourcesParams{Cursor: cursor})
 		if err != nil {
@@ -77,7 +170,24 @@ func (c *Client) Resources(ctx context.Context, server string) ([]Resource, erro
 	if err != nil {
 		return nil, err
 	}
+	return mapResources(server, listed)
+}
 
+func listResourceTemplates(ctx context.Context, server string, sess session) ([]ResourceTemplate, error) {
+	listed, err := listAll(ctx, "resource templates", func(ctx context.Context, cursor string) ([]*sdk.ResourceTemplate, string, error) {
+		result, err := sess.ListResourceTemplates(ctx, &sdk.ListResourceTemplatesParams{Cursor: cursor})
+		if err != nil {
+			return nil, "", err
+		}
+		return result.ResourceTemplates, result.NextCursor, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return mapResourceTemplates(server, listed)
+}
+
+func mapResources(server string, listed []*sdk.Resource) ([]Resource, error) {
 	resources := make([]Resource, 0, len(listed))
 	for _, item := range listed {
 		if item == nil {
@@ -96,24 +206,7 @@ func (c *Client) Resources(ctx context.Context, server string) ([]Resource, erro
 	return resources, nil
 }
 
-// ResourceTemplates returns one server's complete resource template list,
-// following pagination.
-func (c *Client) ResourceTemplates(ctx context.Context, server string) ([]ResourceTemplate, error) {
-	sess, err := c.session(server)
-	if err != nil {
-		return nil, err
-	}
-	listed, err := listAll(ctx, "resource templates", func(ctx context.Context, cursor string) ([]*sdk.ResourceTemplate, string, error) {
-		result, err := sess.ListResourceTemplates(ctx, &sdk.ListResourceTemplatesParams{Cursor: cursor})
-		if err != nil {
-			return nil, "", err
-		}
-		return result.ResourceTemplates, result.NextCursor, nil
-	})
-	if err != nil {
-		return nil, err
-	}
-
+func mapResourceTemplates(server string, listed []*sdk.ResourceTemplate) ([]ResourceTemplate, error) {
 	templates := make([]ResourceTemplate, 0, len(listed))
 	for _, item := range listed {
 		if item == nil {
@@ -131,6 +224,14 @@ func (c *Client) ResourceTemplates(ctx context.Context, server string) ([]Resour
 	return templates, nil
 }
 
+func cloneResources(resources []Resource) []Resource {
+	return append([]Resource(nil), resources...)
+}
+
+func cloneTemplates(templates []ResourceTemplate) []ResourceTemplate {
+	return append([]ResourceTemplate(nil), templates...)
+}
+
 // ReadResource reads one resource from a server. Every returned content maps to
 // a text part or a file part with a MIME type; content is never dropped, and
 // empty payloads are reported as ErrEmptyContent.
@@ -138,13 +239,15 @@ func (c *Client) ReadResource(ctx context.Context, server, uri string) ([]Resour
 	if strings.TrimSpace(uri) == "" {
 		return nil, errors.New("mcp: read resource: uri is required")
 	}
-	sess, err := c.session(server)
+	sess, sessionCtx, err := c.sessionContext(server)
 	if err != nil {
 		return nil, err
 	}
-	result, err := sess.ReadResource(ctx, &sdk.ReadResourceParams{URI: uri})
+	readCtx, cancel := c.operationContext(ctx, sessionCtx)
+	defer cancel()
+	result, err := sess.ReadResource(readCtx, &sdk.ReadResourceParams{URI: uri})
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
+		if ctxErr := readCtx.Err(); ctxErr != nil {
 			return nil, fmt.Errorf("mcp: read resource %q: %w", uri, ctxErr)
 		}
 		return nil, fmt.Errorf("mcp: read resource %q: %w", uri, err)

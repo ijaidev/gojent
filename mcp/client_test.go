@@ -348,7 +348,7 @@ func TestCloseReleasesTools(t *testing.T) {
 }
 
 func TestConnectValidation(t *testing.T) {
-	client := newClient(func(context.Context, ServerConfig) (session, error) {
+	client := newClient(func(context.Context, ServerConfig, notifications) (session, error) {
 		t.Fatal("dial called for invalid config")
 		return nil, nil
 	})
@@ -397,8 +397,8 @@ func echoHandler(_ context.Context, request *sdk.CallToolRequest) (*sdk.CallTool
 	}, nil
 }
 
-func inMemoryDial(servers map[string]*sdk.Server) func(context.Context, ServerConfig) (session, error) {
-	return func(ctx context.Context, config ServerConfig) (session, error) {
+func inMemoryDial(servers map[string]*sdk.Server) dialFunc {
+	return func(ctx context.Context, config ServerConfig, notify notifications) (session, error) {
 		server := servers[config.Name]
 		if server == nil {
 			return nil, fmt.Errorf("no test server %q", config.Name)
@@ -409,17 +409,17 @@ func inMemoryDial(servers map[string]*sdk.Server) func(context.Context, ServerCo
 			// client session closes the transport and stops Run.
 			_ = server.Run(context.Background(), serverTransport)
 		}()
-		client := newSDKClient()
+		client := newSDKClient(notify)
 		return client.Connect(ctx, clientTransport, nil)
 	}
 }
 
-func failingDial(next func(context.Context, ServerConfig) (session, error), name string, err error) func(context.Context, ServerConfig) (session, error) {
-	return func(ctx context.Context, config ServerConfig) (session, error) {
+func failingDial(next dialFunc, name string, err error) dialFunc {
+	return func(ctx context.Context, config ServerConfig, notify notifications) (session, error) {
 		if config.Name == name {
 			return nil, err
 		}
-		return next(ctx, config)
+		return next(ctx, config, notify)
 	}
 }
 

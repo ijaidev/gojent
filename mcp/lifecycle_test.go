@@ -2,11 +2,13 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/ijaidev/gojent/core/tool"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -20,13 +22,17 @@ type fakeSession struct {
 	startOnce    sync.Once
 	list         func(context.Context) (*sdk.ListToolsResult, error)
 	call         func(context.Context, *sdk.CallToolParams) (*sdk.CallToolResult, error)
+	tools        []*sdk.Tool
+	initialize   *sdk.InitializeResult
 }
 
 func (f *fakeSession) ListTools(ctx context.Context, _ *sdk.ListToolsParams) (*sdk.ListToolsResult, error) {
 	if f.list != nil {
 		return f.list(ctx)
 	}
-	return &sdk.ListToolsResult{}, nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return &sdk.ListToolsResult{Tools: append([]*sdk.Tool(nil), f.tools...)}, nil
 }
 
 func (f *fakeSession) CallTool(ctx context.Context, params *sdk.CallToolParams) (*sdk.CallToolResult, error) {
@@ -57,6 +63,11 @@ func (f *fakeSession) GetPrompt(context.Context, *sdk.GetPromptParams) (*sdk.Get
 }
 
 func (f *fakeSession) InitializeResult() *sdk.InitializeResult {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.initialize != nil {
+		return f.initialize
+	}
 	return &sdk.InitializeResult{ProtocolVersion: "2026-07-28"}
 }
 
@@ -97,7 +108,7 @@ func TestCloseWaitsForInFlightConnect(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	sess := &fakeSession{}
-	client := newClient(func(context.Context, ServerConfig) (session, error) {
+	client := newClient(func(context.Context, ServerConfig, notifications) (session, error) {
 		close(started)
 		<-release
 		return sess, nil
@@ -166,7 +177,7 @@ func TestConcurrentCloseWaitsForShutdown(t *testing.T) {
 		closeStarted: make(chan struct{}),
 		closeRelease: make(chan struct{}),
 	}
-	client := newClient(func(context.Context, ServerConfig) (session, error) {
+	client := newClient(func(context.Context, ServerConfig, notifications) (session, error) {
 		return sess, nil
 	})
 	if _, err := client.Connect(context.Background(), []ServerConfig{{
@@ -202,5 +213,263 @@ func TestConcurrentCloseWaitsForShutdown(t *testing.T) {
 	}
 	if got := sess.calls(); got != 1 {
 		t.Fatalf("session Close calls = %d, want 1", got)
+	}
+}
+
+func TestReconnectReplacesSession(t *testing.T) {
+	oldSession := &fakeSession{tools: []*sdk.Tool{{
+		Name:        "old",
+		InputSchema: map[string]any{"type": "object"},
+	}}}
+	newSession := &fakeSession{tools: []*sdk.Tool{{
+		Name:        "new",
+		InputSchema: map[string]any{"type": "object"},
+	}}}
+
+	var mu sync.Mutex
+	dials := 0
+	oldClosedBeforeDial := false
+	client := newClient(func(context.Context, ServerConfig, notifications) (session, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		dials++
+		if dials == 1 {
+			return oldSession, nil
+		}
+		oldClosedBeforeDial = oldSession.isClosed()
+		return newSession, nil
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	if _, err := client.Connect(context.Background(), []ServerConfig{{Name: "test", Command: "unused"}}); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	if err := client.Reconnect(context.Background(), "test"); err != nil {
+		t.Fatalf("reconnect: %v", err)
+	}
+
+	if !oldClosedBeforeDial {
+		t.Fatal("reconnect dialed the replacement before closing the old session")
+	}
+	if !oldSession.isClosed() || oldSession.calls() != 1 {
+		t.Fatalf("old session closed = %t, close calls = %d; want closed once", oldSession.isClosed(), oldSession.calls())
+	}
+	if newSession.isClosed() {
+		t.Fatal("new session is closed after reconnect")
+	}
+
+	servers, err := client.snapshotServers()
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	if len(servers) != 1 {
+		t.Fatalf("servers = %d, want exactly one", len(servers))
+	}
+	tools, err := client.Tools()
+	if err != nil {
+		t.Fatalf("tools: %v", err)
+	}
+	if got := toolNames(tools); !equalStrings(got, []string{"test_new"}) {
+		t.Fatalf("tools = %v, want [test_new]", got)
+	}
+
+	if err := client.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if !newSession.isClosed() || newSession.calls() != 1 {
+		t.Fatalf("new session closed = %t, close calls = %d; want closed once", newSession.isClosed(), newSession.calls())
+	}
+}
+
+func TestReconnectRefreshesToolCatalog(t *testing.T) {
+	server := sdk.NewServer(
+		&sdk.Implementation{Name: "test", Version: "1"},
+		&sdk.ServerOptions{Capabilities: &sdk.ServerCapabilities{
+			Tools: &sdk.ToolCapabilities{ListChanged: false},
+		}},
+	)
+	addTextTool(server, "echo", "Echo text.", echoHandler)
+
+	other := sdk.NewServer(&sdk.Implementation{Name: "other", Version: "1"}, nil)
+	addTextTool(other, "echo", "Echo text.", echoHandler)
+
+	baseDial := inMemoryDial(map[string]*sdk.Server{"test": server, "other": other})
+	var mu sync.Mutex
+	var testSessions []session
+	dial := func(ctx context.Context, config ServerConfig, notify notifications) (session, error) {
+		sess, err := baseDial(ctx, config, notify)
+		if err == nil && config.Name == "test" {
+			mu.Lock()
+			testSessions = append(testSessions, sess)
+			mu.Unlock()
+		}
+		return sess, err
+	}
+	client := newClient(dial)
+	t.Cleanup(func() { _ = client.Close() })
+	statuses, err := client.Connect(context.Background(), []ServerConfig{
+		{Name: "test", Command: "unused"},
+		{Name: "other", Command: "unused"},
+	})
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	for _, status := range statuses {
+		if status.Status != StatusConnected {
+			t.Fatalf("server %q status = %q: %v", status.Name, status.Status, status.Err)
+		}
+	}
+
+	server.RemoveTools("echo")
+	addTextTool(server, "fresh", "The refreshed tool.", echoHandler)
+	if err := client.Reconnect(context.Background(), "test"); err != nil {
+		t.Fatalf("reconnect: %v", err)
+	}
+	mu.Lock()
+	oldSession := testSessions[0]
+	mu.Unlock()
+	if _, err := oldSession.ListTools(context.Background(), &sdk.ListToolsParams{}); err == nil {
+		t.Fatal("old session is still usable after reconnect")
+	}
+
+	tools, err := client.Tools()
+	if err != nil {
+		t.Fatalf("tools: %v", err)
+	}
+	if got := toolNames(tools); !equalStrings(got, []string{"test_fresh", "other_echo"}) {
+		t.Fatalf("tools = %v, want [test_fresh other_echo]", got)
+	}
+	result, err := findTool(t, tools, "test_fresh").Execute(context.Background(), tool.Call{
+		ID:        "call-1",
+		Name:      "test_fresh",
+		Arguments: json.RawMessage(`{"text":"reconnected"}`),
+	})
+	if err != nil {
+		t.Fatalf("execute refreshed tool: %v", err)
+	}
+	if result.Text() != "reconnected" {
+		t.Fatalf("result = %q, want reconnected", result.Text())
+	}
+
+	// The untouched server must remain usable across the reconnect.
+	result, err = findTool(t, tools, "other_echo").Execute(context.Background(), tool.Call{
+		ID:        "call-2",
+		Name:      "other_echo",
+		Arguments: json.RawMessage(`{"text":"still here"}`),
+	})
+	if err != nil {
+		t.Fatalf("execute other server tool: %v", err)
+	}
+	if result.Text() != "still here" {
+		t.Fatalf("result = %q, want still here", result.Text())
+	}
+}
+
+func TestCloseCancelsInFlightCall(t *testing.T) {
+	started := make(chan struct{})
+	server := sdk.NewServer(&sdk.Implementation{Name: "test", Version: "1"}, nil)
+	server.AddTool(&sdk.Tool{
+		Name:        "wait",
+		Description: "Waits for cancellation.",
+		InputSchema: map[string]any{"type": "object"},
+	}, func(ctx context.Context, _ *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+		close(started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+
+	client := newClient(inMemoryDial(map[string]*sdk.Server{"test": server}))
+	if _, err := client.Connect(context.Background(), []ServerConfig{{Name: "test", Command: "unused"}}); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	tools, err := client.Tools()
+	if err != nil {
+		t.Fatalf("tools: %v", err)
+	}
+
+	waitTool := findTool(t, tools, "test_wait")
+	callDone := make(chan error, 1)
+	go func() {
+		_, err := waitTool.Execute(context.Background(), tool.Call{
+			ID:        "call-1",
+			Name:      "test_wait",
+			Arguments: json.RawMessage(`{}`),
+		})
+		callDone <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("tool handler did not start")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- client.Close() }()
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("close: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return while a call was in flight")
+	}
+	select {
+	case err := <-callDone:
+		if err == nil {
+			t.Fatal("in-flight call succeeded after close")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight call did not return after close")
+	}
+}
+
+func TestClosedServerLeavesOtherServersUsable(t *testing.T) {
+	first := sdk.NewServer(&sdk.Implementation{Name: "first", Version: "1"}, nil)
+	addTextTool(first, "echo", "Echo text.", echoHandler)
+	second := sdk.NewServer(&sdk.Implementation{Name: "second", Version: "1"}, nil)
+	addTextTool(second, "echo", "Echo text.", echoHandler)
+
+	client := newClient(inMemoryDial(map[string]*sdk.Server{"first": first, "second": second}))
+	t.Cleanup(func() { _ = client.Close() })
+	if _, err := client.Connect(context.Background(), []ServerConfig{
+		{Name: "first", Command: "unused"},
+		{Name: "second", Command: "unused"},
+	}); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+
+	tools, err := client.Tools()
+	if err != nil {
+		t.Fatalf("tools: %v", err)
+	}
+	firstServer, err := client.lookupServer("first")
+	if err != nil {
+		t.Fatalf("lookup: %v", err)
+	}
+	firstServer.mu.RLock()
+	firstSession := firstServer.session
+	firstServer.mu.RUnlock()
+	if err := firstSession.Close(); err != nil {
+		t.Fatalf("close first session: %v", err)
+	}
+
+	if _, err := findTool(t, tools, "first_echo").Execute(context.Background(), tool.Call{
+		ID:        "call-1",
+		Name:      "first_echo",
+		Arguments: json.RawMessage(`{"text":"gone"}`),
+	}); err == nil {
+		t.Fatal("call to the closed server succeeded")
+	}
+
+	result, err := findTool(t, tools, "second_echo").Execute(context.Background(), tool.Call{
+		ID:        "call-2",
+		Name:      "second_echo",
+		Arguments: json.RawMessage(`{"text":"isolated"}`),
+	})
+	if err != nil {
+		t.Fatalf("call to the healthy server: %v", err)
+	}
+	if result.Text() != "isolated" {
+		t.Fatalf("result = %q, want isolated", result.Text())
 	}
 }
