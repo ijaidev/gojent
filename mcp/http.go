@@ -34,9 +34,16 @@ type AuthHook interface {
 	Challenge(ctx context.Context, req *http.Request, resp *http.Response) error
 }
 
-// ErrAuthRequired reports that a server rejected a request and no usable
-// credentials were available.
-var ErrAuthRequired = errors.New("mcp: authentication required")
+var (
+	// ErrAuthRequired reports that a server rejected a request and no usable
+	// credentials were available.
+	ErrAuthRequired = errors.New("mcp: authentication required")
+
+	// errRedirectScheme reports a redirect or request that changed the URL
+	// scheme. Credentials are never applied across a scheme change, and an
+	// HTTPS-to-HTTP downgrade is refused before the request is sent.
+	errRedirectScheme = errors.New("refused a request with a different url scheme")
+)
 
 // AuthRequiredError reports a server that requires authentication. Its text
 // never includes request headers, credentials, response bodies, or the
@@ -91,12 +98,14 @@ func httpClient(config ServerConfig) *http.Client {
 	if transport == nil {
 		transport = http.DefaultTransport
 	}
+	originScheme, originHost := endpointOrigin(config.URL)
 	client.Transport = &authTransport{
-		server:     config.Name,
-		next:       transport,
-		headers:    cloneHeaders(config.Headers),
-		hook:       config.Auth,
-		originHost: endpointHost(config.URL),
+		server:       config.Name,
+		next:         transport,
+		headers:      cloneHeaders(config.Headers),
+		hook:         config.Auth,
+		originScheme: originScheme,
+		originHost:   originHost,
 	}
 	return &client
 }
@@ -112,30 +121,40 @@ func cloneHeaders(headers map[string]string) map[string]string {
 	return clone
 }
 
-func endpointHost(raw string) string {
+func endpointOrigin(raw string) (scheme, host string) {
 	parsed, err := url.Parse(raw)
 	if err != nil {
-		return ""
+		return "", ""
 	}
-	return parsed.Host
+	return strings.ToLower(parsed.Scheme), parsed.Host
 }
 
 // authTransport applies static headers and a hook to every request to the
 // configured endpoint, and retries a 401 or 403 challenge at most once.
 type authTransport struct {
-	server     string
-	next       http.RoundTripper
-	headers    map[string]string
-	hook       AuthHook
-	originHost string
+	server       string
+	next         http.RoundTripper
+	headers      map[string]string
+	hook         AuthHook
+	originScheme string
+	originHost   string
 }
 
 // RoundTrip implements http.RoundTripper.
 func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL == nil {
+		return nil, fmt.Errorf("mcp: server %q: request has no url", t.server)
+	}
+	// Refuse a scheme change before applying or forwarding anything. This
+	// blocks an HTTPS-to-HTTP redirect from sending credentials, or the
+	// request body, in cleartext.
+	if t.originScheme != "" && !strings.EqualFold(req.URL.Scheme, t.originScheme) {
+		return nil, fmt.Errorf("mcp: server %q: %w", t.server, errRedirectScheme)
+	}
 	// A redirect may leave the configured host. Go's client strips sensitive
 	// headers there; do not put them back, and do not hand a foreign host's
 	// challenge to this server's hook.
-	if !t.sameOrigin(req.URL) {
+	if !t.sameHost(req.URL) {
 		return t.next.RoundTrip(req)
 	}
 
@@ -216,7 +235,7 @@ func (t *authTransport) apply(req *http.Request) error {
 	return t.hook.Apply(req.Context(), req)
 }
 
-func (t *authTransport) sameOrigin(endpoint *url.URL) bool {
+func (t *authTransport) sameHost(endpoint *url.URL) bool {
 	if t.originHost == "" || endpoint == nil {
 		return true
 	}

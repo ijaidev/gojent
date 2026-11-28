@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -486,6 +488,8 @@ func TestHTTPConfigValidation(t *testing.T) {
 		{name: "ipv6 loopback", config: ServerConfig{Name: "a", URL: "http://[::1]:8080/mcp"}},
 		{name: "remote https", config: ServerConfig{Name: "a", URL: "https://example.com/mcp"}},
 		{name: "missing transport", config: ServerConfig{Name: "a"}, wantErr: true},
+		{name: "whitespace url with command", config: ServerConfig{Name: "a", Command: "server", URL: " "}},
+		{name: "whitespace url only", config: ServerConfig{Name: "a", URL: " "}, wantErr: true},
 		{name: "both transports", config: ServerConfig{Name: "a", Command: "server", URL: "https://example.com/mcp"}, wantErr: true},
 		{name: "remote plain http", config: ServerConfig{Name: "a", URL: "http://example.com/mcp"}, wantErr: true},
 		{name: "bad scheme", config: ServerConfig{Name: "a", URL: "ftp://example.com/mcp"}, wantErr: true},
@@ -545,6 +549,76 @@ func TestHTTPStatefulLegacyServer(t *testing.T) {
 	}
 	if err := client.Close(); err != nil {
 		t.Fatalf("close: %v", err)
+	}
+}
+
+func TestHTTPRefusesSchemeDowngradeRedirect(t *testing.T) {
+	recorder := &redirectRecorder{}
+	hook := &rotatingAuth{token: "secret-token", next: "secret-token"}
+	client := httpClient(ServerConfig{
+		Name:       "guarded",
+		URL:        "https://mcp.test/mcp",
+		Headers:    map[string]string{"X-API-Key": "static-key"},
+		HTTPClient: &http.Client{Transport: recorder},
+		Auth:       hook,
+	})
+
+	_, err := client.Get("https://mcp.test/mcp")
+	if !errors.Is(err, errRedirectScheme) {
+		t.Fatalf("error = %v, want errRedirectScheme", err)
+	}
+	if got := recorder.schemes; !equalStrings(got, []string{"https"}) {
+		t.Fatalf("schemes = %v, want [https]", got)
+	}
+	if recorder.httpsAuthorization != "Bearer secret-token" {
+		t.Fatalf("https Authorization = %q, want the hook credential", recorder.httpsAuthorization)
+	}
+	if recorder.httpsKey != "static-key" {
+		t.Fatalf("https X-API-Key = %q, want the static header", recorder.httpsKey)
+	}
+	if len(recorder.plainAuthorization) != 0 || len(recorder.plainKey) != 0 {
+		t.Fatalf("plaintext redirect received credentials: authorization=%v key=%v",
+			recorder.plainAuthorization, recorder.plainKey)
+	}
+	if _, challenges := hook.state(); challenges != 0 {
+		t.Fatalf("challenges = %d, want 0", challenges)
+	}
+}
+
+func TestWhitespaceURLSelectsStdio(t *testing.T) {
+	client := New()
+	t.Cleanup(func() { _ = client.Close() })
+
+	statuses, err := client.Connect(context.Background(), []ServerConfig{{
+		Name:    "helper",
+		Command: os.Args[0],
+		Env:     []string{"GOJENT_MCP_TEST_HELPER=1"},
+		URL:     " ",
+	}})
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	if len(statuses) != 1 {
+		t.Fatalf("statuses = %d, want 1", len(statuses))
+	}
+	if statuses[0].Status != StatusConnected {
+		t.Fatalf("status = %q, want connected: %v", statuses[0].Status, statuses[0].Err)
+	}
+
+	tools, err := client.Tools()
+	if err != nil {
+		t.Fatalf("tools: %v", err)
+	}
+	result, err := findTool(t, tools, "helper_echo").Execute(context.Background(), tool.Call{
+		ID:        "call-1",
+		Name:      "helper_echo",
+		Arguments: json.RawMessage(`{"text":"stdio selected"}`),
+	})
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if result.Text() != "stdio selected" {
+		t.Fatalf("result = %q, want stdio selected", result.Text())
 	}
 }
 
@@ -657,4 +731,34 @@ func (t bearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	clone := req.Clone(req.Context())
 	clone.Header.Set("Authorization", "Bearer "+t.token)
 	return t.base.RoundTrip(clone)
+}
+
+type redirectRecorder struct {
+	schemes            []string
+	httpsAuthorization string
+	httpsKey           string
+	plainAuthorization []string
+	plainKey           []string
+}
+
+func (r *redirectRecorder) RoundTrip(req *http.Request) (*http.Response, error) {
+	r.schemes = append(r.schemes, req.URL.Scheme)
+	if req.URL.Scheme == "https" {
+		r.httpsAuthorization = req.Header.Get("Authorization")
+		r.httpsKey = req.Header.Get("X-API-Key")
+		return &http.Response{
+			StatusCode: http.StatusFound,
+			Header:     http.Header{"Location": []string{"http://mcp.test/mcp"}},
+			Body:       io.NopCloser(strings.NewReader("")),
+			Request:    req,
+		}, nil
+	}
+	r.plainAuthorization = append(r.plainAuthorization, req.Header.Get("Authorization"))
+	r.plainKey = append(r.plainKey, req.Header.Get("X-API-Key"))
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader("")),
+		Request:    req,
+	}, nil
 }

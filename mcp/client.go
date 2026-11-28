@@ -176,7 +176,7 @@ func New(options ...Option) *Client {
 }
 
 func dialServer(ctx context.Context, config ServerConfig) (session, error) {
-	if config.URL != "" {
+	if strings.TrimSpace(config.URL) != "" {
 		return dialHTTP(ctx, config)
 	}
 	return dialStdio(ctx, config)
