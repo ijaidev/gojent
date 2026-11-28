@@ -36,6 +36,26 @@ func (f *fakeSession) CallTool(ctx context.Context, params *sdk.CallToolParams) 
 	return &sdk.CallToolResult{}, nil
 }
 
+func (f *fakeSession) ListResources(context.Context, *sdk.ListResourcesParams) (*sdk.ListResourcesResult, error) {
+	return &sdk.ListResourcesResult{}, nil
+}
+
+func (f *fakeSession) ListResourceTemplates(context.Context, *sdk.ListResourceTemplatesParams) (*sdk.ListResourceTemplatesResult, error) {
+	return &sdk.ListResourceTemplatesResult{}, nil
+}
+
+func (f *fakeSession) ReadResource(context.Context, *sdk.ReadResourceParams) (*sdk.ReadResourceResult, error) {
+	return &sdk.ReadResourceResult{}, nil
+}
+
+func (f *fakeSession) ListPrompts(context.Context, *sdk.ListPromptsParams) (*sdk.ListPromptsResult, error) {
+	return &sdk.ListPromptsResult{}, nil
+}
+
+func (f *fakeSession) GetPrompt(context.Context, *sdk.GetPromptParams) (*sdk.GetPromptResult, error) {
+	return &sdk.GetPromptResult{}, nil
+}
+
 func (f *fakeSession) InitializeResult() *sdk.InitializeResult {
 	return &sdk.InitializeResult{ProtocolVersion: "2026-07-28"}
 }

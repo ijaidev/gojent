@@ -18,9 +18,9 @@ var (
 	// contains the server's text content so the model can correct itself.
 	ErrToolError = errors.New("mcp: server reported a tool error")
 	// ErrUnsupportedContent reports content the adapter cannot map to a Gojent
-	// part. The result includes an explicit marker; content is never dropped
-	// silently.
-	ErrUnsupportedContent = errors.New("mcp: unsupported tool content")
+	// part or payload. The result includes an explicit marker; content is never
+	// dropped silently.
+	ErrUnsupportedContent = errors.New("mcp: unsupported content")
 )
 
 var errInvalidToolName = errors.New("mcp: invalid tool name")

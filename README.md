@@ -415,6 +415,41 @@ if err != nil {
 // mcpTools are tool.Tool values; pass them to agent.Config.Tools.
 ```
 
+Resources and prompts are host APIs, not model tools. Lists follow pagination,
+resource reads map text and binary content to `llm.TextPart` and `llm.FilePart`
+values, and prompt gets return ordinary `llm.Message` values for injection into
+a run:
+
+```go
+resources, err := client.Resources(ctx, "workspace")
+if err != nil {
+	return err
+}
+contents, err := client.ReadResource(ctx, "workspace", resources[0].URI)
+if err != nil {
+	return err
+}
+// contents[*].Part is an llm.TextPart or llm.FilePart.
+
+templates, err := client.ResourceTemplates(ctx, "workspace")
+if err != nil {
+	return err
+}
+_ = templates
+
+prompts, err := client.Prompts(ctx, "workspace")
+if err != nil {
+	return err
+}
+prompt, err := client.GetPrompt(ctx, "workspace", prompts[0].Name,
+	map[string]string{"topic": "Go"})
+if err != nil {
+	return err
+}
+// prompt.Messages are llm.Message values; pass them to
+// (*agent.Agent).GenerateMessages.
+```
+
 `Env` is the complete child environment allowlist; the child also receives a
 small platform minimum and no other host variables. Tools are named
 `<server>_<tool>` with ASCII normalization, and a name collision is an error
@@ -440,8 +475,9 @@ a UTF-8 boundary, and oversized content is replaced by the fixed
 Structured-only results carry the structured data plus a fixed marker text
 rather than duplicating the JSON as text. Text, image, audio, embedded
 resource, and resource-link content map to Gojent text and file parts;
-`isError` results surface as tool errors. Streamable HTTP, resources, prompts,
-elicitation, and lifecycle refresh follow.
+`isError` results surface as tool errors. Resources and prompts remain host
+APIs, never model tools. Streamable HTTP, elicitation, and lifecycle refresh
+follow.
 
 ## Streaming
 
