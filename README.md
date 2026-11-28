@@ -392,10 +392,12 @@ client := mcp.New()
 defer func() { _ = client.Close() }()
 
 statuses, err := client.Connect(ctx, []mcp.ServerConfig{{
-	Name:    "workspace",
-	Command: "my-mcp-server",
-	Args:    []string{"--root", "/workspace"},
-	Env:     []string{"WORKSPACE=/workspace"},
+	Name:         "workspace",
+	Command:      "my-mcp-server",
+	Args:         []string{"--root", "/workspace"},
+	Env:          []string{"WORKSPACE=/workspace"},
+	AllowedTools: []string{"read_file", "search"},
+	DeniedTools:  []string{"write_file"},
 }})
 if err != nil {
 	return err
@@ -416,7 +418,16 @@ if err != nil {
 `Env` is the complete child environment allowlist; the child also receives a
 small platform minimum and no other host variables. Tools are named
 `<server>_<tool>` with ASCII normalization, and a name collision is an error
-before any model call. MCP servers validate their own input schemas; the
+before any model call. `AllowedTools` and `DeniedTools` match the server's
+declared tool names before normalization and are applied before collision
+detection; an empty allow list permits every tool, and a denied name wins over
+an allowed one.
+
+`client.Instructions()` exposes the guidance each server returned during
+initialization. Gojent never adds it to an agent's system prompt, so the host
+decides how to present it. MCP tool annotations become advisory Gojent
+annotations; the existing policy and approver remain the final gate, and a hint
+never approves a call. MCP servers validate their own input schemas; the
 adapter does not apply Gojent's schema subset to them.
 
 `Timeouts` bounds connection setup, catalog requests, and tool calls; zero
