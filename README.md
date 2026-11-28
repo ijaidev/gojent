@@ -463,9 +463,14 @@ initialization. Gojent never adds it to an agent's system prompt, so the host
 decides how to present it. MCP tool annotations become advisory Gojent
 annotations; the existing policy and approver remain the final gate, and a hint
 never approves a call. MCP servers validate their own input schemas; the
-adapter does not apply Gojent's schema subset to them. This release supports
-stdio servers, text tool results, and the resources and prompts host APIs;
-Streamable HTTP, elicitation, and rich tool results follow.
+adapter does not apply Gojent's schema subset to them.
+
+When a tool call asks for host input, `WithElicitationHandler` receives the
+form or URL elicitation. Retries are bounded, and a handler that declines,
+cancels, or returns an error produces a tool error; without a handler the
+client declines instead of blocking. This release supports stdio servers, text
+tool results, elicitation, and the resources and prompts host APIs; Streamable
+HTTP and rich tool results follow.
 
 ## Streaming
 

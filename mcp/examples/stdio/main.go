@@ -7,8 +7,8 @@
 //
 // The command is self-contained: it launches itself in server mode, connects
 // over stdio with an explicit environment allowlist, lists the server's tools,
-// calls the echo tool, prints the mapped result, and fetches a resource and a
-// prompt through the host APIs.
+// calls the echo tool, answers a form elicitation, prints the mapped results,
+// and fetches a resource and a prompt through the host APIs.
 package main
 
 import (
@@ -45,7 +45,16 @@ func run() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	client := mcp.New()
+	client := mcp.New(mcp.WithElicitationHandler(func(_ context.Context, request mcp.Elicitation) (mcp.ElicitationResponse, error) {
+		fmt.Printf("server %s asks: %s\n", request.Server, request.Message)
+		if request.Mode == mcp.ElicitationForm {
+			return mcp.ElicitationResponse{
+				Action:  mcp.ElicitationAccept,
+				Content: map[string]any{"name": "Gojent"},
+			}, nil
+		}
+		return mcp.ElicitationResponse{Action: mcp.ElicitationDecline}, nil
+	}))
 	defer func() {
 		if err := client.Close(); err != nil {
 			log.Printf("close: %v", err)
@@ -89,6 +98,21 @@ func run() error {
 		ID:        "example-call",
 		Name:      echo.Spec().Name,
 		Arguments: json.RawMessage(`{"text":"hello from a local stdio MCP server"}`),
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("result: %s\n", result.Text())
+
+	greet := findTool(tools, "demo_greet")
+	if greet == nil {
+		return errors.New("the demo server did not expose demo_greet")
+	}
+	fmt.Printf("calling %s...\n", greet.Spec().Name)
+	result, err = greet.Execute(ctx, tool.Call{
+		ID:        "example-elicitation-call",
+		Name:      greet.Spec().Name,
+		Arguments: json.RawMessage(`{}`),
 	})
 	if err != nil {
 		return err
@@ -190,6 +214,41 @@ func serve() {
 		}
 		return &sdk.CallToolResult{
 			Content: []sdk.Content{&sdk.TextContent{Text: input.Text}},
+		}, nil
+	})
+
+	server.AddTool(&sdk.Tool{
+		Name:        "greet",
+		Description: "Asks the host for a name and greets it.",
+		InputSchema: map[string]any{"type": "object"},
+	}, func(_ context.Context, request *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+		if len(request.Params.InputResponses) == 0 {
+			return &sdk.CallToolResult{
+				InputRequests: sdk.InputRequestMap{
+					"name": &sdk.ElicitParams{
+						Message: "What name should the server greet?",
+						RequestedSchema: map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"name": map[string]any{"type": "string", "title": "Name"},
+							},
+							"required": []string{"name"},
+						},
+					},
+				},
+				RequestState: "greet-name",
+			}, nil
+		}
+		response, ok := request.Params.InputResponses["name"].(*sdk.ElicitResult)
+		if !ok || response.Action != "accept" {
+			return &sdk.CallToolResult{
+				IsError: true,
+				Content: []sdk.Content{&sdk.TextContent{Text: "no name was provided"}},
+			}, nil
+		}
+		name, _ := response.Content["name"].(string)
+		return &sdk.CallToolResult{
+			Content: []sdk.Content{&sdk.TextContent{Text: "hello " + name}},
 		}, nil
 	})
 
