@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -151,6 +152,9 @@ func TestExecuteMapsRichContentAndBoundsIt(t *testing.T) {
 	}
 	if file == nil || file.MIMEType != "image/png" {
 		t.Fatalf("result has no image file part: %v", result.Content)
+	}
+	if !bytes.Equal(file.Data, []byte{0x89, 'P', 'N', 'G'}) {
+		t.Fatalf("image data = %v, want the decoded bytes", file.Data)
 	}
 	if got := result.Text(); !strings.Contains(got, TruncationMarker) {
 		t.Fatalf("result = %q, want a truncation marker", got)

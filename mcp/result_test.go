@@ -170,6 +170,8 @@ func TestMapResultOmitsOversizedStructuredContent(t *testing.T) {
 }
 
 func TestMapResultUnsupportedContentIsExplicit(t *testing.T) {
+	// A nil content stands in for a future content type the adapter does not
+	// know.
 	result, err := mapResult(&sdk.CallToolResult{
 		Content: []sdk.Content{nil},
 	}, DefaultMaxResultBytes)
