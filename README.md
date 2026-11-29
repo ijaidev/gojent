@@ -992,13 +992,15 @@ store runs its conformance checks as part of the opt-in integration tests.
 ## Versioning
 
 The root module and each optional module are versioned independently. See
-[`CHANGELOG.md`](CHANGELOG.md) for released changes to the root module; adapter
-and codjent release notes belong with their own tags. Tag the root module as
+[`CHANGELOG.md`](CHANGELOG.md) for released changes to the root module and
+[`mcp/CHANGELOG.md`](mcp/CHANGELOG.md) for the MCP client module; adapter and
+codjent release notes belong with their own tags. Tag the root module as
 `vX.Y.Z` and every submodule with its directory prefix, so `go get` can resolve
 each one:
 
 ```bash
 git tag v0.2.0                    # root module
+git tag mcp/v0.1.0
 git tag providers/google/v0.2.0
 git tag providers/openai/v0.2.0
 git tag providers/anthropic/v0.2.0
@@ -1006,6 +1008,9 @@ git tag stores/sqlite/v0.2.0
 git tag stores/postgres/v0.2.0
 git tag codjent/v0.2.0
 ```
+
+Root and `mcp` tag pushes create a draft GitHub Release from the matching
+changelog section. Other submodule releases are created manually.
 
 Optional modules require a released root module version in their `go.mod`. When
 the root module changes, bump that requirement (and tidy) before tagging the

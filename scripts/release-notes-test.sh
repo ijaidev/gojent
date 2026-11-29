@@ -119,14 +119,26 @@ run_fail "empty section is rejected" 1 "section for 0.2.0 is empty" \
     "$script" v0.2.0 "$tmp/empty.md"
 run_fail "missing changelog is rejected" 1 "changelog not found" \
     "$script" v0.2.0 "$tmp/missing.md"
-run_fail "tag without v is rejected" 1 "expected a tag beginning with v" \
+run_fail "tag without v is rejected" 1 "expected a tag like v1.2.3 or module/v1.2.3" \
     "$script" 0.2.0 "$changelog"
-run_fail "bare v tag is rejected" 1 "expected a tag beginning with v" \
+run_fail "bare v tag is rejected" 1 "expected a tag like v1.2.3 or module/v1.2.3" \
     "$script" v "$changelog"
-run_fail "empty tag is rejected" 1 "expected a tag beginning with v" \
+run_fail "module tag without v is rejected" 1 "expected a tag like v1.2.3 or module/v1.2.3" \
+    "$script" mcp/0.2.0 "$changelog"
+run_fail "module bare v tag is rejected" 1 "expected a tag like v1.2.3 or module/v1.2.3" \
+    "$script" mcp/v "$changelog"
+run_fail "empty tag is rejected" 1 "expected a tag like v1.2.3 or module/v1.2.3" \
     "$script" "" "$changelog"
 run_fail "missing argument prints usage" 2 "usage: release-notes.sh" \
     "$script"
+
+run_ok "module tag with explicit changelog" "$tmp/expected-0.2.0" \
+    "$script" mcp/v0.2.0 "$changelog"
+
+mkdir -p "$tmp/mcp"
+cp "$changelog" "$tmp/mcp/CHANGELOG.md"
+run_ok "module tag defaults to its changelog" "$tmp/expected-0.2.0" \
+    bash -c 'cd "$1" && "$2" "$3"' bash "$tmp" "$script" mcp/v0.2.0
 
 spaced="$tmp/change log.md"
 printf '# Changelog\n\n## [0.1.0] - 2026-10-30\n\n- Initial release.\n' >"$spaced"
