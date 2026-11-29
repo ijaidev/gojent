@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -166,6 +167,69 @@ func TestCatalogDeadline(t *testing.T) {
 	}
 	if _, err := client.Resources(context.Background(), "test"); !errors.Is(err, ErrTimeout) {
 		t.Fatalf("Resources error = %v, want ErrTimeout", err)
+	}
+}
+
+func TestReconnectReplaysCatalogNotification(t *testing.T) {
+	old := &fakeSession{tools: []*sdk.Tool{{
+		Name:        "old",
+		InputSchema: map[string]any{"type": "object"},
+	}}}
+	newSession := &fakeSession{}
+	var listMu sync.Mutex
+	listCalls := 0
+	newSession.list = func(context.Context) (*sdk.ListToolsResult, error) {
+		listMu.Lock()
+		defer listMu.Unlock()
+		listCalls++
+		name := "new"
+		if listCalls > 1 {
+			name = "fresh"
+		}
+		return &sdk.ListToolsResult{Tools: []*sdk.Tool{{
+			Name:        name,
+			InputSchema: map[string]any{"type": "object"},
+		}}}, nil
+	}
+
+	changes := make(chan CatalogChange, 4)
+	dials := 0
+	client := newClient(func(_ context.Context, _ ServerConfig, notify notifications) (session, error) {
+		dials++
+		if dials == 1 {
+			return old, nil
+		}
+		// A list-changed notification can arrive before the replacement is
+		// installed. It must be replayed after installation.
+		notify.tools(context.Background())
+		return newSession, nil
+	}, WithCatalogChangeHandler(func(change CatalogChange) {
+		changes <- change
+	}))
+	t.Cleanup(func() { _ = client.Close() })
+
+	if _, err := client.Connect(context.Background(), []ServerConfig{{Name: "test", Command: "unused"}}); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	if err := client.Reconnect(context.Background(), "test"); err != nil {
+		t.Fatalf("reconnect: %v", err)
+	}
+
+	select {
+	case change := <-changes:
+		if change.Server != "test" || change.Kind != CatalogTools || change.Err != nil {
+			t.Fatalf("change = %+v, want a successful tools refresh", change)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("reconnect did not replay the pending catalog notification")
+	}
+
+	tools, err := client.Tools()
+	if err != nil {
+		t.Fatalf("tools: %v", err)
+	}
+	if got := toolNames(tools); !equalStrings(got, []string{"test_fresh"}) {
+		t.Fatalf("tools = %v, want [test_fresh]", got)
 	}
 }
 
