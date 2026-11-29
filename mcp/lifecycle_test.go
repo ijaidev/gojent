@@ -169,6 +169,54 @@ func TestCloseWaitsForInFlightConnect(t *testing.T) {
 	}
 }
 
+// closeProbeSession records whether Connect holds the server's lifecycle lock
+// when it closes a session that failed setup.
+type closeProbeSession struct {
+	fakeSession
+	client    *Client
+	closeLock bool
+}
+
+func (s *closeProbeSession) Close() error {
+	s.client.mu.RLock()
+	srv := s.client.byName["test"]
+	s.client.mu.RUnlock()
+	if srv != nil {
+		srv.lifecycle.init()
+		s.closeLock = len(srv.lifecycle.ch) != 0
+	}
+	return s.fakeSession.Close()
+}
+
+func TestConnectClosesFailedSessionOutsideLifecycle(t *testing.T) {
+	sess := &closeProbeSession{}
+	client := newClient(func(context.Context, ServerConfig, notifications) (session, error) {
+		return sess, nil
+	})
+	sess.client = client
+	sess.list = func(context.Context) (*sdk.ListToolsResult, error) {
+		return nil, errors.New("list failed")
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	statuses, err := client.Connect(context.Background(), []ServerConfig{{
+		Name:    "test",
+		Command: "unused",
+	}})
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	if len(statuses) != 1 || statuses[0].Status != StatusFailed {
+		t.Fatalf("statuses = %+v, want one failed status", statuses)
+	}
+	if sess.closeLock {
+		t.Fatal("Connect closed the failed session while holding lifecycle")
+	}
+	if !sess.isClosed() {
+		t.Fatal("failed session was not closed")
+	}
+}
+
 func TestReconnectWaitsForInitialSetup(t *testing.T) {
 	initial := &fakeSession{tools: []*sdk.Tool{{
 		Name:        "initial",
