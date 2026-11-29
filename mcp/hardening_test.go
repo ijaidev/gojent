@@ -325,7 +325,7 @@ func TestRedactURLError(t *testing.T) {
 
 	// An error with no credential-bearing text is returned unchanged.
 	plain := fmt.Errorf("connect: %w", &AuthRequiredError{Server: "s", StatusCode: http.StatusUnauthorized})
-	if got := redactURLError(plain, raw); got != plain {
+	if got := redactURLError(plain, raw); got != plain { //nolint:errorlint // identity is the assertion
 		t.Fatalf("redactURLError replaced an error with no credential text: %v", got)
 	}
 }
