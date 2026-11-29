@@ -267,9 +267,10 @@ func TestCallHonorsEarlierCallerDeadline(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeoutTestLimit)
 	defer cancel()
+	slowTool := findTool(t, tools, "test_slow")
 	callDone := make(chan error, 1)
 	go func() {
-		_, err := findTool(t, tools, "test_slow").Execute(ctx, tool.Call{
+		_, err := slowTool.Execute(ctx, tool.Call{
 			ID:        "call-1",
 			Name:      "test_slow",
 			Arguments: json.RawMessage(`{}`),
