@@ -9,6 +9,8 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-11-29
+
 ### Added
 
 - Client-only MCP support; the module never serves MCP.
@@ -20,4 +22,10 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
   timeouts.
 - Endpoint URL redaction, redirect origin checks, and lifecycle hardening.
 
+### Compatibility
+
+- Requires Go 1.25.5.
+- Requires `github.com/ijaidev/gojent` v0.2.0.
+
 [Unreleased]: https://github.com/ijaidev/gojent/compare/mcp/v0.1.0...HEAD
+[0.1.0]: https://github.com/ijaidev/gojent/releases/tag/mcp/v0.1.0
