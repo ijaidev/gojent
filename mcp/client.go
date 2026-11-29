@@ -296,8 +296,9 @@ type server struct {
 	// loads. It is never held while closing a session or calling the host.
 	lifecycle catalogLock
 	// reconnectMu serializes Reconnect calls without blocking session close on
-	// a notification handler that is waiting for lifecycle.
-	reconnectMu sync.Mutex
+	// a notification handler that is waiting for lifecycle. It is context
+	// aware so a waiting caller can give up on its own deadline.
+	reconnectMu catalogLock
 
 	// mu guards the mutable session and catalog state.
 	mu                sync.RWMutex
@@ -366,10 +367,66 @@ func New(options ...Option) *Client {
 }
 
 func dialServer(ctx context.Context, config ServerConfig, notify notifications) (session, error) {
+	var (
+		sess session
+		err  error
+	)
 	if strings.TrimSpace(config.URL) != "" {
-		return dialHTTP(ctx, config, notify)
+		sess, err = dialHTTP(ctx, config, notify)
+	} else {
+		sess, err = dialStdio(ctx, config, notify)
 	}
-	return dialStdio(ctx, config, notify)
+	if err != nil || sess == nil || strings.TrimSpace(config.URL) == "" {
+		return sess, err
+	}
+	return &redactingSession{session: sess, url: config.URL}, nil
+}
+
+// redactingSession applies endpoint redaction to every error a session
+// returns. The SDK and net/http can include the endpoint URL, including a
+// query credential, in errors from catalog and tool calls after initialization.
+type redactingSession struct {
+	session
+	url string
+}
+
+func (s *redactingSession) ListTools(ctx context.Context, params *sdk.ListToolsParams) (*sdk.ListToolsResult, error) {
+	result, err := s.session.ListTools(ctx, params)
+	return result, redactURLError(err, s.url)
+}
+
+func (s *redactingSession) CallTool(ctx context.Context, params *sdk.CallToolParams) (*sdk.CallToolResult, error) {
+	result, err := s.session.CallTool(ctx, params)
+	return result, redactURLError(err, s.url)
+}
+
+func (s *redactingSession) ListResources(ctx context.Context, params *sdk.ListResourcesParams) (*sdk.ListResourcesResult, error) {
+	result, err := s.session.ListResources(ctx, params)
+	return result, redactURLError(err, s.url)
+}
+
+func (s *redactingSession) ListResourceTemplates(ctx context.Context, params *sdk.ListResourceTemplatesParams) (*sdk.ListResourceTemplatesResult, error) {
+	result, err := s.session.ListResourceTemplates(ctx, params)
+	return result, redactURLError(err, s.url)
+}
+
+func (s *redactingSession) ReadResource(ctx context.Context, params *sdk.ReadResourceParams) (*sdk.ReadResourceResult, error) {
+	result, err := s.session.ReadResource(ctx, params)
+	return result, redactURLError(err, s.url)
+}
+
+func (s *redactingSession) ListPrompts(ctx context.Context, params *sdk.ListPromptsParams) (*sdk.ListPromptsResult, error) {
+	result, err := s.session.ListPrompts(ctx, params)
+	return result, redactURLError(err, s.url)
+}
+
+func (s *redactingSession) GetPrompt(ctx context.Context, params *sdk.GetPromptParams) (*sdk.GetPromptResult, error) {
+	result, err := s.session.GetPrompt(ctx, params)
+	return result, redactURLError(err, s.url)
+}
+
+func (s *redactingSession) Close() error {
+	return redactURLError(s.session.Close(), s.url)
 }
 
 func newClient(dial dialFunc, options ...Option) *Client {
@@ -582,12 +639,18 @@ func (c *Client) setupServer(connectCtx context.Context, config *ServerConfig, s
 		}
 	}
 	srv.lifecycle.Unlock()
-	if err != nil && sess != nil {
-		_ = sess.Close()
-	}
 	if err != nil {
-		status.Status = statusForError(err)
-		status.Err = err
+		setupErr := redactURLError(err, config.URL)
+		// Classify from the setup error so a cleanup error cannot change the
+		// reported status, for example to auth-required.
+		status.Status = statusForError(setupErr)
+		if sess != nil {
+			if closeErr := sess.Close(); closeErr != nil {
+				setupErr = errors.Join(setupErr,
+					fmt.Errorf("mcp: close server %q session: %w", config.Name, closeErr))
+			}
+		}
+		status.Err = setupErr
 	}
 	return status
 }
@@ -800,16 +863,14 @@ func (c *Client) Reconnect(ctx context.Context, name string) error {
 	connectCtx, cancel := c.operationContext(ctx)
 	defer cancel()
 
-	srv.reconnectMu.Lock()
-	defer srv.reconnectMu.Unlock()
-
 	if err := connectCtx.Err(); err != nil {
 		return err
 	}
 
 	// Connect registers a server before its first dial. Wait for that setup to
 	// finish so the initial dial cannot install its session over the
-	// replacement installed below.
+	// replacement installed below. Wait before serializing reconnects so a
+	// second caller is not stuck behind the first caller's setup wait.
 	if c.reconnectWaiting != nil {
 		select {
 		case c.reconnectWaiting <- struct{}{}:
@@ -821,6 +882,17 @@ func (c *Client) Reconnect(ctx context.Context, name string) error {
 	case <-connectCtx.Done():
 		return connectCtx.Err()
 	}
+	if err := connectCtx.Err(); err != nil {
+		return err
+	}
+
+	// The lock wait is context-aware: a second Reconnect whose deadline ends
+	// while another reconnect is dialing returns instead of blocking on a
+	// plain mutex.
+	if err := srv.reconnectMu.LockContext(connectCtx); err != nil {
+		return err
+	}
+	defer srv.reconnectMu.Unlock()
 	if err := connectCtx.Err(); err != nil {
 		return err
 	}
@@ -889,10 +961,10 @@ func (c *Client) Reconnect(ctx context.Context, name string) error {
 	if err != nil {
 		if sess != nil {
 			if closeErr := sess.Close(); closeErr != nil {
-				err = errors.Join(err, fmt.Errorf("close replacement session: %w", closeErr))
+				err = errors.Join(err, fmt.Errorf("mcp: close replacement session: %w", closeErr))
 			}
 		}
-		return fmt.Errorf("mcp: reconnect %q: %w", name, err)
+		return redactURLError(fmt.Errorf("mcp: reconnect %q: %w", name, err), srv.config.URL)
 	}
 
 	catalogCtx, catalogCancel := withDeadline(connectCtx, srv.timeouts.Catalog)
@@ -909,11 +981,16 @@ func (c *Client) Reconnect(ctx context.Context, name string) error {
 	}
 	catalogCancel()
 	if err != nil {
-		_ = sess.Close()
+		err = redactURLError(err, srv.config.URL)
+		if closeErr := sess.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("mcp: close replacement session: %w", closeErr))
+		}
 		return fmt.Errorf("mcp: reconnect %q: %w", name, err)
 	}
 	if err := connectCtx.Err(); err != nil {
-		_ = sess.Close()
+		if closeErr := sess.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("mcp: close replacement session: %w", closeErr))
+		}
 		return err
 	}
 

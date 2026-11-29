@@ -95,18 +95,29 @@ func dialHTTP(ctx context.Context, config ServerConfig, notify notifications) (s
 // text. The SDK and net/http errors can include the endpoint, and an endpoint
 // query may carry a credential. It matches the configured spelling, the
 // serialized spelling, and the redacted user-info spellings net/http uses, then
-// falls back to the credential components. The returned error keeps the
-// original error chain, so errors.Is and errors.As still identify
-// authentication and network failures.
+// falls back to the credential components. The returned error keeps
+// errors.Is and errors.As working through a sanitized cause, so a typed lookup
+// cannot recover the original URL-bearing error object.
 func redactURLError(err error, raw string) error {
 	if err == nil || raw == "" {
 		return err
 	}
-	safe := redactURL(raw)
-	if safe == raw {
+	redacted, changed := redactURLText(err.Error(), raw)
+	if !changed {
 		return err
 	}
-	text := err.Error()
+	return &redactedError{
+		text:  redacted,
+		cause: &sanitizedCause{text: redacted, err: err},
+	}
+}
+
+// redactURLText replaces every credential-bearing spelling of raw in text.
+func redactURLText(text, raw string) (string, bool) {
+	safe := redactURL(raw)
+	if safe == raw {
+		return text, false
+	}
 	redacted := strings.ReplaceAll(text, raw, safe)
 	if parsed, parseErr := url.Parse(raw); parseErr == nil {
 		serialized := parsed.String()
@@ -125,24 +136,50 @@ func redactURLError(err error, raw string) error {
 			redacted = strings.ReplaceAll(redacted, "#"+parsed.Fragment, "")
 		}
 	}
-	if redacted == text {
-		return err
-	}
-	return &redactedError{text: redacted, err: err}
+	return redacted, redacted != text
 }
 
-// redactedError exposes sanitized text while preserving the original error
-// chain for errors.Is and errors.As.
+// redactedError exposes sanitized text and a sanitized cause.
 type redactedError struct {
-	text string
-	err  error
+	text  string
+	cause error
 }
 
 // Error implements error.
 func (e *redactedError) Error() string { return e.text }
 
-// Unwrap returns the original error.
-func (e *redactedError) Unwrap() error { return e.err }
+// Unwrap returns the sanitized cause, never the original URL-bearing error.
+func (e *redactedError) Unwrap() error { return e.cause }
+
+// sanitizedCause forwards error identity queries to the original error without
+// exposing it through unwrapping. As returns a copy of any *url.Error with the
+// URL redacted.
+type sanitizedCause struct {
+	text string
+	err  error
+}
+
+// Error implements error.
+func (e *sanitizedCause) Error() string { return e.text }
+
+// Is reports whether the original error matches target.
+func (e *sanitizedCause) Is(target error) bool { return errors.Is(e.err, target) }
+
+// As resolves target against the original error, substituting a sanitized
+// *url.Error so its URL field cannot expose a query credential.
+func (e *sanitizedCause) As(target any) bool {
+	if pointer, ok := target.(**url.Error); ok {
+		var urlErr *url.Error
+		if !errors.As(e.err, &urlErr) {
+			return false
+		}
+		sanitized := *urlErr
+		sanitized.URL = redactURL(sanitized.URL)
+		*pointer = &sanitized
+		return true
+	}
+	return errors.As(e.err, target)
+}
 
 // redactURL returns a URL safe to put in an error or log line. It keeps the
 // scheme, host, and path so the failure is still actionable.

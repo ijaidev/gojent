@@ -479,6 +479,10 @@ may retry once. Hooks own token refresh and storage; the adapter never logs or
 returns header values. A server that requires credentials it cannot obtain
 reports `mcp.StatusAuthRequired`.
 
+Errors returned from any HTTP operation redact the endpoint's user info, query,
+and fragment, including typed `*url.Error` values. `errors.Is` and `errors.As`
+still identify authentication and timeout failures through a sanitized cause.
+
 `Env` is the complete child environment allowlist for stdio servers; the child
 also receives a small platform minimum and no other host variables. Tools are
 named `<server>_<tool>` with ASCII normalization, and a name collision is an

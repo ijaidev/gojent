@@ -229,6 +229,8 @@ func TestReconnectWaitsForInitialSetup(t *testing.T) {
 	firstDial := make(chan struct{})
 	secondDial := make(chan struct{})
 	releaseFirst := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
 	client := newClient(func(context.Context, ServerConfig, notifications) (session, error) {
 		select {
 		case <-firstDial:
@@ -242,6 +244,7 @@ func TestReconnectWaitsForInitialSetup(t *testing.T) {
 	})
 	client.reconnectWaiting = make(chan struct{}, 1)
 	t.Cleanup(func() { _ = client.Close() })
+	t.Cleanup(release)
 
 	connectDone := make(chan error, 1)
 	go func() {
@@ -255,16 +258,23 @@ func TestReconnectWaitsForInitialSetup(t *testing.T) {
 
 	reconnectDone := make(chan error, 1)
 	go func() { reconnectDone <- client.Reconnect(context.Background(), "test") }()
-	<-client.reconnectWaiting
 
-	// The initial dial is still blocked, so the replacement must not dial yet.
+	select {
+	case <-client.reconnectWaiting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Reconnect did not reach the setup wait")
+	}
+
+	// Observe while setup is still blocked. A missing setup wait reaches the
+	// replacement dial immediately, so a bounded wait catches it instead of
+	// racing a single nonblocking probe.
 	select {
 	case <-secondDial:
 		t.Fatal("Reconnect dialed before the initial setup finished")
-	default:
+	case <-time.After(200 * time.Millisecond):
 	}
 
-	close(releaseFirst)
+	release()
 	if err := <-connectDone; err != nil {
 		t.Fatalf("connect: %v", err)
 	}
@@ -284,6 +294,71 @@ func TestReconnectWaitsForInitialSetup(t *testing.T) {
 	}
 	if got := toolNames(tools); !equalStrings(got, []string{"test_replacement"}) {
 		t.Fatalf("tools = %v, want [test_replacement]", got)
+	}
+}
+
+func TestReconnectWaitHonorsContext(t *testing.T) {
+	initial := &fakeSession{tools: []*sdk.Tool{{
+		Name:        "initial",
+		InputSchema: map[string]any{"type": "object"},
+	}}}
+	replacement := &fakeSession{tools: []*sdk.Tool{{
+		Name:        "replacement",
+		InputSchema: map[string]any{"type": "object"},
+	}}}
+	releaseDial := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseDial) }) }
+	dialStarted := make(chan struct{}, 1)
+	var mu sync.Mutex
+	dials := 0
+	client := newClient(func(context.Context, ServerConfig, notifications) (session, error) {
+		mu.Lock()
+		dials++
+		n := dials
+		mu.Unlock()
+		if n == 1 {
+			return initial, nil
+		}
+		select {
+		case dialStarted <- struct{}{}:
+		default:
+		}
+		<-releaseDial
+		return replacement, nil
+	})
+	t.Cleanup(func() { _ = client.Close() })
+	t.Cleanup(release)
+
+	if _, err := client.Connect(context.Background(), []ServerConfig{{
+		Name:    "test",
+		Command: "unused",
+	}}); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+
+	firstDone := make(chan error, 1)
+	go func() { firstDone <- client.Reconnect(context.Background(), "test") }()
+	<-dialStarted
+
+	// The first reconnect holds the serialization lock while dialing. A second
+	// caller must return on its own deadline instead of blocking on a mutex.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	secondDone := make(chan error, 1)
+	go func() { secondDone <- client.Reconnect(ctx, "test") }()
+	select {
+	case err := <-secondDone:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("second reconnect error = %v, want context deadline", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("second Reconnect blocked on the serialization lock")
+	}
+
+	release()
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first reconnect: %v", err)
 	}
 }
 

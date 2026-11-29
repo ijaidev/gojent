@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -323,10 +324,116 @@ func TestRedactURLError(t *testing.T) {
 		t.Fatalf("error = %T, want *AuthRequiredError", safe)
 	}
 
+	// A typed lookup must not recover the original URL-bearing error.
+	urlErr := &url.Error{Op: "Post", URL: raw, Err: errors.New("boom")}
+	safe = redactURLError(urlErr, raw)
+	var sanitized *url.Error
+	if !errors.As(safe, &sanitized) {
+		t.Fatal("redacted error lost the URL error type")
+	}
+	if sanitized == urlErr {
+		t.Fatal("redacted error exposed the original URL error")
+	}
+	if strings.Contains(sanitized.URL, "secret") {
+		t.Fatalf("sanitized URL still contains the credential: %q", sanitized.URL)
+	}
+
 	// An error with no credential-bearing text is returned unchanged.
 	plain := fmt.Errorf("connect: %w", &AuthRequiredError{Server: "s", StatusCode: http.StatusUnauthorized})
 	if got := redactURLError(plain, raw); got != plain { //nolint:errorlint // identity is the assertion
 		t.Fatalf("redactURLError replaced an error with no credential text: %v", got)
+	}
+}
+
+func TestRedactingSessionRedactsCatalogErrors(t *testing.T) {
+	raw := "https://mcp.test/mcp?token=secret"
+	sess := &fakeSession{list: func(context.Context) (*sdk.ListToolsResult, error) {
+		return nil, &url.Error{Op: "Post", URL: raw, Err: errors.New("boom")}
+	}}
+	wrapped := &redactingSession{session: sess, url: raw}
+
+	_, err := wrapped.ListTools(context.Background(), nil)
+	if err == nil {
+		t.Fatal("expected a list error")
+	}
+	if strings.Contains(err.Error(), "secret") {
+		t.Fatalf("list error still contains the credential: %v", err)
+	}
+	var urlErr *url.Error
+	if !errors.As(err, &urlErr) {
+		t.Fatal("redacted list error lost the URL error type")
+	}
+	if strings.Contains(urlErr.URL, "secret") {
+		t.Fatalf("sanitized URL still contains the credential: %q", urlErr.URL)
+	}
+}
+
+func TestConnectRedactsCatalogTransportErrors(t *testing.T) {
+	raw := "https://mcp.test/mcp?token=secret"
+	sess := &fakeSession{list: func(context.Context) (*sdk.ListToolsResult, error) {
+		return nil, &url.Error{Op: "Post", URL: raw, Err: errors.New("boom")}
+	}}
+	client := newClient(func(context.Context, ServerConfig, notifications) (session, error) {
+		return sess, nil
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	statuses, err := client.Connect(context.Background(), []ServerConfig{{
+		Name: "test",
+		URL:  raw,
+	}})
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	if len(statuses) != 1 || statuses[0].Status != StatusFailed {
+		t.Fatalf("statuses = %+v, want one failed status", statuses)
+	}
+	if strings.Contains(statuses[0].Err.Error(), "secret") {
+		t.Fatalf("status error still contains the credential: %v", statuses[0].Err)
+	}
+	var urlErr *url.Error
+	if !errors.As(statuses[0].Err, &urlErr) {
+		t.Fatal("status error lost the URL error type")
+	}
+	if strings.Contains(urlErr.URL, "secret") {
+		t.Fatalf("sanitized URL still contains the credential: %q", urlErr.URL)
+	}
+}
+
+func TestConnectReportsRejectedSessionCloseError(t *testing.T) {
+	listErr := errors.New("list failed")
+	closeErr := &AuthRequiredError{Server: "test", StatusCode: http.StatusUnauthorized}
+	sess := &fakeSession{
+		closeErr: closeErr,
+		list: func(context.Context) (*sdk.ListToolsResult, error) {
+			return nil, listErr
+		},
+	}
+	client := newClient(func(context.Context, ServerConfig, notifications) (session, error) {
+		return sess, nil
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	statuses, err := client.Connect(context.Background(), []ServerConfig{{
+		Name:    "test",
+		Command: "unused",
+	}})
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	if len(statuses) != 1 {
+		t.Fatalf("statuses = %d, want 1", len(statuses))
+	}
+	// The cleanup error is reported but must not change the status derived
+	// from the setup failure.
+	if statuses[0].Status != StatusFailed {
+		t.Fatalf("status = %q, want failed", statuses[0].Status)
+	}
+	if !errors.Is(statuses[0].Err, listErr) {
+		t.Fatalf("status error = %v, want the list error", statuses[0].Err)
+	}
+	if !errors.Is(statuses[0].Err, closeErr) {
+		t.Fatalf("status error = %v, want the close error", statuses[0].Err)
 	}
 }
 
