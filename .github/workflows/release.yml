@@ -7,6 +7,7 @@ on:
   push:
     tags:
       - "v[0-9]*"
+      - "mcp/v[0-9]*"
 
 jobs:
   release:
@@ -15,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Extract release notes from CHANGELOG.md
+      - name: Extract release notes
         run: ./scripts/release-notes.sh "$GITHUB_REF_NAME" > "$RUNNER_TEMP/release-notes.md"
 
       - name: Create draft release

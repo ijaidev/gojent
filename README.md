@@ -54,7 +54,7 @@ Go 1.25.5 or newer is required.
 go get github.com/ijaidev/gojent@latest
 ```
 
-Optional providers and stores are separate modules:
+Optional providers, stores, and the MCP client are separate modules:
 
 ```bash
 go get github.com/ijaidev/gojent/providers/anthropic
@@ -62,6 +62,7 @@ go get github.com/ijaidev/gojent/providers/google
 go get github.com/ijaidev/gojent/providers/openai
 go get github.com/ijaidev/gojent/stores/sqlite
 go get github.com/ijaidev/gojent/stores/postgres
+go get github.com/ijaidev/gojent/mcp
 ```
 
 ## Quickstart
@@ -260,13 +261,14 @@ cannot leave a transcript with unanswered tool calls.
 | [`core/tool`](core/tool) | `Tool`, typed `Config`, JSON Schema generation and validation. |
 | [`core/session`](core/session) | `Session` identity, the two-method `Store` contract, `Memory`. |
 | [`tools`](tools) | Ready-made filesystem, command, web, and task tools. |
+| [`mcp`](mcp) | Client adapter for stdio and Streamable HTTP MCP servers (separate module). |
 | [`providers/mockllm`](providers/mockllm) | Deterministic model for tests and examples (root module). |
 | [`providers/anthropic`](providers/anthropic) | Anthropic Messages adapter (separate module). |
 | [`providers/google`](providers/google) | Google Gemini adapter (separate module). |
 | [`providers/openai`](providers/openai) | OpenAI Responses and Chat Completions adapter (separate module). |
 | [`stores/sqlite`](stores/sqlite) | Durable SQLite session store (separate module). |
 | [`stores/postgres`](stores/postgres) | Durable PostgreSQL session store (separate module). |
-| [`examples`](examples) | Runnable examples; `examples/google` is its own module. |
+| [`examples`](examples) | Runnable examples; `examples/google` is its own module. The MCP demo lives in [`mcp/examples/stdio`](mcp/examples/stdio). |
 
 ## Tools
 
@@ -377,6 +379,166 @@ Filesystem tools are sandboxed to `BaseDir` when one is set. Command tools use
 `BaseDir` for relative working directories, but commands run with the host
 user's permissions; gate them with a policy or approver before giving them to a
 model.
+
+### MCP servers
+
+The [`mcp`](mcp) module consumes Model Context Protocol servers and exposes
+their tools as ordinary Gojent tools:
+
+```go
+import "github.com/ijaidev/gojent/mcp"
+
+client := mcp.New()
+defer func() { _ = client.Close() }()
+
+statuses, err := client.Connect(ctx, []mcp.ServerConfig{{
+	Name:         "workspace",
+	Command:      "my-mcp-server",
+	Args:         []string{"--root", "/workspace"},
+	Env:          []string{"WORKSPACE=/workspace"},
+	AllowedTools: []string{"read_file", "search"},
+	DeniedTools:  []string{"write_file"},
+}})
+if err != nil {
+	return err
+}
+for _, status := range statuses {
+	if status.Status != mcp.StatusConnected {
+		return status.Err
+	}
+}
+
+mcpTools, err := client.Tools()
+if err != nil {
+	return err
+}
+// mcpTools are tool.Tool values; pass them to agent.Config.Tools.
+```
+
+Resources and prompts are host APIs, not model tools. Lists follow pagination,
+resource reads map text and binary content to `llm.TextPart` and `llm.FilePart`
+values, and prompt gets return ordinary `llm.Message` values for injection into
+a run:
+
+```go
+resources, err := client.Resources(ctx, "workspace")
+if err != nil {
+	return err
+}
+if len(resources) > 0 {
+	contents, err := client.ReadResource(ctx, "workspace", resources[0].URI)
+	if err != nil {
+		return err
+	}
+	// contents[*].Part is an llm.TextPart or llm.FilePart.
+	_ = contents
+}
+
+templates, err := client.ResourceTemplates(ctx, "workspace")
+if err != nil {
+	return err
+}
+_ = templates
+
+prompts, err := client.Prompts(ctx, "workspace")
+if err != nil {
+	return err
+}
+if len(prompts) > 0 {
+	prompt, err := client.GetPrompt(ctx, "workspace", prompts[0].Name,
+		map[string]string{"topic": "Go"})
+	if err != nil {
+		return err
+	}
+	// prompt.Messages are llm.Message values; pass them to
+	// (*agent.Agent).GenerateMessages.
+	_ = prompt
+}
+```
+
+An HTTP server replaces `Command` with `URL` and optionally adds static
+`Headers`, an injected `HTTPClient`, and an `Auth` hook:
+
+```go
+statuses, err := client.Connect(ctx, []mcp.ServerConfig{{
+	Name:    "remote",
+	URL:     "https://mcp.example.com/mcp",
+	Headers: map[string]string{"X-API-Key": apiKey},
+	Auth:    hook, // implements mcp.AuthHook
+}})
+```
+
+Plain HTTP is accepted only for loopback hosts. The default client keeps Go's
+redirect policy; a custom `HTTPClient` is responsible for its own redirect and
+SSRF policy. Static headers and credentials are not forwarded to a different
+host after a redirect. A scheme change or any non-loopback cross-origin
+redirect is refused before the request or body is forwarded; loopback-to-loopback
+redirects are allowed with credential headers stripped. `AuthHook.Apply` installs
+credentials on every request, and `AuthHook.Challenge` handles a 401 or 403 and
+may retry once. Hooks own token refresh and storage; the adapter never logs or
+returns header values. A server that requires credentials it cannot obtain
+reports `mcp.StatusAuthRequired`.
+
+Errors returned from any HTTP operation redact the endpoint's user info, query,
+and fragment, including typed `*url.Error` values. `errors.Is` and `errors.As`
+still identify authentication and timeout failures through a sanitized cause.
+
+`Env` is the complete child environment allowlist for stdio servers; the child
+also receives a small platform minimum and no other host variables. Tools are
+named `<server>_<tool>` with ASCII normalization, and a name collision is an
+error before any model call. `AllowedTools` and `DeniedTools` match the
+server's declared tool names before normalization and are applied before
+collision detection; an empty allow list permits every tool, and a denied name
+wins over an allowed one.
+
+`client.Instructions()` exposes the guidance each server returned during
+initialization. Gojent never adds it to an agent's system prompt, so the host
+decides how to present it. MCP tool annotations become advisory Gojent
+annotations; the existing policy and approver remain the final gate, and a hint
+never approves a call. MCP servers validate their own input schemas; the
+adapter does not apply Gojent's schema subset to them.
+
+`Timeouts` bounds connection setup, catalog requests, and tool calls; zero
+fields use the package defaults, and a negative value disables that deadline.
+The caller's context is always an earlier bound. `MaxResultBytes` (zero uses
+`mcp.DefaultMaxResultBytes`) caps the bytes delivered to the model: text, file
+data, server-provided file metadata, and structured data. Text is truncated at
+a UTF-8 boundary, and oversized content is replaced by the fixed
+`mcp.TruncationMarker`, which is the only output allowed beyond the cap.
+Structured-only results carry the structured data plus a fixed marker text
+rather than duplicating the JSON as text. Text, image, audio, embedded
+resource, and resource-link content map to Gojent text and file parts;
+`isError` results surface as tool errors. Resources and prompts remain host
+APIs, never model tools.
+
+When a tool call asks for host input, `WithElicitationHandler` receives the
+form or URL elicitation. Retries are bounded, and a handler that declines,
+cancels, or returns an error produces a tool error; without a handler the
+client declines instead of blocking.
+
+A server's tools, resources, or prompts list-changed notification refreshes the
+affected catalog and invokes the host callback. A running agent keeps the tool
+list it was built with; the host opts in by rebuilding from the new catalog:
+
+```go
+client := mcp.New(mcp.WithCatalogChangeHandler(func(change mcp.CatalogChange) {
+	if change.Err != nil {
+		log.Printf("%s %s refresh failed: %v", change.Server, change.Kind, change.Err)
+		return
+	}
+	// New runs can use client.Tools(), Resources(), or Prompts() again.
+}))
+```
+
+`client.Reconnect(ctx, "workspace")` replaces one server's session: it cancels
+and closes the old session before dialing, refreshes the tool catalog, and
+leaves every other server usable. Catalog callbacks run off the notification
+path, so they may call `Reconnect`. `Close` closes each session, subprocess or
+HTTP stream, and notification stream, then waits for in-flight callbacks.
+
+This release supports stdio and Streamable HTTP transports, rich tool results,
+elicitation, catalog refresh, explicit reconnect, and the resources and prompts
+host APIs.
 
 ## Streaming
 
@@ -765,6 +927,8 @@ core/llm            model contract, messages, streams, errors
 core/tool           typed tools, schemas, validation, results
 core/session        session identity, store contract, memory store
 tools               filesystem, command, web, and task tools
+mcp                 MCP client adapter for stdio servers (separate module)
+mcp/examples/stdio  self-contained MCP client demonstration
 providers/anthropic Anthropic Messages adapter (separate module)
 providers/google    Gemini adapter (separate module)
 providers/openai    OpenAI Responses and Chat Completions adapter (separate module)
@@ -828,13 +992,15 @@ store runs its conformance checks as part of the opt-in integration tests.
 ## Versioning
 
 The root module and each optional module are versioned independently. See
-[`CHANGELOG.md`](CHANGELOG.md) for released changes to the root module; adapter
-and codjent release notes belong with their own tags. Tag the root module as
+[`CHANGELOG.md`](CHANGELOG.md) for released changes to the root module and
+[`mcp/CHANGELOG.md`](mcp/CHANGELOG.md) for the MCP client module; adapter and
+codjent release notes belong with their own tags. Tag the root module as
 `vX.Y.Z` and every submodule with its directory prefix, so `go get` can resolve
 each one:
 
 ```bash
 git tag v0.2.0                    # root module
+git tag mcp/v0.1.0
 git tag providers/google/v0.2.0
 git tag providers/openai/v0.2.0
 git tag providers/anthropic/v0.2.0
@@ -842,6 +1008,9 @@ git tag stores/sqlite/v0.2.0
 git tag stores/postgres/v0.2.0
 git tag codjent/v0.2.0
 ```
+
+Root and `mcp` tag pushes create a draft GitHub Release from the matching
+changelog section. Other submodule releases are created manually.
 
 Optional modules require a released root module version in their `go.mod`. When
 the root module changes, bump that requirement (and tidy) before tagging the

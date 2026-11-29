@@ -7,13 +7,23 @@ if [ "$#" -lt 1 ]; then
 fi
 
 tag="$1"
-changelog="${2:-CHANGELOG.md}"
-version="${tag#v}"
-
-if [ -z "$version" ] || [ "$version" = "$tag" ]; then
-    printf 'release-notes: expected a tag beginning with v, got "%s"\n' "$tag" >&2
-    exit 1
+if [ "$#" -ge 2 ]; then
+    changelog="$2"
+else
+    case "$tag" in
+        */*) changelog="${tag%/*}/CHANGELOG.md" ;;
+        *) changelog="CHANGELOG.md" ;;
+    esac
 fi
+
+case "$tag" in
+    v[0-9]*) version="${tag#v}" ;;
+    */v[0-9]*) version="${tag##*/v}" ;;
+    *)
+        printf 'release-notes: expected a tag like v1.2.3 or module/v1.2.3, got "%s"\n' "$tag" >&2
+        exit 1
+        ;;
+esac
 
 if [ ! -f "$changelog" ]; then
     echo "release-notes: changelog not found: $changelog" >&2
