@@ -44,10 +44,11 @@ var (
 	// HTTPS-to-HTTP downgrade is refused before the request is sent.
 	errRedirectScheme = errors.New("refused a request with a different url scheme")
 
-	// errInsecureTarget reports a plain-HTTP request to a host that is not
-	// loopback. The body is never forwarded to an unconfigured remote host in
-	// cleartext.
-	errInsecureTarget = errors.New("refused a plain-http request to a non-loopback host")
+	// errRedirectOrigin reports a redirect to a different origin. Credentials
+	// and request bodies are never forwarded to an origin the operator did not
+	// configure; loopback-to-loopback redirects remain available for local
+	// servers and have their credentials stripped.
+	errRedirectOrigin = errors.New("refused a redirect to a different origin")
 )
 
 // AuthRequiredError reports a server that requires authentication. Its text
@@ -85,9 +86,36 @@ func dialHTTP(ctx context.Context, config ServerConfig, notify notifications) (s
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, fmt.Errorf("mcp: connect %q: %w", config.Name, ctxErr)
 		}
-		return nil, fmt.Errorf("mcp: connect %q: %w", config.Name, err)
+		return nil, fmt.Errorf("mcp: connect %q: %w", config.Name, redactURLError(err, config.URL))
 	}
 	return sess, nil
+}
+
+// redactURLError removes a URL's user info, query, and fragment from an error
+// text. The SDK and net/http errors can include the endpoint, and an endpoint
+// query may carry a credential.
+func redactURLError(err error, raw string) error {
+	if err == nil || raw == "" {
+		return err
+	}
+	safe := redactURL(raw)
+	if safe == raw {
+		return err
+	}
+	return errors.New(strings.ReplaceAll(err.Error(), raw, safe))
+}
+
+// redactURL returns a URL safe to put in an error or log line. It keeps the
+// scheme, host, and path so the failure is still actionable.
+func redactURL(raw string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return "<redacted>"
+	}
+	parsed.User = nil
+	parsed.RawQuery = ""
+	parsed.Fragment = ""
+	return parsed.String()
 }
 
 // httpClient clones the configured client so its redirect policy, timeout, and
@@ -156,17 +184,17 @@ func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if t.originScheme != "" && !strings.EqualFold(req.URL.Scheme, t.originScheme) {
 		return nil, fmt.Errorf("mcp: server %q: %w", t.server, errRedirectScheme)
 	}
-	// A redirect may leave the configured host. Go's client strips sensitive
-	// headers there; do not put them back, and do not hand a foreign host's
-	// challenge to this server's hook.
+	// A redirect may leave the configured origin. Reject that before
+	// forwarding: Go replays 307/308 bodies and may carry custom headers to
+	// the new host. Loopback-to-loopback redirects remain available for local
+	// servers, but credentials are stripped.
 	if !t.sameHost(req.URL) {
-		// A cross-host redirect replays the method and body. Refuse to send
-		// that body to an unconfigured plain-HTTP host; loopback targets stay
-		// available for local redirects.
-		if strings.EqualFold(req.URL.Scheme, "http") && !isLoopbackHost(req.URL.Hostname()) {
-			return nil, fmt.Errorf("mcp: server %q: %w", t.server, errInsecureTarget)
+		if !t.loopbackRedirect(req.URL) {
+			return nil, fmt.Errorf("mcp: server %q: %w", t.server, errRedirectOrigin)
 		}
-		return t.next.RoundTrip(req)
+		outgoing := req.Clone(req.Context())
+		stripCredentials(outgoing, t.headers)
+		return t.next.RoundTrip(outgoing)
 	}
 
 	// Work on a copy so the caller's request headers and body are only
@@ -251,6 +279,34 @@ func (t *authTransport) sameHost(endpoint *url.URL) bool {
 		return true
 	}
 	return strings.EqualFold(endpoint.Host, t.originHost)
+}
+
+// loopbackRedirect permits a redirect between loopback names, such as
+// 127.0.0.1 and localhost, while keeping every credential off the redirected
+// request. Any non-loopback origin change is refused.
+func (t *authTransport) loopbackRedirect(endpoint *url.URL) bool {
+	if endpoint == nil {
+		return false
+	}
+	return isLoopbackHost(t.originHostname()) && isLoopbackHost(endpoint.Hostname())
+}
+
+func (t *authTransport) originHostname() string {
+	if host, _, err := net.SplitHostPort(t.originHost); err == nil {
+		return host
+	}
+	return t.originHost
+}
+
+// stripCredentials removes configured headers and standard credential headers
+// before a loopback redirect is forwarded.
+func stripCredentials(req *http.Request, configured map[string]string) {
+	for name := range configured {
+		req.Header.Del(name)
+	}
+	for _, name := range []string{"Authorization", "Proxy-Authorization", "Cookie", "Cookie2"} {
+		req.Header.Del(name)
+	}
 }
 
 func (t *authTransport) authRequired(ctx context.Context, statusCode int) error {

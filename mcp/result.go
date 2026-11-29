@@ -132,7 +132,7 @@ func mapResult(result *sdk.CallToolResult, maxBytes int64) (tool.Result, error) 
 		if message == "" {
 			message = "no error text was returned"
 		}
-		return mapped, fmt.Errorf("%w: %s", ErrToolError, message)
+		return mapped, fmt.Errorf("%w: %s", ErrToolError, boundErrorText(message, maxBytes))
 	}
 	if unsupported != nil {
 		return mapped, unsupported
@@ -238,6 +238,20 @@ func truncateUTF8(value string, limit int64) string {
 		cut--
 	}
 	return value[:cut]
+}
+
+// boundErrorText keeps a server error from bypassing MaxResultBytes through the
+// agent's error wrapper and JSON encoding. The limit is conservative: the
+// wrapper, the marker, and escaping can add bytes around the message.
+func boundErrorText(message string, maxBytes int64) string {
+	limit := maxBytes / 2
+	if limit <= 0 {
+		return TruncationMarker
+	}
+	if int64(len(message)) <= limit {
+		return message
+	}
+	return truncateUTF8(message, limit) + TruncationMarker
 }
 
 // safeMIME returns a bounded MIME type that a Gojent file part accepts. Servers

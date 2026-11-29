@@ -56,11 +56,18 @@ func (t *serverTool) Spec() tool.Spec {
 
 // toolAnnotations maps MCP hints to Gojent's advisory annotations. MCP hints
 // are untrusted, so callers must not use them to approve a call. A server that
-// sends no hints produces no annotations; when hints are present, omitted
-// destructive and open-world fields keep the protocol defaults.
+// sends no hints gets the protocol's conservative defaults (destructive and
+// open-world); when hints are present, omitted destructive and open-world
+// fields keep those same defaults.
 func toolAnnotations(definition *sdk.Tool) tool.Annotations {
-	if definition == nil || definition.Annotations == nil {
+	if definition == nil {
 		return tool.Annotations{}
+	}
+	if definition.Annotations == nil {
+		// MCP treats absent hints as destructive and open-world. Keep those
+		// conservative defaults so a host policy that gates such tools does not
+		// see an unannotated server tool as harmless.
+		return tool.Annotations{Destructive: true, OpenWorld: true}
 	}
 	hints := definition.Annotations
 	annotations := tool.Annotations{

@@ -63,6 +63,9 @@ func (c *Client) Prompts(ctx context.Context, server string) ([]Prompt, error) {
 	}
 	srv.lifecycle.Lock()
 	defer srv.lifecycle.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	srv.mu.RLock()
 	if srv.promptsLoaded {
@@ -78,10 +81,12 @@ func (c *Client) Prompts(ctx context.Context, server string) ([]Prompt, error) {
 	}
 	listCtx, cancel := c.operationContext(ctx, sessionCtx)
 	defer cancel()
+	listCtx, cancelCatalog := withDeadline(listCtx, srv.timeouts.Catalog)
+	defer cancelCatalog()
 
 	prompts, err := listPrompts(listCtx, server, sess)
 	if err != nil {
-		return nil, err
+		return nil, catalogError("list prompts", err, listCtx)
 	}
 	srv.mu.Lock()
 	if srv.session == sess {

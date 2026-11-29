@@ -1,0 +1,185 @@
+package mcp
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+func TestEmptyConnectRejected(t *testing.T) {
+	client := New()
+	t.Cleanup(func() { _ = client.Close() })
+
+	if _, err := client.Connect(context.Background(), nil); !errors.Is(err, ErrNoServers) {
+		t.Fatalf("error = %v, want ErrNoServers", err)
+	}
+}
+
+func TestToolAnnotationsConservativeDefaults(t *testing.T) {
+	unannotated := toolAnnotations(&sdk.Tool{Name: "unannotated"})
+	if !unannotated.Destructive || !unannotated.OpenWorld {
+		t.Fatalf("unannotated annotations = %+v, want destructive and open-world", unannotated)
+	}
+	if unannotated.ReadOnly || unannotated.Idempotent {
+		t.Fatalf("unannotated annotations = %+v, want read-only and idempotent false", unannotated)
+	}
+
+	readOnly := toolAnnotations(&sdk.Tool{
+		Name:        "read-only",
+		Annotations: &sdk.ToolAnnotations{ReadOnlyHint: true},
+	})
+	if readOnly.Destructive || !readOnly.OpenWorld || !readOnly.ReadOnly {
+		t.Fatalf("read-only annotations = %+v, want non-destructive, open-world, read-only", readOnly)
+	}
+}
+
+func TestNullToolEntryReturnsError(t *testing.T) {
+	sess := &fakeSession{tools: []*sdk.Tool{nil}}
+	client := newClient(func(context.Context, ServerConfig, notifications) (session, error) {
+		return sess, nil
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	if _, err := client.Connect(context.Background(), []ServerConfig{{Name: "test", Command: "unused"}}); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	if _, err := client.Tools(); err == nil || !strings.Contains(err.Error(), "nil tool") {
+		t.Fatalf("Tools error = %v, want nil tool error", err)
+	}
+}
+
+func TestFailedServerCanReconnect(t *testing.T) {
+	sess := &fakeSession{tools: []*sdk.Tool{{
+		Name:        "ok",
+		InputSchema: map[string]any{"type": "object"},
+	}}}
+	dials := 0
+	client := newClient(func(context.Context, ServerConfig, notifications) (session, error) {
+		dials++
+		if dials == 1 {
+			return nil, errors.New("server down")
+		}
+		return sess, nil
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	statuses, err := client.Connect(context.Background(), []ServerConfig{{Name: "test", Command: "unused"}})
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	if len(statuses) != 1 || statuses[0].Status != StatusFailed {
+		t.Fatalf("statuses = %+v, want one failed server", statuses)
+	}
+	if err := client.Reconnect(context.Background(), "test"); err != nil {
+		t.Fatalf("reconnect failed server: %v", err)
+	}
+	tools, err := client.Tools()
+	if err != nil {
+		t.Fatalf("tools: %v", err)
+	}
+	if got := toolNames(tools); !equalStrings(got, []string{"test_ok"}) {
+		t.Fatalf("tools = %v, want [test_ok]", got)
+	}
+}
+
+func TestReconnectClosesLateSession(t *testing.T) {
+	old := &fakeSession{tools: []*sdk.Tool{{
+		Name:        "old",
+		InputSchema: map[string]any{"type": "object"},
+	}}}
+	late := &fakeSession{}
+	dials := 0
+	client := newClient(func(ctx context.Context, _ ServerConfig, _ notifications) (session, error) {
+		dials++
+		if dials == 1 {
+			return old, nil
+		}
+		<-ctx.Done()
+		return late, ctx.Err()
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	statuses, err := client.Connect(context.Background(), []ServerConfig{{
+		Name:     "test",
+		Command:  "unused",
+		Timeouts: Timeouts{Connect: 20 * time.Millisecond},
+	}})
+	if err != nil || len(statuses) != 1 || statuses[0].Status != StatusConnected {
+		t.Fatalf("connect = %+v, %v", statuses, err)
+	}
+	if err := client.Reconnect(context.Background(), "test"); err == nil {
+		t.Fatal("reconnect succeeded after the connect deadline")
+	}
+	if !late.isClosed() {
+		t.Fatal("late reconnect session was not closed")
+	}
+}
+
+func TestToolErrorRespectsMaxResultBytes(t *testing.T) {
+	const maxBytes int64 = 256
+	result := &sdk.CallToolResult{
+		IsError: true,
+		Content: []sdk.Content{&sdk.TextContent{Text: strings.Repeat("x", 4096)}},
+	}
+	_, err := mapResult(result, maxBytes)
+	if err == nil || !errors.Is(err, ErrToolError) {
+		t.Fatalf("error = %v, want ErrToolError", err)
+	}
+	if int64(len(err.Error())) > maxBytes {
+		t.Fatalf("error length = %d, want <= %d", len(err.Error()), maxBytes)
+	}
+	if !strings.Contains(err.Error(), TruncationMarker) {
+		t.Fatalf("error = %q, want a truncation marker", err)
+	}
+}
+
+type blockingResourceSession struct {
+	*fakeSession
+}
+
+func (s *blockingResourceSession) ListResources(ctx context.Context, _ *sdk.ListResourcesParams) (*sdk.ListResourcesResult, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestCatalogDeadline(t *testing.T) {
+	sess := &blockingResourceSession{fakeSession: &fakeSession{tools: []*sdk.Tool{{
+		Name:        "ok",
+		InputSchema: map[string]any{"type": "object"},
+	}}}}
+	client := newClient(func(context.Context, ServerConfig, notifications) (session, error) {
+		return sess, nil
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	if _, err := client.Connect(context.Background(), []ServerConfig{{
+		Name:     "test",
+		Command:  "unused",
+		Timeouts: Timeouts{Catalog: 20 * time.Millisecond},
+	}}); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	if _, err := client.Resources(context.Background(), "test"); !errors.Is(err, ErrTimeout) {
+		t.Fatalf("Resources error = %v, want ErrTimeout", err)
+	}
+}
+
+func TestRedactURLError(t *testing.T) {
+	raw := "https://mcp.test/mcp?token=secret"
+	err := fmt.Errorf("Post %q: boom", raw)
+	safe := redactURLError(err, raw)
+	if strings.Contains(safe.Error(), "secret") {
+		t.Fatalf("error still contains the credential: %v", safe)
+	}
+	if !strings.Contains(safe.Error(), "mcp.test/mcp") {
+		t.Fatalf("error lost the host: %v", safe)
+	}
+	if got := redactURL("https://user:pass@mcp.test/mcp?token=secret#fragment"); got != "https://mcp.test/mcp" {
+		t.Fatalf("redactURL = %q, want https://mcp.test/mcp", got)
+	}
+}

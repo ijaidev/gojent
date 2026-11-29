@@ -74,6 +74,9 @@ func (c *Client) Resources(ctx context.Context, server string) ([]Resource, erro
 	}
 	srv.lifecycle.Lock()
 	defer srv.lifecycle.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	srv.mu.RLock()
 	if srv.resourcesLoaded {
@@ -89,10 +92,12 @@ func (c *Client) Resources(ctx context.Context, server string) ([]Resource, erro
 	}
 	listCtx, cancel := c.operationContext(ctx, sessionCtx)
 	defer cancel()
+	listCtx, cancelCatalog := withDeadline(listCtx, srv.timeouts.Catalog)
+	defer cancelCatalog()
 
 	resources, err := listResources(listCtx, server, sess)
 	if err != nil {
-		return nil, err
+		return nil, catalogError("list resources", err, listCtx)
 	}
 	srv.mu.Lock()
 	if srv.session == sess {
@@ -116,6 +121,9 @@ func (c *Client) ResourceTemplates(ctx context.Context, server string) ([]Resour
 	}
 	srv.lifecycle.Lock()
 	defer srv.lifecycle.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	srv.mu.RLock()
 	if srv.templatesLoaded {
@@ -131,10 +139,12 @@ func (c *Client) ResourceTemplates(ctx context.Context, server string) ([]Resour
 	}
 	listCtx, cancel := c.operationContext(ctx, sessionCtx)
 	defer cancel()
+	listCtx, cancelCatalog := withDeadline(listCtx, srv.timeouts.Catalog)
+	defer cancelCatalog()
 
 	templates, err := listResourceTemplates(listCtx, server, sess)
 	if err != nil {
-		return nil, err
+		return nil, catalogError("list resource templates", err, listCtx)
 	}
 	srv.mu.Lock()
 	if srv.session == sess {

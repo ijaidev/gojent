@@ -608,8 +608,8 @@ func TestHTTPRefusesRemotePlainHTTPRedirect(t *testing.T) {
 			})
 
 			_, err := client.Post("http://127.0.0.1:9000/mcp", "application/json", strings.NewReader(payload))
-			if !errors.Is(err, errInsecureTarget) {
-				t.Fatalf("error = %v, want errInsecureTarget", err)
+			if !errors.Is(err, errRedirectOrigin) {
+				t.Fatalf("error = %v, want errRedirectOrigin", err)
 			}
 			if len(recorder.requests) != 1 {
 				t.Fatalf("requests = %d, want only the loopback request", len(recorder.requests))
@@ -660,6 +660,32 @@ func TestHTTPAllowsLoopbackPlainHTTPRedirect(t *testing.T) {
 	}
 	if second.authorization != "" || second.apiKey != "" {
 		t.Fatalf("redirect credentials = %q, %q, want none", second.authorization, second.apiKey)
+	}
+}
+
+func TestHTTPRefusesCrossOriginHTTPSRedirect(t *testing.T) {
+	const payload = `{"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"secret":"caller data"}}}`
+	recorder := &bodyRedirectRecorder{
+		status:   http.StatusTemporaryRedirect,
+		redirect: "https://other.example/mcp",
+	}
+	client := httpClient(ServerConfig{
+		Name:       "remote",
+		URL:        "https://mcp.test/mcp",
+		Headers:    map[string]string{"X-API-Key": "static-key"},
+		HTTPClient: &http.Client{Transport: recorder},
+		Auth:       &rotatingAuth{token: "secret-token", next: "secret-token"},
+	})
+
+	_, err := client.Post("https://mcp.test/mcp", "application/json", strings.NewReader(payload))
+	if !errors.Is(err, errRedirectOrigin) {
+		t.Fatalf("error = %v, want errRedirectOrigin", err)
+	}
+	if len(recorder.requests) != 1 {
+		t.Fatalf("requests = %d, want only the configured origin", len(recorder.requests))
+	}
+	if got := recorder.requests[0].host; got != "mcp.test" {
+		t.Fatalf("host = %q, want mcp.test", got)
 	}
 }
 

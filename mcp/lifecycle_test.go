@@ -113,6 +113,7 @@ func TestCloseWaitsForInFlightConnect(t *testing.T) {
 		<-release
 		return sess, nil
 	})
+	client.closeStarted = make(chan struct{}, 1)
 
 	type connectResult struct {
 		statuses []ServerStatus
@@ -130,12 +131,7 @@ func TestCloseWaitsForInFlightConnect(t *testing.T) {
 
 	closeDone := make(chan error, 1)
 	go func() { closeDone <- client.Close() }()
-
-	select {
-	case err := <-closeDone:
-		t.Fatalf("Close returned before in-flight setup finished: %v", err)
-	case <-time.After(100 * time.Millisecond):
-	}
+	<-client.closeStarted
 
 	close(release)
 	select {
@@ -180,6 +176,7 @@ func TestConcurrentCloseWaitsForShutdown(t *testing.T) {
 	client := newClient(func(context.Context, ServerConfig, notifications) (session, error) {
 		return sess, nil
 	})
+	client.closeStarted = make(chan struct{}, 2)
 	if _, err := client.Connect(context.Background(), []ServerConfig{{
 		Name:    "test",
 		Command: "unused",
@@ -190,15 +187,11 @@ func TestConcurrentCloseWaitsForShutdown(t *testing.T) {
 	first := make(chan error, 1)
 	go func() { first <- client.Close() }()
 	<-sess.closeStarted
+	<-client.closeStarted
 
 	second := make(chan error, 1)
 	go func() { second <- client.Close() }()
-
-	select {
-	case err := <-second:
-		t.Fatalf("second Close returned before shutdown completed: %v", err)
-	case <-time.After(100 * time.Millisecond):
-	}
+	<-client.closeStarted
 
 	close(sess.closeRelease)
 	for name, done := range map[string]chan error{"first": first, "second": second} {
