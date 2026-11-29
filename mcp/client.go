@@ -319,6 +319,11 @@ type server struct {
 	// against the replacement session.
 	reconnecting   bool
 	pendingCatalog map[CatalogKind]bool
+
+	// setupDone closes when the initial Connect setup for this server finishes,
+	// successfully or not. Reconnect waits for it so it cannot install a
+	// replacement session that Connect then overwrites.
+	setupDone chan struct{}
 }
 
 // Client owns MCP server sessions and their catalogs.
@@ -349,6 +354,10 @@ type Client struct {
 	// closeStarted is a test hook. Tests use it to prove every Close caller
 	// entered the shutdown path before releasing a blocked session close.
 	closeStarted chan struct{}
+
+	// reconnectWaiting is a test hook. Tests use it to prove Reconnect reached
+	// the wait for a server's initial setup before releasing a blocked dial.
+	reconnectWaiting chan struct{}
 }
 
 // New creates a client for stdio and Streamable HTTP servers.
@@ -387,6 +396,10 @@ func newClient(dial dialFunc, options ...Option) *Client {
 // Connect bounds each dial by the server's connect timeout and each catalog
 // listing by its catalog timeout, in addition to ctx. It may be called only
 // once; reconnect is a separate operation.
+//
+// Every configured server is registered even when its first setup fails or the
+// caller's context ends first, so Reconnect can retry it. Reconnect waits for
+// that initial setup to finish before replacing the server's session.
 func (c *Client) Connect(ctx context.Context, configs []ServerConfig) ([]ServerStatus, error) {
 	if c == nil {
 		return nil, ErrClientClosed
@@ -425,140 +438,158 @@ func (c *Client) Connect(ctx context.Context, configs []ServerConfig) ([]ServerS
 	statuses := make([]ServerStatus, 0, len(configs))
 	for index := range configs {
 		config := &configs[index]
-		status := ServerStatus{Name: config.Name}
-		if ctxErr := connectCtx.Err(); ctxErr != nil {
-			status.Status = StatusFailed
-			status.Err = contextOperationError("connect", ctxErr)
-			statuses = append(statuses, status)
-			continue
-		}
-		timeouts := config.Timeouts.resolve()
 		srv := &server{
 			config:         cloneConfig(*config),
-			timeouts:       timeouts,
+			timeouts:       config.Timeouts.resolve(),
 			maxResultBytes: resolveMaxResultBytes(config.MaxResultBytes),
+			setupDone:      make(chan struct{}),
 		}
-		// Register every configured server before setup. A server that fails
-		// its first dial stays in the registry so Reconnect can retry it
-		// without replacing the whole client. Close can see it and waits for
-		// setupWG before closing any session it creates.
+		// Register every configured server before setup, including when the
+		// caller's context is already done. A server with no session stays in
+		// the registry so Reconnect can retry it without replacing the whole
+		// client. Reconnect waits for setupDone before installing a
+		// replacement, so it cannot be overwritten by this setup. Close can
+		// see the server and waits for setupWG before closing any session it
+		// creates.
 		c.mu.Lock()
 		if c.closed {
 			c.mu.Unlock()
-			status.Status = StatusFailed
-			status.Err = ErrClientClosed
-			statuses = append(statuses, status)
+			close(srv.setupDone)
+			statuses = append(statuses, ServerStatus{
+				Name:   config.Name,
+				Status: StatusFailed,
+				Err:    ErrClientClosed,
+			})
 			continue
 		}
 		c.servers = append(c.servers, srv)
 		c.byName[srv.config.Name] = srv
 		c.mu.Unlock()
-		if err := srv.lifecycle.LockContext(connectCtx); err != nil {
-			status.Status = StatusFailed
-			if c.isClosed() {
-				status.Err = ErrClientClosed
-			} else {
-				status.Err = contextOperationError("connect", err)
-			}
-			statuses = append(statuses, status)
-			continue
-		}
-
-		dialCtx, dialCancel := withDeadline(connectCtx, timeouts.Connect)
-		sess, err := c.dial(dialCtx, *config, c.notifications(srv))
-		switch {
-		case err == nil && sess == nil:
-			err = errors.New("mcp: dial returned no session")
-		case err == nil:
-			// A dial that returns after its deadline is still a timeout.
-			// Caller cancellation is also final; client shutdown is not, so
-			// setup can report ErrClientClosed.
-			if ctxErr := dialCtx.Err(); errors.Is(ctxErr, context.DeadlineExceeded) {
-				err = ctxErr
-			} else if ctxErr := ctx.Err(); ctxErr != nil {
-				err = ctxErr
-			}
-		}
-		if err != nil {
-			if !errors.Is(err, ErrClientClosed) {
-				err = operationError("connect", err, connectCtx, dialCtx)
-			}
-		}
-		dialCancel()
-
-		if err == nil && c.isClosed() {
-			err = ErrClientClosed
-		}
-
-		if err == nil {
-			sessionCtx, sessionCancel := context.WithCancel(context.Background())
-			srv.mu.Lock()
-			srv.session = sess
-			srv.sessionCtx = sessionCtx
-			srv.sessionCancel = sessionCancel
-			srv.mu.Unlock()
-
-			var tools []*sdk.Tool
-			catalogCtx, catalogCancel := withDeadline(connectCtx, timeouts.Catalog)
-			tools, err = listTools(catalogCtx, sess)
-			if err == nil {
-				// A catalog that returns after its deadline is still a
-				// timeout. Client shutdown is not final here, so setup can
-				// report ErrClientClosed.
-				if ctxErr := catalogCtx.Err(); errors.Is(ctxErr, context.DeadlineExceeded) {
-					err = ctxErr
-				} else if ctxErr := ctx.Err(); ctxErr != nil {
-					err = ctxErr
-				}
-			}
-			if err != nil {
-				if c.isClosed() {
-					err = ErrClientClosed
-				} else {
-					err = operationError("list tools", err, connectCtx, catalogCtx)
-				}
-			}
-			catalogCancel()
-			if err == nil {
-				initialization := sess.InitializeResult()
-				version := ""
-				instructions := ""
-				if initialization != nil {
-					version = initialization.ProtocolVersion
-					instructions = initialization.Instructions
-				}
-				srv.mu.Lock()
-				srv.tools = tools
-				srv.instructions = instructions
-				srv.mu.Unlock()
-
-				status.Status = StatusConnected
-				status.ProtocolVersion = version
-			}
-			if err != nil {
-				srv.mu.Lock()
-				cancelSession := srv.sessionCancel
-				srv.session = nil
-				srv.sessionCtx = nil
-				srv.sessionCancel = nil
-				srv.tools = nil
-				srv.mu.Unlock()
-				if cancelSession != nil {
-					cancelSession()
-				}
-			}
-		}
-		srv.lifecycle.Unlock()
-		if err != nil && sess != nil {
-			_ = sess.Close()
-		}
-		if err != nil {
-			status.Status = statusForError(err)
-			status.Err = err
-		}
-		statuses = append(statuses, status)
+		statuses = append(statuses, c.setupServer(connectCtx, config, srv))
 	}
 	return statuses, nil
+}
+
+// setupServer dials one configured server and lists its tools. The caller must
+// register srv first. setupDone is closed when setup finishes, successfully or
+// not, so a concurrent Reconnect can wait for the initial session to be
+// installed before replacing it.
+func (c *Client) setupServer(connectCtx context.Context, config *ServerConfig, srv *server) ServerStatus {
+	defer close(srv.setupDone)
+
+	status := ServerStatus{Name: config.Name}
+	if ctxErr := connectCtx.Err(); ctxErr != nil {
+		status.Status = StatusFailed
+		status.Err = contextOperationError("connect", ctxErr)
+		return status
+	}
+	if err := srv.lifecycle.LockContext(connectCtx); err != nil {
+		status.Status = StatusFailed
+		if c.isClosed() {
+			status.Err = ErrClientClosed
+		} else {
+			status.Err = contextOperationError("connect", err)
+		}
+		return status
+	}
+
+	dialCtx, dialCancel := withDeadline(connectCtx, srv.timeouts.Connect)
+	sess, err := c.dial(dialCtx, *config, c.notifications(srv))
+	switch {
+	case err == nil && sess == nil:
+		err = errors.New("mcp: dial returned no session")
+	case err == nil:
+		// A dial that returns after its deadline is still a timeout.
+		// Caller cancellation is also final; client shutdown is not, so
+		// setup can report ErrClientClosed.
+		if ctxErr := dialCtx.Err(); errors.Is(ctxErr, context.DeadlineExceeded) {
+			err = ctxErr
+		} else if ctxErr := connectCtx.Err(); ctxErr != nil {
+			err = ctxErr
+		}
+	}
+	if err != nil {
+		switch {
+		case c.isClosed():
+			// Shutdown wins over the canceled or failed dial.
+			err = ErrClientClosed
+		case !errors.Is(err, ErrClientClosed):
+			err = operationError("connect", err, connectCtx, dialCtx)
+		}
+	}
+	dialCancel()
+
+	if err == nil && c.isClosed() {
+		err = ErrClientClosed
+	}
+
+	if err == nil {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		srv.mu.Lock()
+		srv.session = sess
+		srv.sessionCtx = sessionCtx
+		srv.sessionCancel = sessionCancel
+		srv.mu.Unlock()
+
+		var tools []*sdk.Tool
+		catalogCtx, catalogCancel := withDeadline(connectCtx, srv.timeouts.Catalog)
+		tools, err = listTools(catalogCtx, sess)
+		if err == nil {
+			// A catalog that returns after its deadline is still a
+			// timeout. Client shutdown is not final here, so setup can
+			// report ErrClientClosed.
+			if ctxErr := catalogCtx.Err(); errors.Is(ctxErr, context.DeadlineExceeded) {
+				err = ctxErr
+			} else if ctxErr := connectCtx.Err(); ctxErr != nil {
+				err = ctxErr
+			}
+		}
+		if err != nil {
+			if c.isClosed() {
+				err = ErrClientClosed
+			} else {
+				err = operationError("list tools", err, connectCtx, catalogCtx)
+			}
+		}
+		catalogCancel()
+		if err == nil {
+			initialization := sess.InitializeResult()
+			version := ""
+			instructions := ""
+			if initialization != nil {
+				version = initialization.ProtocolVersion
+				instructions = initialization.Instructions
+			}
+			srv.mu.Lock()
+			srv.tools = tools
+			srv.instructions = instructions
+			srv.mu.Unlock()
+
+			status.Status = StatusConnected
+			status.ProtocolVersion = version
+		}
+		if err != nil {
+			srv.mu.Lock()
+			cancelSession := srv.sessionCancel
+			srv.session = nil
+			srv.sessionCtx = nil
+			srv.sessionCancel = nil
+			srv.tools = nil
+			srv.mu.Unlock()
+			if cancelSession != nil {
+				cancelSession()
+			}
+		}
+	}
+	srv.lifecycle.Unlock()
+	if err != nil && sess != nil {
+		_ = sess.Close()
+	}
+	if err != nil {
+		status.Status = statusForError(err)
+		status.Err = err
+	}
+	return status
 }
 
 func statusForError(err error) Status {
@@ -740,6 +771,11 @@ func (c *Client) Close() error {
 // dials the replacement, so at most one session exists at a time. A failed
 // reconnect leaves the server without a session or catalog; a later Reconnect
 // retries from the same configuration.
+//
+// Reconnect waits for the server's initial Connect setup to finish before
+// detaching its session. Without that wait, a setup dial that is still running
+// could install its session after the replacement and leave the replacement
+// open.
 func (c *Client) Reconnect(ctx context.Context, name string) error {
 	if c == nil {
 		return ErrClientClosed
@@ -767,6 +803,24 @@ func (c *Client) Reconnect(ctx context.Context, name string) error {
 	srv.reconnectMu.Lock()
 	defer srv.reconnectMu.Unlock()
 
+	if err := connectCtx.Err(); err != nil {
+		return err
+	}
+
+	// Connect registers a server before its first dial. Wait for that setup to
+	// finish so the initial dial cannot install its session over the
+	// replacement installed below.
+	if c.reconnectWaiting != nil {
+		select {
+		case c.reconnectWaiting <- struct{}{}:
+		default:
+		}
+	}
+	select {
+	case <-srv.setupDone:
+	case <-connectCtx.Done():
+		return connectCtx.Err()
+	}
 	if err := connectCtx.Err(); err != nil {
 		return err
 	}

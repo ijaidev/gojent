@@ -93,7 +93,11 @@ func dialHTTP(ctx context.Context, config ServerConfig, notify notifications) (s
 
 // redactURLError removes a URL's user info, query, and fragment from an error
 // text. The SDK and net/http errors can include the endpoint, and an endpoint
-// query may carry a credential.
+// query may carry a credential. It matches the configured spelling, the
+// serialized spelling, and the redacted user-info spellings net/http uses, then
+// falls back to the credential components. The returned error keeps the
+// original error chain, so errors.Is and errors.As still identify
+// authentication and network failures.
 func redactURLError(err error, raw string) error {
 	if err == nil || raw == "" {
 		return err
@@ -102,8 +106,43 @@ func redactURLError(err error, raw string) error {
 	if safe == raw {
 		return err
 	}
-	return errors.New(strings.ReplaceAll(err.Error(), raw, safe))
+	text := err.Error()
+	redacted := strings.ReplaceAll(text, raw, safe)
+	if parsed, parseErr := url.Parse(raw); parseErr == nil {
+		serialized := parsed.String()
+		redacted = strings.ReplaceAll(redacted, serialized, safe)
+		redacted = strings.ReplaceAll(redacted, parsed.Redacted(), safe)
+		if userInfo := parsed.User.String(); userInfo != "" {
+			// net/http strips a password from the URL in its error text.
+			stripped := strings.Replace(serialized, userInfo+"@", parsed.User.Username()+":***@", 1)
+			redacted = strings.ReplaceAll(redacted, stripped, safe)
+			redacted = strings.ReplaceAll(redacted, userInfo+"@", "")
+		}
+		if parsed.RawQuery != "" {
+			redacted = strings.ReplaceAll(redacted, "?"+parsed.RawQuery, "")
+		}
+		if parsed.Fragment != "" {
+			redacted = strings.ReplaceAll(redacted, "#"+parsed.Fragment, "")
+		}
+	}
+	if redacted == text {
+		return err
+	}
+	return &redactedError{text: redacted, err: err}
 }
+
+// redactedError exposes sanitized text while preserving the original error
+// chain for errors.Is and errors.As.
+type redactedError struct {
+	text string
+	err  error
+}
+
+// Error implements error.
+func (e *redactedError) Error() string { return e.text }
+
+// Unwrap returns the original error.
+func (e *redactedError) Unwrap() error { return e.err }
 
 // redactURL returns a URL safe to put in an error or log line. It keeps the
 // scheme, host, and path so the failure is still actionable.

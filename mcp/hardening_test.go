@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -281,5 +282,95 @@ func TestRedactURLError(t *testing.T) {
 	}
 	if got := redactURL("https://user:pass@mcp.test/mcp?token=secret#fragment"); got != "https://mcp.test/mcp" {
 		t.Fatalf("redactURL = %q, want https://mcp.test/mcp", got)
+	}
+
+	// net/http reports the serialized URL, which escapes a path that the
+	// configured spelling leaves unescaped.
+	serialized := fmt.Errorf("Post %q: boom", "https://mcp.test/a%20b?token=secret")
+	safe = redactURLError(serialized, "https://mcp.test/a b?token=secret")
+	if strings.Contains(safe.Error(), "secret") {
+		t.Fatalf("serialized URL still contains the credential: %v", safe)
+	}
+
+	// net/http also strips a password from the URL in its error text.
+	passwordRaw := "https://user:pass@mcp.test/a b?token=secret"
+	passwordErr := fmt.Errorf("Post %q: boom", "https://user:***@mcp.test/a%20b?token=secret")
+	safe = redactURLError(passwordErr, passwordRaw)
+	if strings.Contains(safe.Error(), "secret") || strings.Contains(safe.Error(), "user:***@") {
+		t.Fatalf("redacted user info or credential remains: %v", safe)
+	}
+	if !strings.Contains(safe.Error(), "mcp.test/a%20b") {
+		t.Fatalf("error lost the host or path: %v", safe)
+	}
+
+	// Wrapping the error must not flatten its identity.
+	base := errors.New("boom")
+	redacted := redactURLError(fmt.Errorf("Post %q: %w", raw, base), raw)
+	if !errors.Is(redacted, base) {
+		t.Fatalf("redacted error lost the original chain: %v", redacted)
+	}
+
+	auth := fmt.Errorf("Post %q: %w", raw, &AuthRequiredError{Server: "s", StatusCode: http.StatusUnauthorized})
+	safe = redactURLError(auth, raw)
+	if strings.Contains(safe.Error(), "secret") {
+		t.Fatalf("auth error still contains the credential: %v", safe)
+	}
+	if !errors.Is(safe, ErrAuthRequired) {
+		t.Fatalf("error = %v, want ErrAuthRequired", safe)
+	}
+	var authErr *AuthRequiredError
+	if !errors.As(safe, &authErr) {
+		t.Fatalf("error = %T, want *AuthRequiredError", safe)
+	}
+
+	// An error with no credential-bearing text is returned unchanged.
+	plain := fmt.Errorf("connect: %w", &AuthRequiredError{Server: "s", StatusCode: http.StatusUnauthorized})
+	if got := redactURLError(plain, raw); got != plain {
+		t.Fatalf("redactURLError replaced an error with no credential text: %v", got)
+	}
+}
+
+func TestConnectRegistersCanceledConfigurations(t *testing.T) {
+	sess := &fakeSession{tools: []*sdk.Tool{{
+		Name:        "ok",
+		InputSchema: map[string]any{"type": "object"},
+	}}}
+	client := newClient(func(context.Context, ServerConfig, notifications) (session, error) {
+		return sess, nil
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	statuses, err := client.Connect(ctx, []ServerConfig{
+		{Name: "a", Command: "unused"},
+		{Name: "b", Command: "unused"},
+	})
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	if len(statuses) != 2 {
+		t.Fatalf("statuses = %d, want 2", len(statuses))
+	}
+	for _, status := range statuses {
+		if status.Status != StatusFailed {
+			t.Fatalf("status = %q, want failed", status.Status)
+		}
+		if !errors.Is(status.Err, context.Canceled) {
+			t.Fatalf("status error = %v, want context.Canceled", status.Err)
+		}
+	}
+
+	// A canceled configuration stays registered, so a later Reconnect can
+	// set it up without another Connect.
+	if err := client.Reconnect(context.Background(), "b"); err != nil {
+		t.Fatalf("reconnect canceled configuration: %v", err)
+	}
+	tools, err := client.Tools()
+	if err != nil {
+		t.Fatalf("tools: %v", err)
+	}
+	if got := toolNames(tools); !equalStrings(got, []string{"b_ok"}) {
+		t.Fatalf("tools = %v, want [b_ok]", got)
 	}
 }

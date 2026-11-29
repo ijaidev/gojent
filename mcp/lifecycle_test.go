@@ -132,6 +132,9 @@ func TestCloseWaitsForInFlightConnect(t *testing.T) {
 	closeDone := make(chan error, 1)
 	go func() { closeDone <- client.Close() }()
 	<-client.closeStarted
+	// Release the dial only after Close has set the closed state and canceled
+	// setup. Otherwise the dial can resume before shutdown is visible.
+	<-client.setupCtx.Done()
 
 	close(release)
 	select {
@@ -163,6 +166,76 @@ func TestCloseWaitsForInFlightConnect(t *testing.T) {
 	}
 	if !sess.isClosed() {
 		t.Fatal("session created during shutdown was still open when Close returned")
+	}
+}
+
+func TestReconnectWaitsForInitialSetup(t *testing.T) {
+	initial := &fakeSession{tools: []*sdk.Tool{{
+		Name:        "initial",
+		InputSchema: map[string]any{"type": "object"},
+	}}}
+	replacement := &fakeSession{tools: []*sdk.Tool{{
+		Name:        "replacement",
+		InputSchema: map[string]any{"type": "object"},
+	}}}
+	firstDial := make(chan struct{})
+	secondDial := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	client := newClient(func(context.Context, ServerConfig, notifications) (session, error) {
+		select {
+		case <-firstDial:
+			close(secondDial)
+			return replacement, nil
+		default:
+			close(firstDial)
+			<-releaseFirst
+			return initial, nil
+		}
+	})
+	client.reconnectWaiting = make(chan struct{}, 1)
+	t.Cleanup(func() { _ = client.Close() })
+
+	connectDone := make(chan error, 1)
+	go func() {
+		_, err := client.Connect(context.Background(), []ServerConfig{{
+			Name:    "test",
+			Command: "unused",
+		}})
+		connectDone <- err
+	}()
+	<-firstDial
+
+	reconnectDone := make(chan error, 1)
+	go func() { reconnectDone <- client.Reconnect(context.Background(), "test") }()
+	<-client.reconnectWaiting
+
+	// The initial dial is still blocked, so the replacement must not dial yet.
+	select {
+	case <-secondDial:
+		t.Fatal("Reconnect dialed before the initial setup finished")
+	default:
+	}
+
+	close(releaseFirst)
+	if err := <-connectDone; err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	if err := <-reconnectDone; err != nil {
+		t.Fatalf("reconnect: %v", err)
+	}
+	if !initial.isClosed() {
+		t.Fatal("initial session was not closed by Reconnect")
+	}
+	if replacement.isClosed() {
+		t.Fatal("replacement session was closed")
+	}
+
+	tools, err := client.Tools()
+	if err != nil {
+		t.Fatalf("tools: %v", err)
+	}
+	if got := toolNames(tools); !equalStrings(got, []string{"test_replacement"}) {
+		t.Fatalf("tools = %v, want [test_replacement]", got)
 	}
 }
 
