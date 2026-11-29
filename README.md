@@ -425,11 +425,14 @@ resources, err := client.Resources(ctx, "workspace")
 if err != nil {
 	return err
 }
-contents, err := client.ReadResource(ctx, "workspace", resources[0].URI)
-if err != nil {
-	return err
+if len(resources) > 0 {
+	contents, err := client.ReadResource(ctx, "workspace", resources[0].URI)
+	if err != nil {
+		return err
+	}
+	// contents[*].Part is an llm.TextPart or llm.FilePart.
+	_ = contents
 }
-// contents[*].Part is an llm.TextPart or llm.FilePart.
 
 templates, err := client.ResourceTemplates(ctx, "workspace")
 if err != nil {
@@ -441,13 +444,16 @@ prompts, err := client.Prompts(ctx, "workspace")
 if err != nil {
 	return err
 }
-prompt, err := client.GetPrompt(ctx, "workspace", prompts[0].Name,
-	map[string]string{"topic": "Go"})
-if err != nil {
-	return err
+if len(prompts) > 0 {
+	prompt, err := client.GetPrompt(ctx, "workspace", prompts[0].Name,
+		map[string]string{"topic": "Go"})
+	if err != nil {
+		return err
+	}
+	// prompt.Messages are llm.Message values; pass them to
+	// (*agent.Agent).GenerateMessages.
+	_ = prompt
 }
-// prompt.Messages are llm.Message values; pass them to
-// (*agent.Agent).GenerateMessages.
 ```
 
 An HTTP server replaces `Command` with `URL` and optionally adds static
@@ -465,8 +471,9 @@ statuses, err := client.Connect(ctx, []mcp.ServerConfig{{
 Plain HTTP is accepted only for loopback hosts. The default client keeps Go's
 redirect policy; a custom `HTTPClient` is responsible for its own redirect and
 SSRF policy. Static headers and credentials are not forwarded to a different
-host after a redirect, a scheme change is refused, and a cross-host redirect to
-plain HTTP is refused before the body is sent. `AuthHook.Apply` installs
+host after a redirect. A scheme change or any non-loopback cross-origin
+redirect is refused before the request or body is forwarded; loopback-to-loopback
+redirects are allowed with credential headers stripped. `AuthHook.Apply` installs
 credentials on every request, and `AuthHook.Challenge` handles a 401 or 403 and
 may retry once. Hooks own token refresh and storage; the adapter never logs or
 returns header values. A server that requires credentials it cannot obtain

@@ -61,7 +61,9 @@ func (c *Client) Prompts(ctx context.Context, server string) ([]Prompt, error) {
 	if err != nil {
 		return nil, err
 	}
-	srv.lifecycle.Lock()
+	if err := srv.lifecycle.LockContext(ctx); err != nil {
+		return nil, err
+	}
 	defer srv.lifecycle.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err

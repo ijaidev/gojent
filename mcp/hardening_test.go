@@ -169,6 +169,42 @@ func TestCatalogDeadline(t *testing.T) {
 	}
 }
 
+func TestCatalogLockWaitHonorsContext(t *testing.T) {
+	sess := &fakeSession{tools: []*sdk.Tool{{
+		Name:        "ok",
+		InputSchema: map[string]any{"type": "object"},
+	}}}
+	client := newClient(func(context.Context, ServerConfig, notifications) (session, error) {
+		return sess, nil
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	if _, err := client.Connect(context.Background(), []ServerConfig{{Name: "test", Command: "unused"}}); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	srv, err := client.lookupServer("test")
+	if err != nil {
+		t.Fatalf("lookup: %v", err)
+	}
+	srv.lifecycle.Lock()
+	defer srv.lifecycle.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := client.Resources(ctx, "test"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Resources error = %v, want context deadline", err)
+	}
+}
+
+func TestPlainHTTPTrailingDotLoopbackRejected(t *testing.T) {
+	if err := validateHTTPConfig(&ServerConfig{Name: "ok", URL: "http://localhost:9000/mcp"}); err != nil {
+		t.Fatalf("localhost rejected: %v", err)
+	}
+	if err := validateHTTPConfig(&ServerConfig{Name: "dot", URL: "http://localhost.:9000/mcp"}); err == nil {
+		t.Fatal("localhost. was accepted as a plain-http loopback endpoint")
+	}
+}
+
 func TestRedactURLError(t *testing.T) {
 	raw := "https://mcp.test/mcp?token=secret"
 	err := fmt.Errorf("Post %q: boom", raw)

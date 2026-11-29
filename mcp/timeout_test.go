@@ -230,6 +230,7 @@ func TestCallWithExpiredCallerDeadlineMatchesTimeout(t *testing.T) {
 }
 
 func TestCallHonorsEarlierCallerDeadline(t *testing.T) {
+	release := make(chan struct{})
 	sess := &fakeSession{
 		list: func(context.Context) (*sdk.ListToolsResult, error) {
 			return &sdk.ListToolsResult{Tools: []*sdk.Tool{{
@@ -239,8 +240,12 @@ func TestCallHonorsEarlierCallerDeadline(t *testing.T) {
 			}}}, nil
 		},
 		call: func(ctx context.Context, _ *sdk.CallToolParams) (*sdk.CallToolResult, error) {
-			<-ctx.Done()
-			return nil, ctx.Err()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-release:
+				return nil, errors.New("released by watchdog")
+			}
 		},
 	}
 	client := newClient(func(_ context.Context, _ ServerConfig, _ notifications) (session, error) {
@@ -262,15 +267,26 @@ func TestCallHonorsEarlierCallerDeadline(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeoutTestLimit)
 	defer cancel()
-	_, err = findTool(t, tools, "test_slow").Execute(ctx, tool.Call{
-		ID:        "call-1",
-		Name:      "test_slow",
-		Arguments: json.RawMessage(`{}`),
-	})
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("error = %v, want context.DeadlineExceeded", err)
-	}
-	if !errors.Is(err, ErrTimeout) {
-		t.Fatalf("error = %v, want ErrTimeout", err)
+	callDone := make(chan error, 1)
+	go func() {
+		_, err := findTool(t, tools, "test_slow").Execute(ctx, tool.Call{
+			ID:        "call-1",
+			Name:      "test_slow",
+			Arguments: json.RawMessage(`{}`),
+		})
+		callDone <- err
+	}()
+
+	select {
+	case err = <-callDone:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("error = %v, want context.DeadlineExceeded", err)
+		}
+		if !errors.Is(err, ErrTimeout) {
+			t.Fatalf("error = %v, want ErrTimeout", err)
+		}
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("Execute did not return after the caller deadline")
 	}
 }

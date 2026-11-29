@@ -72,7 +72,9 @@ func (c *Client) Resources(ctx context.Context, server string) ([]Resource, erro
 	if err != nil {
 		return nil, err
 	}
-	srv.lifecycle.Lock()
+	if err := srv.lifecycle.LockContext(ctx); err != nil {
+		return nil, err
+	}
 	defer srv.lifecycle.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -119,7 +121,9 @@ func (c *Client) ResourceTemplates(ctx context.Context, server string) ([]Resour
 	if err != nil {
 		return nil, err
 	}
-	srv.lifecycle.Lock()
+	if err := srv.lifecycle.LockContext(ctx); err != nil {
+		return nil, err
+	}
 	defer srv.lifecycle.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err

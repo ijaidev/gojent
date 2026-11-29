@@ -484,7 +484,7 @@ func TestHTTPConfigValidation(t *testing.T) {
 		{name: "stdio", config: ServerConfig{Name: "a", Command: "server"}},
 		{name: "loopback http", config: ServerConfig{Name: "a", URL: "http://127.0.0.1:8080/mcp"}},
 		{name: "localhost http", config: ServerConfig{Name: "a", URL: "http://localhost:8080/mcp"}},
-		{name: "localhost trailing dot", config: ServerConfig{Name: "a", URL: "http://localhost.:8080/mcp"}},
+		{name: "localhost trailing dot", config: ServerConfig{Name: "a", URL: "http://localhost.:8080/mcp"}, wantErr: true},
 		{name: "ipv6 loopback", config: ServerConfig{Name: "a", URL: "http://[::1]:8080/mcp"}},
 		{name: "remote https", config: ServerConfig{Name: "a", URL: "https://example.com/mcp"}},
 		{name: "missing transport", config: ServerConfig{Name: "a"}, wantErr: true},

@@ -356,7 +356,6 @@ func validateHTTPConfig(config *ServerConfig) error {
 }
 
 func isLoopbackHost(host string) bool {
-	host = strings.TrimSuffix(host, ".")
 	if strings.EqualFold(host, "localhost") {
 		return true
 	}

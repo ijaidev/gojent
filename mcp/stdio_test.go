@@ -140,8 +140,17 @@ func TestStdioConnectCallAndEnvAllowlist(t *testing.T) {
 	if !strings.Contains(result.Text(), "example-arg") {
 		t.Fatalf("child args = %q, want example-arg", result.Text())
 	}
-	if !strings.Contains(result.Text(), dir) {
-		t.Fatalf("child dir = %q, want %q", result.Text(), dir)
+	reportedDir := strings.SplitN(result.Text(), "\n", 2)[0]
+	wantDir, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("stat temp dir: %v", err)
+	}
+	gotDir, err := os.Stat(reportedDir)
+	if err != nil {
+		t.Fatalf("stat child dir %q: %v", reportedDir, err)
+	}
+	if !os.SameFile(wantDir, gotDir) {
+		t.Fatalf("child dir = %q, want the same directory as %q", reportedDir, dir)
 	}
 
 	result, err = findTool(t, tools, "helper_echo").Execute(context.Background(), tool.Call{

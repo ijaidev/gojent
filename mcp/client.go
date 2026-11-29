@@ -255,6 +255,38 @@ func WithCatalogChangeHandler(handler func(CatalogChange)) Option {
 
 type dialFunc func(context.Context, ServerConfig, notifications) (session, error)
 
+// catalogLock serializes catalog work. LockContext lets a waiting caller honor
+// its context instead of blocking on a plain mutex. The zero value is ready.
+type catalogLock struct {
+	once sync.Once
+	ch   chan struct{}
+}
+
+func (l *catalogLock) init() {
+	l.once.Do(func() {
+		l.ch = make(chan struct{}, 1)
+	})
+}
+
+func (l *catalogLock) Lock() {
+	l.init()
+	l.ch <- struct{}{}
+}
+
+func (l *catalogLock) LockContext(ctx context.Context) error {
+	l.init()
+	select {
+	case l.ch <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (l *catalogLock) Unlock() {
+	<-l.ch
+}
+
 type server struct {
 	config         ServerConfig
 	timeouts       Timeouts
@@ -262,7 +294,7 @@ type server struct {
 
 	// lifecycle serializes catalog refreshes, reconnect, and initial catalog
 	// loads. It is never held while closing a session or calling the host.
-	lifecycle sync.Mutex
+	lifecycle catalogLock
 	// reconnectMu serializes Reconnect calls without blocking session close on
 	// a notification handler that is waiting for lifecycle.
 	reconnectMu sync.Mutex
@@ -421,7 +453,16 @@ func (c *Client) Connect(ctx context.Context, configs []ServerConfig) ([]ServerS
 		c.servers = append(c.servers, srv)
 		c.byName[srv.config.Name] = srv
 		c.mu.Unlock()
-		srv.lifecycle.Lock()
+		if err := srv.lifecycle.LockContext(connectCtx); err != nil {
+			status.Status = StatusFailed
+			if c.isClosed() {
+				status.Err = ErrClientClosed
+			} else {
+				status.Err = contextOperationError("connect", err)
+			}
+			statuses = append(statuses, status)
+			continue
+		}
 
 		dialCtx, dialCancel := withDeadline(connectCtx, timeouts.Connect)
 		sess, err := c.dial(dialCtx, *config, c.notifications(srv))
@@ -442,21 +483,11 @@ func (c *Client) Connect(ctx context.Context, configs []ServerConfig) ([]ServerS
 			if !errors.Is(err, ErrClientClosed) {
 				err = operationError("connect", err, connectCtx, dialCtx)
 			}
-			if sess != nil {
-				_ = sess.Close()
-				sess = nil
-			}
 		}
 		dialCancel()
 
 		if err == nil && c.isClosed() {
 			err = ErrClientClosed
-		}
-		if err != nil {
-			if sess != nil {
-				_ = sess.Close()
-				sess = nil
-			}
 		}
 
 		if err == nil {
@@ -803,7 +834,9 @@ func (c *Client) Reconnect(ctx context.Context, name string) error {
 	dialCancel()
 	if err != nil {
 		if sess != nil {
-			_ = sess.Close()
+			if closeErr := sess.Close(); closeErr != nil {
+				err = errors.Join(err, fmt.Errorf("close replacement session: %w", closeErr))
+			}
 		}
 		return fmt.Errorf("mcp: reconnect %q: %w", name, err)
 	}
@@ -981,7 +1014,9 @@ func (c *Client) notifyCatalogChange(change CatalogChange) {
 }
 
 func (c *Client) refreshCatalogLocked(ctx context.Context, srv *server, kind CatalogKind) error {
-	srv.lifecycle.Lock()
+	if err := srv.lifecycle.LockContext(ctx); err != nil {
+		return errRefreshObsolete
+	}
 	defer srv.lifecycle.Unlock()
 
 	srv.mu.RLock()
