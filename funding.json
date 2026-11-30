@@ -1,0 +1,59 @@
+{
+  "version": "v1.1.0",
+  "entity": {
+    "type": "individual",
+    "role": "maintainer",
+    "name": "Jaidev Singh",
+    "email": "hi@jaidev.me",
+    "description": "Maintainer of gojent, an open-source agent runtime for Go.",
+    "webpageUrl": {
+      "url": "https://github.com/ijaidev"
+    }
+  },
+  "projects": [
+    {
+      "guid": "gojent",
+      "name": "gojent",
+      "description": "A lightweight agent runtime for Go with zero third-party dependencies. It lets Go developers build AI agents with tool calling, without pulling in a large framework.",
+      "webpageUrl": {
+        "url": "https://github.com/ijaidev/gojent"
+      },
+      "repositoryUrl": {
+        "url": "https://github.com/ijaidev/gojent"
+      },
+      "licenses": [
+        "spdx:Apache-2.0"
+      ],
+      "tags": [
+        "go",
+        "ai",
+        "agents",
+        "llm",
+        "developer-tools",
+        "runtime"
+      ]
+    }
+  ],
+  "funding": {
+    "channels": [
+      {
+        "guid": "bank-transfer",
+        "type": "bank"
+      }
+    ],
+    "plans": [
+      {
+        "guid": "fellowship-3m",
+        "status": "active",
+        "name": "3-month fellowship",
+        "amount": 75000,
+        "currency": "INR",
+        "frequency": "one-time",
+        "channels": [
+          "bank-transfer"
+        ],
+        "description": "Funds 3 months of part-time work on gojent. Goals: 1) ship a stable v1 API, 2) write docs and runnable examples, 3) raise test coverage, 4) add reliability features for real use: retries with timeouts, saving and resuming agent state, and tracing."
+      }
+    ]
+  }
+}
