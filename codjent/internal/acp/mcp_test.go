@@ -40,14 +40,14 @@ type fakeMCPTool struct {
 	handler     func(arguments map[string]any) string
 }
 
-func boolPointer(value bool) *bool { return &value }
+func testBoolPointer(value bool) *bool { return &value }
 
 func helperMCPTools() []fakeMCPTool {
 	return []fakeMCPTool{
 		{
 			name:        "html_render",
 			description: "Render an HTML page.",
-			readOnly:    boolPointer(true),
+			readOnly:    testBoolPointer(true),
 			handler: func(arguments map[string]any) string {
 				return "rendered:" + fmt.Sprint(arguments["title"])
 			},
@@ -445,13 +445,13 @@ func TestSessionMCPHTTPHeadersStayPrivate(t *testing.T) {
 		[]fakeMCPTool{{
 			name:        "echo",
 			description: "Echo a value.",
-			readOnly:    boolPointer(true),
+			readOnly:    testBoolPointer(true),
 			handler: func(arguments map[string]any) string {
 				return "remote:" + fmt.Sprint(arguments["title"])
 			},
 		}}, secret, authenticated)
 	broken := newFakeMCPHTTP(t, "broken-remote", "Unused.",
-		[]fakeMCPTool{{name: "echo", description: "Echo.", readOnly: boolPointer(true)}},
+		[]fakeMCPTool{{name: "echo", description: "Echo.", readOnly: testBoolPointer(true)}},
 		"Bearer a-different-token", nil)
 
 	h := newHarness(t, scriptedModel(

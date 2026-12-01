@@ -50,6 +50,82 @@ func testProviderInput(name string) provider.ConfigInput {
 	}
 }
 
+func TestCatalogDisableAndInUse(t *testing.T) {
+	cat, store := newTestCatalog(t)
+	ctx := context.Background()
+
+	created, err := cat.Create(ctx, testProviderInput("Local"))
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if inUse, err := cat.InUse(ctx, created.ID); err != nil || inUse {
+		t.Fatalf("InUse before thread = %v, %v", inUse, err)
+	}
+
+	disabled, err := cat.SetDisabled(ctx, created.ID, true)
+	if err != nil {
+		t.Fatalf("SetDisabled: %v", err)
+	}
+	if !disabled.Disabled {
+		t.Fatal("SetDisabled did not mark the provider disabled")
+	}
+	if got := cat.List(); len(got) != 0 {
+		t.Fatalf("List = %+v, want disabled providers hidden", got)
+	}
+	configs := cat.Configs()
+	if len(configs) != 1 || !configs[0].Disabled || !configs[0].APIKeySet || configs[0].APIKey != "" {
+		t.Fatalf("Configs = %+v", configs)
+	}
+
+	now := time.Now().UTC()
+	thread := &app.Thread{
+		ID:         "th_provider",
+		Title:      "Provider thread",
+		Provider:   created.ID,
+		Model:      "llama3",
+		AccessMode: app.AccessAsk,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+	if err := store.CreateThread(ctx, thread); err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+	if inUse, err := cat.InUse(ctx, created.ID); err != nil || !inUse {
+		t.Fatalf("InUse after thread = %v, %v", inUse, err)
+	}
+
+	// Upsert creates a fixed-ID slot, then preserves its stored secret when
+	// routing changes without an API key.
+	const slotID = "anthropic"
+	seeded, err := cat.Upsert(ctx, slotID, provider.ConfigInput{
+		Name:         "Anthropic",
+		Format:       provider.FormatAnthropic,
+		BaseURL:      "https://api.anthropic.com",
+		DefaultModel: "claude-sonnet-4-5",
+		Models:       []provider.ModelInfo{{ID: "claude-sonnet-4-5", Name: "Claude"}},
+		APIKey:       "slot-secret",
+	})
+	if err != nil {
+		t.Fatalf("Upsert create: %v", err)
+	}
+	if seeded.ID != slotID || !seeded.APIKeySet {
+		t.Fatalf("seeded = %+v", seeded)
+	}
+	updated, err := cat.Upsert(ctx, slotID, provider.ConfigInput{
+		Name:         "Anthropic",
+		Format:       provider.FormatAnthropic,
+		BaseURL:      "https://gateway.example.com/anthropic",
+		DefaultModel: "claude-sonnet-4-5",
+		Models:       []provider.ModelInfo{{ID: "claude-sonnet-4-5", Name: "Claude"}},
+	})
+	if err != nil {
+		t.Fatalf("Upsert update: %v", err)
+	}
+	if updated.BaseURL != "https://gateway.example.com/anthropic" || !updated.APIKeySet {
+		t.Fatalf("updated = %+v", updated)
+	}
+}
+
 func TestCatalogLifecycle(t *testing.T) {
 	cat, _ := newTestCatalog(t)
 	ctx := context.Background()
