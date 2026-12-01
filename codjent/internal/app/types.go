@@ -450,6 +450,9 @@ type StartMessageInput struct {
 	Attachments []AttachmentInput `json:"attachments,omitempty"`
 	// Approval overrides access-mode gating for this run when set.
 	Approval ToolApprovalFunc `json:"-"`
+	// Observer receives live process events for this run's execute_command
+	// calls when set.
+	Observer ProcessObserver `json:"-"`
 }
 
 // UpdateThreadInput is a partial thread update.

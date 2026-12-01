@@ -61,6 +61,7 @@ type run struct {
 	history  []*Message
 	user     *Message
 	approval ToolApprovalFunc
+	observer ProcessObserver
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -322,6 +323,7 @@ func (s *Service) StartMessageWith(ctx context.Context, threadID string, input S
 	user := userMessageWithParts(thread.ID, parts, nowUTC())
 	r := newRun(s.ctx, thread, history, user)
 	r.approval = input.Approval
+	r.observer = input.Observer
 	s.runs[r.id] = r
 	s.activeByThread[threadID] = r.id
 	s.wg.Add(1)
@@ -625,6 +627,7 @@ func (s *Service) execute(r *run) {
 		s.failRun(r, fmt.Errorf("create tools for %q: %w", r.thread.Cwd, err))
 		return
 	}
+	tools = s.processes.wrap(tools, r.observer)
 	contextWindow := model.Info().Limits.ContextWindow
 
 	a, err := agent.New(agent.Config{
