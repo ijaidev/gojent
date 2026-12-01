@@ -271,17 +271,7 @@ func TestManager_AdditionalWorkingDirs(t *testing.T) {
 		"additional": extra,
 		"base link":  filepath.Join(base, "extra-link"),
 	} {
-		started, err := m.Start(ctx, exec.Spec{Command: "pwd", WorkingDir: workingDir})
-		if err != nil {
-			t.Fatalf("%s start: %v", name, err)
-		}
-		finished, still, err := m.Wait(ctx, started.ProcessID, 2*time.Second)
-		if err != nil {
-			t.Fatalf("%s wait: %v", name, err)
-		}
-		if still || finished.Status != exec.ProcessExited {
-			t.Fatalf("%s status = %q, still = %v, want exited", name, finished.Status, still)
-		}
+		assertWorkingDir(t, m, workingDir, resolvedPath(t, workingDir), name)
 	}
 
 	for name, workingDir := range map[string]string{
@@ -294,6 +284,70 @@ func TestManager_AdditionalWorkingDirs(t *testing.T) {
 			t.Fatalf("%s error = %v, want ErrWorkingDirOutsideBase", name, err)
 		}
 	}
+}
+
+func TestManager_AdditionalDirsContainOmittedWorkingDir(t *testing.T) {
+	requirePOSIXShell(t)
+	extra := t.TempDir()
+	outside := t.TempDir()
+	m, err := exec.NewManager(exec.ManagerConfig{AdditionalDirs: []string{extra}})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = m.Close(ctx)
+	})
+	ctx := context.Background()
+
+	t.Chdir(outside)
+	if _, err := m.Start(ctx, exec.Spec{Command: "pwd"}); !errors.Is(err, exec.ErrWorkingDirOutsideBase) {
+		t.Fatalf("omitted working dir outside roots error = %v, want ErrWorkingDirOutsideBase", err)
+	}
+
+	t.Chdir(extra)
+	assertWorkingDir(t, m, "", resolvedPath(t, extra), "omitted working dir in root")
+}
+
+func TestManager_RejectsBlankAdditionalDirs(t *testing.T) {
+	for name, dirs := range map[string][]string{
+		"empty":      {""},
+		"whitespace": {"   "},
+		"mixed":      {t.TempDir(), ""},
+	} {
+		if _, err := exec.NewManager(exec.ManagerConfig{AdditionalDirs: dirs}); err == nil {
+			t.Fatalf("%s: NewManager accepted blank additional dirs", name)
+		}
+	}
+}
+
+func TestManager_UnreadableAdditionalRootDoesNotBlockLaterRoots(t *testing.T) {
+	requirePOSIXShell(t)
+	parent := t.TempDir()
+	unreadable := filepath.Join(parent, "noperm")
+	if err := os.MkdirAll(filepath.Join(unreadable, "root"), 0o755); err != nil {
+		t.Fatalf("mkdir unreadable root: %v", err)
+	}
+	if err := os.Chmod(unreadable, 0o000); err != nil {
+		t.Fatalf("chmod unreadable root: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(unreadable, 0o755)
+	})
+	good := t.TempDir()
+	m, err := exec.NewManager(exec.ManagerConfig{
+		AdditionalDirs: []string{filepath.Join(unreadable, "root"), good},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = m.Close(ctx)
+	})
+	assertWorkingDir(t, m, good, resolvedPath(t, good), "later root")
 }
 
 func TestManager_AdditionalDirsWithoutBase(t *testing.T) {
@@ -314,13 +368,7 @@ func TestManager_AdditionalDirsWithoutBase(t *testing.T) {
 	})
 	ctx := context.Background()
 
-	started, err := m.Start(ctx, exec.Spec{Command: "pwd", WorkingDir: extra})
-	if err != nil {
-		t.Fatalf("additional start: %v", err)
-	}
-	if _, still, err := m.Wait(ctx, started.ProcessID, 2*time.Second); err != nil || still {
-		t.Fatalf("additional wait: still = %v, err = %v", still, err)
-	}
+	assertWorkingDir(t, m, extra, resolvedPath(t, extra), "additional")
 
 	for name, workingDir := range map[string]string{
 		"outside": outside,
@@ -344,12 +392,41 @@ func TestManager_NoRootsAllowWorkingDirs(t *testing.T) {
 		_ = m.Close(ctx)
 	})
 	workingDir := t.TempDir()
-	started, err := m.Start(context.Background(), exec.Spec{Command: "pwd", WorkingDir: workingDir})
+	assertWorkingDir(t, m, workingDir, resolvedPath(t, workingDir), "no roots")
+}
+
+func resolvedPath(t *testing.T, path string) string {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		t.Fatalf("start: %v", err)
+		t.Fatalf("resolve %q: %v", path, err)
 	}
-	if _, still, err := m.Wait(context.Background(), started.ProcessID, 2*time.Second); err != nil || still {
-		t.Fatalf("wait: still = %v, err = %v", still, err)
+	return resolved
+}
+
+func assertWorkingDir(t *testing.T, m *exec.Manager, workingDir, want, name string) {
+	t.Helper()
+	ctx := context.Background()
+	started, err := m.Start(ctx, exec.Spec{Command: "pwd", WorkingDir: workingDir})
+	if err != nil {
+		t.Fatalf("%s start: %v", name, err)
+	}
+	finished, still, err := m.Wait(ctx, started.ProcessID, 2*time.Second)
+	if err != nil {
+		t.Fatalf("%s wait: %v", name, err)
+	}
+	if still || finished.Status != exec.ProcessExited {
+		t.Fatalf("%s status = %q, still = %v, want exited", name, finished.Status, still)
+	}
+	if finished.WorkingDir != want {
+		t.Fatalf("%s working dir = %q, want %q", name, finished.WorkingDir, want)
+	}
+	streams, err := m.Streams(started.ProcessID, 1024)
+	if err != nil {
+		t.Fatalf("%s streams: %v", name, err)
+	}
+	if got := strings.TrimSpace(streams.Stdout); got != want {
+		t.Fatalf("%s pwd = %q, want %q", name, got, want)
 	}
 }
 

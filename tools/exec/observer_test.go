@@ -120,8 +120,18 @@ func TestManager_ObserverLifecycleAndOutput(t *testing.T) {
 
 func TestManager_ObserverOutputDoesNotAliasBuffers(t *testing.T) {
 	requirePOSIXShell(t)
+	var mu sync.Mutex
+	var observed []byte
+	var chunks int
 	m := newTestManager(t, exec.ManagerConfig{
 		Observer: func(event exec.ProcessEvent) {
+			if event.Kind != exec.ProcessEventOutput || event.Stream != exec.ProcessStdout {
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			chunks++
+			observed = append(observed, event.Data...)
 			for i := range event.Data {
 				event.Data[i] = 'X'
 			}
@@ -136,12 +146,52 @@ func TestManager_ObserverOutputDoesNotAliasBuffers(t *testing.T) {
 	if _, still, err := m.Wait(ctx, started.ProcessID, 5*time.Second); err != nil || still {
 		t.Fatalf("Wait: still = %v, err = %v", still, err)
 	}
+
+	mu.Lock()
+	gotChunks := chunks
+	gotData := string(observed)
+	mu.Unlock()
+	if gotChunks == 0 || gotData != "immutable" {
+		t.Fatalf("observed %d stdout chunks %q, want immutable", gotChunks, gotData)
+	}
+
 	streams, err := m.Streams(started.ProcessID, 1024)
 	if err != nil {
 		t.Fatalf("Streams: %v", err)
 	}
 	if strings.Contains(streams.Stdout, "X") || !strings.Contains(streams.Stdout, "immutable") {
 		t.Fatalf("stdout = %q, want the original buffer contents", streams.Stdout)
+	}
+}
+
+func TestManager_SlowStartObserverDoesNotDelayLifetime(t *testing.T) {
+	requirePOSIXShell(t)
+	m := newTestManager(t, exec.ManagerConfig{
+		Observer: func(event exec.ProcessEvent) {
+			if event.Kind == exec.ProcessEventStart {
+				time.Sleep(150 * time.Millisecond)
+			}
+		},
+	})
+	ctx := context.Background()
+
+	started, err := m.Start(ctx, exec.Spec{
+		Command:    "sleep 10",
+		Kind:       exec.ProcessBackground,
+		MaxRuntime: 50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	finished, still, err := m.Wait(ctx, started.ProcessID, 2*time.Second)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if still {
+		t.Fatal("process survived its lifetime while the start observer was slow")
+	}
+	if finished.Status != exec.ProcessKilled || finished.StoppedBy != "timeout" {
+		t.Fatalf("status = %q, stopped_by = %q, want killed by timeout", finished.Status, finished.StoppedBy)
 	}
 }
 

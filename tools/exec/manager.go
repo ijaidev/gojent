@@ -102,9 +102,9 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	}
 	if len(cfg.AdditionalDirs) > 0 {
 		additional := make([]string, 0, len(cfg.AdditionalDirs))
-		for _, dir := range cfg.AdditionalDirs {
+		for i, dir := range cfg.AdditionalDirs {
 			if strings.TrimSpace(dir) == "" {
-				continue
+				return nil, fmt.Errorf("exec: additional directory %d is blank", i)
 			}
 			abs, err := filepath.Abs(dir)
 			if err != nil {
@@ -245,11 +245,9 @@ func (m *Manager) Start(ctx context.Context, spec Spec) (Snapshot, error) {
 		return Snapshot{}, fmt.Errorf("exec: start command: %w", err)
 	}
 
-	// Deliver the start event before any live output. Output writers wait on
-	// startEventDone, so event order is start, output, exit even when the
-	// command writes immediately.
-	p.emitStart()
-	close(p.startEventDone)
+	// Capture the start snapshot before reaping so it reports the running
+	// state, and before emitting so later output is not repeated in it.
+	startSnap := p.snapshot(time.Now())
 
 	// Reap immediately so a cancellation race or a very short-lived command
 	// still has an owner that calls Wait. The lifetime timer is armed before
@@ -264,6 +262,13 @@ func (m *Manager) Start(ctx context.Context, spec Spec) (Snapshot, error) {
 		p.mu.Unlock()
 	}
 	go p.reap()
+
+	// Deliver the start event after enforcement and reaping are running, so a
+	// slow observer cannot delay the lifetime timer or process cleanup. Output
+	// writers and the exit event wait on startEventDone, preserving
+	// start, output, exit order even when the command writes immediately.
+	p.emitStart(startSnap)
+	close(p.startEventDone)
 
 	// If the call was canceled between Start and the result being delivered,
 	// do not leave an invisible process behind. The agent will not receive the
@@ -599,9 +604,33 @@ func newProcessID() (string, error) {
 }
 
 func resolveWorkDir(base string, additional []string, requested string) (string, error) {
-	if requested == "" {
-		return base, nil
+	roots := make([]string, 0, len(additional)+1)
+	if base != "" {
+		roots = append(roots, base)
 	}
+	roots = append(roots, additional...)
+
+	if requested == "" {
+		if base != "" {
+			resolved, err := evalSymlinksAllowMissing(base)
+			if err != nil {
+				return "", fmt.Errorf("exec: resolve base directory: %w", err)
+			}
+			return resolved, nil
+		}
+		if len(roots) == 0 {
+			return "", nil
+		}
+		// With only additional roots, an omitted working directory still
+		// inherits the host process working directory. Resolve it so it is
+		// checked against those roots instead of silently escaping them.
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("exec: resolve working directory: %w", err)
+		}
+		requested = cwd
+	}
+
 	var abs string
 	switch {
 	case filepath.IsAbs(requested):
@@ -617,13 +646,12 @@ func resolveWorkDir(base string, additional []string, requested string) (string,
 		abs = filepath.Clean(abs)
 	}
 
-	roots := make([]string, 0, len(additional)+1)
-	if base != "" {
-		roots = append(roots, base)
-	}
-	roots = append(roots, additional...)
 	if len(roots) == 0 {
-		return abs, nil
+		resolved, err := evalSymlinksAllowMissing(abs)
+		if err != nil {
+			return "", fmt.Errorf("exec: resolve working directory: %w", err)
+		}
+		return resolved, nil
 	}
 
 	// Compare fully resolved paths so a symlink inside a root cannot smuggle
@@ -633,11 +661,18 @@ func resolveWorkDir(base string, additional []string, requested string) (string,
 	if err != nil {
 		return "", fmt.Errorf("exec: resolve working directory: %w", err)
 	}
+	accessible := 0
+	var resolveErr error
 	for _, root := range roots {
 		resolvedRoot, err := evalSymlinksAllowMissing(root)
 		if err != nil {
-			return "", fmt.Errorf("exec: resolve allowed directory: %w", err)
+			// A broken or unreadable root must not hide a later valid root.
+			if resolveErr == nil {
+				resolveErr = err
+			}
+			continue
 		}
+		accessible++
 		rel, err := filepath.Rel(resolvedRoot, resolved)
 		if err != nil {
 			continue
@@ -645,7 +680,12 @@ func resolveWorkDir(base string, additional []string, requested string) (string,
 		if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			continue
 		}
-		return abs, nil
+		// Run from the resolved path so a symlink swap after validation
+		// cannot move the child outside the allowed roots.
+		return resolved, nil
+	}
+	if accessible == 0 && resolveErr != nil {
+		return "", fmt.Errorf("exec: resolve allowed directory: %w", resolveErr)
 	}
 	return "", fmt.Errorf("%w: %s", ErrWorkingDirOutsideBase, requested)
 }

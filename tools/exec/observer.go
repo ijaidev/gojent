@@ -55,13 +55,21 @@ func (p *process) emit(event ProcessEvent) {
 	p.observer(event)
 }
 
-func (p *process) emitStart() {
+func (p *process) emitStart(snap Snapshot) {
 	if p.observer == nil {
 		return
 	}
+	// The start event reports lifecycle only. Output written before the
+	// snapshot is excluded here and delivered by the output events instead.
+	snap.Tail = ""
+	snap.StdoutBytes = 0
+	snap.StderrBytes = 0
+	snap.OmittedBytes = 0
+	snap.LastOutputAt = nil
+	snap.NextCursor = 0
+
 	p.observeMu.Lock()
 	defer p.observeMu.Unlock()
-	snap := p.snapshot(time.Now())
 	p.emit(ProcessEvent{
 		Kind:       ProcessEventStart,
 		ProcessID:  p.id,
@@ -96,6 +104,10 @@ func (p *process) emitExit() {
 	if p.observer == nil {
 		return
 	}
+	// The reaper may finish before Start delivers the start event; wait so an
+	// exit event never precedes it.
+	<-p.startEventDone
+
 	p.observeMu.Lock()
 	defer p.observeMu.Unlock()
 	snap := p.snapshot(time.Now())
