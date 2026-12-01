@@ -618,11 +618,12 @@ func (s *Service) execute(r *run) {
 		return
 	}
 
-	tools, err := s.toolsFor(r.thread.Cwd)
+	tools, err := s.toolsFor(r.thread.Cwd, r.thread.AdditionalDirs)
 	if err != nil {
 		s.failRun(r, fmt.Errorf("create tools for %q: %w", r.thread.Cwd, err))
 		return
 	}
+	contextWindow := model.Info().Limits.ContextWindow
 
 	a, err := agent.New(agent.Config{
 		Name:         "codjent",
@@ -666,11 +667,11 @@ func (s *Service) execute(r *run) {
 		switch typed := event.(type) {
 		case agent.TextDelta:
 			if delta := text.delta(typed.Step, typed.Index, typed.Text, typed.Replace); delta != "" {
-				r.emit(EventTextDelta, TextDeltaEvent{Index: typed.Index, Text: delta})
+				r.emit(EventTextDelta, TextDeltaEvent{Step: typed.Step, Index: typed.Index, Text: delta})
 			}
 		case agent.ThinkingDelta:
 			if delta := thinking.delta(typed.Step, typed.Index, typed.Text, typed.Replace); delta != "" {
-				r.emit(EventThinkingDelta, ThinkingDeltaEvent{Index: typed.Index, Text: delta})
+				r.emit(EventThinkingDelta, ThinkingDeltaEvent{Step: typed.Step, Index: typed.Index, Text: delta})
 			}
 		case agent.ToolEnd:
 			// Denials are reported by beforeTool before the runner records
@@ -679,6 +680,14 @@ func (s *Service) execute(r *run) {
 				continue
 			}
 			emitToolResult(r, typed)
+		case agent.StepEnd:
+			if typed.Err == nil && typed.Usage.TotalTokens > 0 {
+				r.emit(EventUsage, UsageEvent{
+					Step:          typed.Step,
+					Usage:         typed.Usage,
+					ContextWindow: contextWindow,
+				})
+			}
 		case agent.RunEnd:
 			final = typed
 		}

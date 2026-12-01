@@ -199,7 +199,7 @@ func TestBackgroundCommandThroughService(t *testing.T) {
 		t.Fatalf("status output = %s", statusResult.Output)
 	}
 
-	execTools := svc.workspaces[svc.workspace].execTools
+	execTools := svc.workspaces[workspaceKey{cwd: svc.workspace}].execTools
 	var running *exec.Snapshot
 	for _, snapshot := range execTools.Manager().List() {
 		if snapshot.Kind == exec.ProcessBackground && snapshot.Status == exec.ProcessRunning {
@@ -1508,8 +1508,10 @@ func TestThreadPerThreadMetadata(t *testing.T) {
 	}
 
 	explicitCwd := t.TempDir()
+	explicitExtra := t.TempDir()
 	explicit, err := svc.CreateThread(ctx, CreateThreadInput{
 		Cwd:               explicitCwd,
+		AdditionalDirs:    []string{explicitExtra},
 		ReasoningLevel:    llm.ReasoningLevelHigh,
 		CollaborationMode: CollaborationPlan,
 	})
@@ -1520,6 +1522,9 @@ func TestThreadPerThreadMetadata(t *testing.T) {
 		explicit.CollaborationMode != CollaborationPlan {
 		t.Fatalf("explicit thread = %+v", explicit)
 	}
+	if len(explicit.AdditionalDirs) != 1 || explicit.AdditionalDirs[0] != explicitExtra {
+		t.Fatalf("explicit additional dirs = %+v", explicit.AdditionalDirs)
+	}
 	detail, err := svc.GetThread(ctx, explicit.ID)
 	if err != nil {
 		t.Fatalf("GetThread: %v", err)
@@ -1527,6 +1532,9 @@ func TestThreadPerThreadMetadata(t *testing.T) {
 	if detail.Thread.Cwd != explicitCwd || detail.Thread.ReasoningLevel != llm.ReasoningLevelHigh ||
 		detail.Thread.CollaborationMode != CollaborationPlan {
 		t.Fatalf("persisted thread = %+v", detail.Thread)
+	}
+	if len(detail.Thread.AdditionalDirs) != 1 || detail.Thread.AdditionalDirs[0] != explicitExtra {
+		t.Fatalf("persisted additional dirs = %+v", detail.Thread.AdditionalDirs)
 	}
 
 	file := filepath.Join(t.TempDir(), "not-a-dir")
@@ -1539,6 +1547,9 @@ func TestThreadPerThreadMetadata(t *testing.T) {
 	}{
 		{name: "missing cwd", input: CreateThreadInput{Cwd: filepath.Join(t.TempDir(), "missing")}},
 		{name: "cwd is a file", input: CreateThreadInput{Cwd: file}},
+		{name: "missing additional dir", input: CreateThreadInput{AdditionalDirs: []string{filepath.Join(t.TempDir(), "missing")}}},
+		{name: "additional dir is a file", input: CreateThreadInput{AdditionalDirs: []string{file}}},
+		{name: "empty additional dir", input: CreateThreadInput{AdditionalDirs: []string{" "}}},
 		{name: "reasoning", input: CreateThreadInput{ReasoningLevel: llm.ReasoningLevel("extreme")}},
 		{name: "collaboration", input: CreateThreadInput{CollaborationMode: CollaborationMode("yolo")}},
 	}
@@ -1686,6 +1697,93 @@ func TestPerThreadWorkspaceTools(t *testing.T) {
 	}
 	if got := requests[2].Messages[0].Text(); !strings.Contains(got, dirB) {
 		t.Fatalf("thread B instructions = %q", got)
+	}
+}
+
+func TestThreadAdditionalDirectoryTools(t *testing.T) {
+	extra := t.TempDir()
+	outside := t.TempDir()
+	svc, _, _, defaultWorkspace := newTestService(t, AccessFull,
+		scriptedStep{toolCalls: []llm.ToolCall{
+			{
+				CallID: "call_glob",
+				Name:   "glob_files",
+				Input:  json.RawMessage(`{"pattern":"*.txt"}`),
+			},
+			{
+				CallID: "call_grep",
+				Name:   "grep_files",
+				Input:  json.RawMessage(`{"query":"needle"}`),
+			},
+			{
+				CallID: "call_exec",
+				Name:   "execute_command",
+				Input:  json.RawMessage(fmt.Sprintf(`{"command":"pwd","working_dir":%q}`, extra)),
+			},
+		}},
+		scriptedStep{text: "searched"},
+	)
+	ctx := context.Background()
+	if err := os.WriteFile(filepath.Join(extra, "note.txt"), []byte("a needle here\n"), 0o600); err != nil {
+		t.Fatalf("write extra note: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("a needle here\n"), 0o600); err != nil {
+		t.Fatalf("write outside note: %v", err)
+	}
+
+	thread, err := svc.CreateThread(ctx, CreateThreadInput{
+		Cwd:            t.TempDir(),
+		AdditionalDirs: []string{extra},
+		AccessMode:     AccessFull,
+	})
+	if err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+	run, err := svc.StartMessage(ctx, thread.ID, "find the note")
+	if err != nil {
+		t.Fatalf("StartMessage: %v", err)
+	}
+	reader := subscribe(t, svc, run.ID)
+	events := reader.drain(t)
+	reader.cancel()
+
+	results := make(map[string]ToolResultEvent)
+	for _, event := range events {
+		if event.Type != EventToolResult {
+			continue
+		}
+		result := event.Data.(ToolResultEvent)
+		results[result.Name] = result
+	}
+	glob, ok := results["glob_files"]
+	if !ok || glob.Error != "" {
+		t.Fatalf("glob_files result = %+v", glob)
+	}
+	if !strings.Contains(glob.Output, filepath.Join(extra, "note.txt")) {
+		t.Fatalf("glob output does not include additional root: %q", glob.Output)
+	}
+	if strings.Contains(glob.Output, outside) || strings.Contains(glob.Output, defaultWorkspace) {
+		t.Fatalf("glob escaped its root set: %q", glob.Output)
+	}
+	grep, ok := results["grep_files"]
+	if !ok || grep.Error != "" {
+		t.Fatalf("grep_files result = %+v", grep)
+	}
+	if !strings.Contains(grep.Output, filepath.Join(extra, "note.txt")) {
+		t.Fatalf("grep output does not include additional root: %q", grep.Output)
+	}
+	execResult, ok := results["execute_command"]
+	if !ok || execResult.Error != "" {
+		t.Fatalf("execute_command result = %+v", execResult)
+	}
+	if !strings.Contains(execResult.Output, extra) {
+		t.Fatalf("execute_command working dir = %q, want %q", execResult.Output, extra)
+	}
+	if len(events) == 0 || events[len(events)-1].Type != EventRunCompleted {
+		t.Fatalf("run did not complete: %+v", events)
+	}
+	if assertEvent(t, events, EventUsage).Data.(UsageEvent).Usage.TotalTokens == 0 {
+		t.Fatalf("usage event has no tokens")
 	}
 }
 

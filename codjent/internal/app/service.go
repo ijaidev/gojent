@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -58,7 +59,14 @@ type Service struct {
 	closeErr       error
 
 	workspaceMu sync.Mutex
-	workspaces  map[string]*workspaceTools
+	workspaces  map[workspaceKey]*workspaceTools
+}
+
+// workspaceKey identifies one session's effective root set. The ordered
+// additional directories are part of the identity because tools cache per set.
+type workspaceKey struct {
+	cwd  string
+	dirs string
 }
 
 // workspaceTools is one workspace's tool set and its managed exec processes.
@@ -132,7 +140,7 @@ func New(cfg Config) (*Service, error) {
 		maxSteps = math.MaxInt
 	}
 
-	tools, execTools, err := newTools(workspace)
+	tools, execTools, err := newTools(workspace, nil)
 	if err != nil {
 		return nil, fmt.Errorf("app: create tools: %w", err)
 	}
@@ -155,8 +163,8 @@ func New(cfg Config) (*Service, error) {
 		cancel:             cancel,
 		runs:               make(map[string]*run),
 		activeByThread:     make(map[string]string),
-		workspaces: map[string]*workspaceTools{
-			workspace: {tools: tools, execTools: execTools},
+		workspaces: map[workspaceKey]*workspaceTools{
+			{cwd: workspace}: {tools: tools, execTools: execTools},
 		},
 	}, nil
 }
@@ -200,6 +208,10 @@ func (s *Service) CreateThread(ctx context.Context, input CreateThreadInput) (*T
 	if err != nil {
 		return nil, err
 	}
+	additionalDirs, err := s.resolveAdditionalDirs(input.AdditionalDirs, cwd)
+	if err != nil {
+		return nil, err
+	}
 	mode := input.CollaborationMode
 	if mode == "" {
 		mode = DefaultCollaborationMode
@@ -219,6 +231,7 @@ func (s *Service) CreateThread(ctx context.Context, input CreateThreadInput) (*T
 		Model:             modelID,
 		AccessMode:        accessMode,
 		Cwd:               cwd,
+		AdditionalDirs:    additionalDirs,
 		ReasoningLevel:    input.ReasoningLevel,
 		CollaborationMode: mode,
 		CreatedAt:         now,
@@ -460,7 +473,7 @@ func (s *Service) close(ctx context.Context) error {
 	for _, set := range s.workspaces {
 		sets = append(sets, set)
 	}
-	s.workspaces = make(map[string]*workspaceTools)
+	s.workspaces = make(map[workspaceKey]*workspaceTools)
 	s.workspaceMu.Unlock()
 
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -486,6 +499,7 @@ func (s *Service) normalizeThread(thread *Thread) {
 	if thread.CollaborationMode == "" {
 		thread.CollaborationMode = DefaultCollaborationMode
 	}
+	thread.AdditionalDirs = slices.Clone(thread.AdditionalDirs)
 }
 
 // resolveCwd validates an explicit thread workspace, defaulting to the service
@@ -509,6 +523,41 @@ func (s *Service) resolveCwd(cwd string) (string, error) {
 	return absolute, nil
 }
 
+// resolveAdditionalDirs validates extra session roots, defaults nothing, and
+// drops duplicates and entries equal to cwd. Paths must already be absolute
+// when they come from ACP, but relative process paths are resolved here for
+// callers that build threads directly.
+func (s *Service) resolveAdditionalDirs(input []string, cwd string) ([]string, error) {
+	if len(input) == 0 {
+		return nil, nil
+	}
+	dirs := make([]string, 0, len(input))
+	seen := map[string]struct{}{cwd: {}}
+	for index, raw := range input {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return nil, fmt.Errorf("%w: additional directory %d is empty", ErrInvalidInput, index+1)
+		}
+		absolute, err := filepath.Abs(raw)
+		if err != nil {
+			return nil, fmt.Errorf("%w: additional directory %q: %w", ErrInvalidInput, raw, err)
+		}
+		info, err := os.Stat(absolute)
+		if err != nil {
+			return nil, fmt.Errorf("%w: additional directory %q: %w", ErrInvalidInput, raw, err)
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("%w: additional directory %q is not a directory", ErrInvalidInput, raw)
+		}
+		if _, duplicate := seen[absolute]; duplicate {
+			continue
+		}
+		seen[absolute] = struct{}{}
+		dirs = append(dirs, absolute)
+	}
+	return dirs, nil
+}
+
 // instructionsFor returns the system instructions for one workspace.
 func (s *Service) instructionsFor(workspace string) string {
 	if s.customInstructions {
@@ -517,22 +566,23 @@ func (s *Service) instructionsFor(workspace string) string {
 	return fmt.Sprintf(defaultInstructions, workspace)
 }
 
-// toolsFor returns the cached tool set for a workspace, building it on first
-// use. Each workspace owns its exec manager so subprocesses stay contained.
-func (s *Service) toolsFor(workspace string) ([]tool.Tool, error) {
+// toolsFor returns the cached tool set for one session root set, building it on
+// first use. Each root set owns its exec manager so subprocesses stay contained.
+func (s *Service) toolsFor(workspace string, additionalDirs []string) ([]tool.Tool, error) {
+	key := workspaceKey{cwd: workspace, dirs: strings.Join(additionalDirs, "\x00")}
 	s.workspaceMu.Lock()
 	defer s.workspaceMu.Unlock()
-	if existing := s.workspaces[workspace]; existing != nil {
+	if existing := s.workspaces[key]; existing != nil {
 		return existing.tools, nil
 	}
 	if s.isClosed() {
 		return nil, ErrClosed
 	}
-	tools, execTools, err := newTools(workspace)
+	tools, execTools, err := newTools(workspace, additionalDirs)
 	if err != nil {
 		return nil, err
 	}
-	s.workspaces[workspace] = &workspaceTools{tools: tools, execTools: execTools}
+	s.workspaces[key] = &workspaceTools{tools: tools, execTools: execTools}
 	return tools, nil
 }
 
@@ -602,8 +652,8 @@ func hasModel(info provider.Info, modelID string) bool {
 	return false
 }
 
-func newTools(workspace string) ([]tool.Tool, *exec.Tools, error) {
-	fsConfig := fs.Config{BaseDir: workspace}
+func newTools(workspace string, additionalDirs []string) ([]tool.Tool, *exec.Tools, error) {
+	fsConfig := fs.Config{BaseDir: workspace, AdditionalDirs: additionalDirs}
 	readFile, err := fs.NewReadFileTool(fsConfig)
 	if err != nil {
 		return nil, nil, err
@@ -620,7 +670,18 @@ func newTools(workspace string) ([]tool.Tool, *exec.Tools, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	manager, err := exec.NewManager(exec.ManagerConfig{BaseDir: workspace})
+	globFiles, err := fs.NewGlobFilesTool(fsConfig)
+	if err != nil {
+		return nil, nil, err
+	}
+	grepFiles, err := fs.NewGrepFilesTool(fsConfig)
+	if err != nil {
+		return nil, nil, err
+	}
+	manager, err := exec.NewManager(exec.ManagerConfig{
+		BaseDir:        workspace,
+		AdditionalDirs: additionalDirs,
+	})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -629,7 +690,7 @@ func newTools(workspace string) ([]tool.Tool, *exec.Tools, error) {
 		_ = manager.Close(context.Background())
 		return nil, nil, err
 	}
-	all := []tool.Tool{readFile, writeFile, editFile, listFiles}
+	all := []tool.Tool{readFile, writeFile, editFile, listFiles, globFiles, grepFiles}
 	all = append(all, execTools.All()...)
 	return all, execTools, nil
 }

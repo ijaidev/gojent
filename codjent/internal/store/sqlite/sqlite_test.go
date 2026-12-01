@@ -82,6 +82,7 @@ func TestThreadLifecycle(t *testing.T) {
 	updated := time.Now().UTC()
 	thread.Title = "Renamed"
 	thread.AccessMode = app.AccessFull
+	thread.AdditionalDirs = []string{"/workspace/extra"}
 	thread.UpdatedAt = updated
 	if err := store.UpdateThread(ctx, thread); err != nil {
 		t.Fatalf("UpdateThread: %v", err)
@@ -92,6 +93,9 @@ func TestThreadLifecycle(t *testing.T) {
 	}
 	if got.Title != "Renamed" || got.AccessMode != app.AccessFull {
 		t.Fatalf("updated thread = %+v", got)
+	}
+	if len(got.AdditionalDirs) != 1 || got.AdditionalDirs[0] != "/workspace/extra" {
+		t.Fatalf("updated additional dirs = %+v", got.AdditionalDirs)
 	}
 
 	if err := store.DeleteThread(ctx, thread.ID); err != nil {
@@ -549,6 +553,9 @@ CREATE TABLE providers (
 	if thread.Cwd != "" || thread.ReasoningLevel != "" || thread.CollaborationMode != app.CollaborationDefault {
 		t.Fatalf("legacy thread ACP defaults = cwd %q, reasoning %q, mode %q",
 			thread.Cwd, thread.ReasoningLevel, thread.CollaborationMode)
+	}
+	if len(thread.AdditionalDirs) != 0 {
+		t.Fatalf("legacy additional dirs = %+v", thread.AdditionalDirs)
 	}
 	messages, err := store.ListMessages(ctx, "th_legacy")
 	if err != nil {
