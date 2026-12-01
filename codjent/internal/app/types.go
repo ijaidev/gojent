@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ijaidev/gojent/core/llm"
+	"github.com/ijaidev/gojent/core/tool"
 )
 
 var (
@@ -450,6 +451,12 @@ type StartMessageInput struct {
 	Attachments []AttachmentInput `json:"attachments,omitempty"`
 	// Approval overrides access-mode gating for this run when set.
 	Approval ToolApprovalFunc `json:"-"`
+	// Tools are transport-provided tools, such as MCP server tools, available
+	// only to this run. They are added to the workspace tool set.
+	Tools []tool.Tool `json:"-"`
+	// Instructions append transport-provided system context, such as MCP
+	// server instructions, to the workspace instructions for this run.
+	Instructions []string `json:"-"`
 }
 
 // UpdateThreadInput is a partial thread update.
