@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS providers (
     base_url TEXT NOT NULL DEFAULT '',
     default_model TEXT NOT NULL DEFAULT '',
     api_key TEXT NOT NULL DEFAULT '',
+    disabled INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -139,37 +140,50 @@ func New(ctx context.Context, path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("sqlite: migrate: %w", err)
 	}
-	if err := migrateThreadColumns(ctx, db); err != nil {
+	if err := migrateColumns(ctx, db, "threads", threadColumnMigrations); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := migrateColumns(ctx, db, "providers", providerColumnMigrations); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	return store, nil
 }
 
-// threadColumnMigrations are additive upgrades for databases created before
-// per-thread ACP metadata. Each statement runs only when its column is missing,
-// so opening the same database repeatedly is safe.
-var threadColumnMigrations = []struct {
+// columnMigration is one additive column upgrade. Each statement runs only when
+// its column is missing, so opening the same database repeatedly is safe.
+type columnMigration struct {
 	name      string
 	statement string
-}{
+}
+
+// threadColumnMigrations are additive upgrades for databases created before
+// per-thread ACP metadata.
+var threadColumnMigrations = []columnMigration{
 	{name: "cwd", statement: `ALTER TABLE threads ADD COLUMN cwd TEXT NOT NULL DEFAULT ''`},
 	{name: "additional_dirs", statement: `ALTER TABLE threads ADD COLUMN additional_dirs TEXT NOT NULL DEFAULT ''`},
 	{name: "reasoning_level", statement: `ALTER TABLE threads ADD COLUMN reasoning_level TEXT NOT NULL DEFAULT ''`},
 	{name: "collaboration_mode", statement: `ALTER TABLE threads ADD COLUMN collaboration_mode TEXT NOT NULL DEFAULT 'default'`},
 }
 
-func migrateThreadColumns(ctx context.Context, db *sql.DB) error {
+// providerColumnMigrations are additive upgrades for databases created before
+// ACP provider configuration could disable a provider.
+var providerColumnMigrations = []columnMigration{
+	{name: "disabled", statement: `ALTER TABLE providers ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0`},
+}
+
+func migrateColumns(ctx context.Context, db *sql.DB, table string, migrations []columnMigration) error {
 	conn, err := db.Conn(ctx)
 	if err != nil {
-		return fmt.Errorf("sqlite: inspect threads table: %w", err)
+		return fmt.Errorf("sqlite: inspect %s table: %w", table, err)
 	}
 	defer func() { _ = conn.Close() }()
 
 	// BEGIN IMMEDIATE serializes concurrent migrations, so two processes
 	// opening the same old database cannot both decide to add a column.
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
-		return fmt.Errorf("sqlite: begin thread migration: %w", err)
+		return fmt.Errorf("sqlite: begin %s migration: %w", table, err)
 	}
 	committed := false
 	defer func() {
@@ -178,45 +192,45 @@ func migrateThreadColumns(ctx context.Context, db *sql.DB) error {
 		}
 	}()
 
-	if err := addMissingThreadColumns(ctx, conn); err != nil {
+	if err := addMissingColumns(ctx, conn, table, migrations); err != nil {
 		return err
 	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
-		return fmt.Errorf("sqlite: commit thread migration: %w", err)
+		return fmt.Errorf("sqlite: commit %s migration: %w", table, err)
 	}
 	committed = true
 	return nil
 }
 
-func addMissingThreadColumns(ctx context.Context, conn *sql.Conn) error {
-	rows, err := conn.QueryContext(ctx, `SELECT name FROM pragma_table_info('threads')`)
+func addMissingColumns(ctx context.Context, conn *sql.Conn, table string, migrations []columnMigration) error {
+	rows, err := conn.QueryContext(ctx, fmt.Sprintf(`SELECT name FROM pragma_table_info('%s')`, table))
 	if err != nil {
-		return fmt.Errorf("sqlite: inspect threads table: %w", err)
+		return fmt.Errorf("sqlite: inspect %s table: %w", table, err)
 	}
 	existing := make(map[string]bool)
 	for rows.Next() {
 		var name string
 		if err := rows.Scan(&name); err != nil {
 			_ = rows.Close()
-			return fmt.Errorf("sqlite: inspect threads table: %w", err)
+			return fmt.Errorf("sqlite: inspect %s table: %w", table, err)
 		}
 		existing[name] = true
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
-		return fmt.Errorf("sqlite: inspect threads table: %w", err)
+		return fmt.Errorf("sqlite: inspect %s table: %w", table, err)
 	}
 	// Close before ALTER: one connection serves the transaction.
 	if err := rows.Close(); err != nil {
-		return fmt.Errorf("sqlite: inspect threads table: %w", err)
+		return fmt.Errorf("sqlite: inspect %s table: %w", table, err)
 	}
 
-	for _, migration := range threadColumnMigrations {
+	for _, migration := range migrations {
 		if existing[migration.name] {
 			continue
 		}
 		if _, err := conn.ExecContext(ctx, migration.statement); err != nil {
-			return fmt.Errorf("sqlite: add threads.%s: %w", migration.name, err)
+			return fmt.Errorf("sqlite: add %s.%s: %w", table, migration.name, err)
 		}
 	}
 	return nil
