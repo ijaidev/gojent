@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -743,5 +744,111 @@ func TestCloneThreadCopiesMessages(t *testing.T) {
 	missing.ID = "th_missing_clone"
 	if err := store.CloneThread(ctx, "missing", &missing); !errors.Is(err, app.ErrThreadNotFound) {
 		t.Fatalf("CloneThread missing source error = %v, want ErrThreadNotFound", err)
+	}
+}
+
+func TestListThreadsFilteredIncludesUnassignedLegacyRows(t *testing.T) {
+	store, _ := newTestStore(t)
+	ctx := context.Background()
+	base := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+
+	legacy := testThread()
+	legacy.ID = "th_legacy"
+	legacy.Cwd = ""
+	legacy.CreatedAt = base
+	legacy.UpdatedAt = base
+	if err := store.CreateThread(ctx, legacy); err != nil {
+		t.Fatalf("CreateThread legacy: %v", err)
+	}
+	modern := testThread()
+	modern.ID = "th_modern"
+	modern.Cwd = "/work/a"
+	modern.CreatedAt = base.Add(time.Minute)
+	modern.UpdatedAt = modern.CreatedAt
+	if err := store.CreateThread(ctx, modern); err != nil {
+		t.Fatalf("CreateThread modern: %v", err)
+	}
+
+	page, err := store.ListThreadsFiltered(ctx, app.ThreadFilter{Cwd: "/work/a"})
+	if err != nil {
+		t.Fatalf("ListThreadsFiltered assigned: %v", err)
+	}
+	if len(page.Threads) != 1 || page.Threads[0].ID != modern.ID {
+		t.Fatalf("assigned page = %+v, want only the modern thread", page.Threads)
+	}
+
+	page, err = store.ListThreadsFiltered(ctx, app.ThreadFilter{Cwd: "/work/a", IncludeUnassigned: true})
+	if err != nil {
+		t.Fatalf("ListThreadsFiltered unassigned: %v", err)
+	}
+	if len(page.Threads) != 2 || page.Threads[0].ID != modern.ID || page.Threads[1].ID != legacy.ID {
+		t.Fatalf("unassigned page = %+v, want modern then legacy", page.Threads)
+	}
+}
+
+func TestConcurrentOpenMigratesLegacySchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "codjent.db")
+	db, err := sql.Open("sqlite", dataSourceName(path, false))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := db.Exec(`
+		CREATE TABLE threads (
+			id TEXT PRIMARY KEY,
+			title TEXT NOT NULL,
+			provider TEXT NOT NULL,
+			model TEXT NOT NULL,
+			access_mode TEXT NOT NULL,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		)`); err != nil {
+		t.Fatalf("create legacy threads table: %v", err)
+	}
+	now := formatTime(time.Now().UTC())
+	if _, err := db.Exec(`
+		INSERT INTO threads (id, title, provider, model, access_mode, created_at, updated_at)
+		VALUES ('th_legacy', 'Legacy', 'google', 'gemini-3.8-flash', 'ask', ?, ?)`,
+		now, now,
+	); err != nil {
+		t.Fatalf("insert legacy thread: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close raw database: %v", err)
+	}
+
+	const workers = 8
+	errs := make(chan error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			store, err := New(context.Background(), path)
+			if err != nil {
+				errs <- err
+				return
+			}
+			errs <- store.Close()
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent New: %v", err)
+		}
+	}
+
+	store, err := New(context.Background(), path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+	thread, err := store.GetThread(context.Background(), "th_legacy")
+	if err != nil {
+		t.Fatalf("GetThread: %v", err)
+	}
+	if thread.Cwd != "" || thread.CollaborationMode != app.CollaborationDefault {
+		t.Fatalf("legacy thread after concurrent migration = %+v", thread)
 	}
 }

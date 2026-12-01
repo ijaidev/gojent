@@ -106,10 +106,13 @@ type ThreadCursor struct {
 }
 
 // ThreadFilter selects a page of threads. An empty Cwd matches every workspace.
+// IncludeUnassigned also matches threads whose cwd is empty because they
+// predate per-thread workspaces; the service resolves those to its workspace.
 type ThreadFilter struct {
-	Cwd   string
-	After *ThreadCursor
-	Limit int
+	Cwd               string
+	After             *ThreadCursor
+	Limit             int
+	IncludeUnassigned bool
 }
 
 // ThreadPage is one page of threads. Next is set only when another page exists.

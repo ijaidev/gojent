@@ -27,6 +27,24 @@ type api struct {
 	origins map[string]struct{}
 }
 
+// createThreadRequest is the HTTP contract for creating a thread. ACP-only
+// settings (cwd, reasoning level, collaboration mode) are deliberately absent:
+// browser threads stay confined to the service workspace.
+type createThreadRequest struct {
+	Title      string         `json:"title"`
+	Provider   string         `json:"provider"`
+	Model      string         `json:"model"`
+	AccessMode app.AccessMode `json:"access_mode"`
+}
+
+// updateThreadRequest is the HTTP contract for a partial thread update.
+type updateThreadRequest struct {
+	Title      *string         `json:"title,omitempty"`
+	Provider   *string         `json:"provider,omitempty"`
+	Model      *string         `json:"model,omitempty"`
+	AccessMode *app.AccessMode `json:"access_mode,omitempty"`
+}
+
 // New returns the codjent HTTP handler.
 func New(service *app.Service, allowedOrigins []string) http.Handler {
 	return NewWithStatic(service, allowedOrigins, nil)
@@ -142,12 +160,17 @@ func (a *api) listThreads(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *api) createThread(w http.ResponseWriter, r *http.Request) {
-	var input app.CreateThreadInput
-	if err := readJSON(w, r, &input); err != nil {
+	var request createThreadRequest
+	if err := readJSON(w, r, &request); err != nil {
 		writeError(w, err)
 		return
 	}
-	thread, err := a.service.CreateThread(r.Context(), input)
+	thread, err := a.service.CreateThread(r.Context(), app.CreateThreadInput{
+		Title:      request.Title,
+		Provider:   request.Provider,
+		Model:      request.Model,
+		AccessMode: request.AccessMode,
+	})
 	if err != nil {
 		writeError(w, err)
 		return
@@ -168,12 +191,17 @@ func (a *api) getThread(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *api) updateThread(w http.ResponseWriter, r *http.Request) {
-	var input app.UpdateThreadInput
-	if err := readJSON(w, r, &input); err != nil {
+	var request updateThreadRequest
+	if err := readJSON(w, r, &request); err != nil {
 		writeError(w, err)
 		return
 	}
-	thread, err := a.service.UpdateThread(r.Context(), r.PathValue("threadID"), input)
+	thread, err := a.service.UpdateThread(r.Context(), r.PathValue("threadID"), app.UpdateThreadInput{
+		Title:      request.Title,
+		Provider:   request.Provider,
+		Model:      request.Model,
+		AccessMode: request.AccessMode,
+	})
 	if err != nil {
 		writeError(w, err)
 		return

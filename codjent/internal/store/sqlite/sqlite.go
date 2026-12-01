@@ -157,7 +157,36 @@ var threadColumnMigrations = []struct {
 }
 
 func migrateThreadColumns(ctx context.Context, db *sql.DB) error {
-	rows, err := db.QueryContext(ctx, `SELECT name FROM pragma_table_info('threads')`)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("sqlite: inspect threads table: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	// BEGIN IMMEDIATE serializes concurrent migrations, so two processes
+	// opening the same old database cannot both decide to add a column.
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return fmt.Errorf("sqlite: begin thread migration: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
+		}
+	}()
+
+	if err := addMissingThreadColumns(ctx, conn); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return fmt.Errorf("sqlite: commit thread migration: %w", err)
+	}
+	committed = true
+	return nil
+}
+
+func addMissingThreadColumns(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, `SELECT name FROM pragma_table_info('threads')`)
 	if err != nil {
 		return fmt.Errorf("sqlite: inspect threads table: %w", err)
 	}
@@ -174,7 +203,7 @@ func migrateThreadColumns(ctx context.Context, db *sql.DB) error {
 		_ = rows.Close()
 		return fmt.Errorf("sqlite: inspect threads table: %w", err)
 	}
-	// Close before ALTER: the pool has one connection.
+	// Close before ALTER: one connection serves the transaction.
 	if err := rows.Close(); err != nil {
 		return fmt.Errorf("sqlite: inspect threads table: %w", err)
 	}
@@ -183,7 +212,7 @@ func migrateThreadColumns(ctx context.Context, db *sql.DB) error {
 		if existing[migration.name] {
 			continue
 		}
-		if _, err := db.ExecContext(ctx, migration.statement); err != nil {
+		if _, err := conn.ExecContext(ctx, migration.statement); err != nil {
 			return fmt.Errorf("sqlite: add threads.%s: %w", migration.name, err)
 		}
 	}
@@ -302,7 +331,11 @@ func (s *Store) ListThreadsFiltered(ctx context.Context, filter app.ThreadFilter
 	conditions := []string{"1 = 1"}
 	args := make([]any, 0, 5)
 	if cwd := strings.TrimSpace(filter.Cwd); cwd != "" {
-		conditions = append(conditions, "cwd = ?")
+		if filter.IncludeUnassigned {
+			conditions = append(conditions, "(cwd = ? OR cwd = '')")
+		} else {
+			conditions = append(conditions, "cwd = ?")
+		}
 		args = append(args, cwd)
 	}
 	if filter.After != nil {

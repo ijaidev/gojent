@@ -1271,7 +1271,9 @@ func (s *fakeStore) ListThreadsFiltered(_ context.Context, filter ThreadFilter) 
 	}
 	page := &ThreadPage{Threads: make([]*Thread, 0, limit)}
 	for _, thread := range threads {
-		if filter.Cwd != "" && thread.Cwd != filter.Cwd {
+		assigned := filter.Cwd == "" || thread.Cwd == filter.Cwd
+		unassigned := filter.IncludeUnassigned && thread.Cwd == ""
+		if !assigned && !unassigned {
 			continue
 		}
 		if filter.After != nil && !threadAfterCursor(thread, filter.After) {
@@ -1792,5 +1794,77 @@ func TestForkThread(t *testing.T) {
 	if len(sourceAfter.Messages) != len(sourceDetail.Messages) {
 		t.Fatalf("source messages changed after fork turn: %d -> %d",
 			len(sourceDetail.Messages), len(sourceAfter.Messages))
+	}
+}
+
+func TestListThreadsFilteredNormalizesWorkspace(t *testing.T) {
+	svc, store, _, workspace := newTestService(t, AccessAsk)
+	ctx := context.Background()
+
+	legacy := &Thread{
+		ID:         "th_legacy",
+		Title:      "Legacy",
+		Provider:   "google",
+		Model:      "test-model",
+		AccessMode: AccessAsk,
+		CreatedAt:  time.Now().UTC(),
+		UpdatedAt:  time.Now().UTC(),
+	}
+	if err := store.CreateThread(ctx, legacy); err != nil {
+		t.Fatalf("CreateThread legacy: %v", err)
+	}
+
+	dir := t.TempDir()
+	modern, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: dir})
+	if err != nil {
+		t.Fatalf("CreateThread modern: %v", err)
+	}
+
+	page, err := svc.ListThreadsFiltered(ctx, ThreadFilter{Cwd: workspace})
+	if err != nil {
+		t.Fatalf("ListThreadsFiltered workspace: %v", err)
+	}
+	if len(page.Threads) != 1 || page.Threads[0].ID != legacy.ID {
+		t.Fatalf("workspace page = %+v, want the legacy thread", page.Threads)
+	}
+	if page.Threads[0].Cwd != workspace {
+		t.Fatalf("legacy cwd = %q, want %q", page.Threads[0].Cwd, workspace)
+	}
+
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+	relative, err := filepath.Rel(wd, dir)
+	if err != nil {
+		t.Fatalf("Rel: %v", err)
+	}
+	page, err = svc.ListThreadsFiltered(ctx, ThreadFilter{Cwd: relative})
+	if err != nil {
+		t.Fatalf("ListThreadsFiltered relative: %v", err)
+	}
+	if len(page.Threads) != 1 || page.Threads[0].ID != modern.ID {
+		t.Fatalf("relative page = %+v, want the modern thread", page.Threads)
+	}
+
+	dotThread, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: "."})
+	if err != nil {
+		t.Fatalf("CreateThread dot: %v", err)
+	}
+	page, err = svc.ListThreadsFiltered(ctx, ThreadFilter{Cwd: "."})
+	if err != nil {
+		t.Fatalf("ListThreadsFiltered dot: %v", err)
+	}
+	if len(page.Threads) != 1 || page.Threads[0].ID != dotThread.ID {
+		t.Fatalf("dot page = %+v, want the dot thread", page.Threads)
+	}
+
+	other := t.TempDir()
+	page, err = svc.ListThreadsFiltered(ctx, ThreadFilter{Cwd: other})
+	if err != nil {
+		t.Fatalf("ListThreadsFiltered other: %v", err)
+	}
+	if len(page.Threads) != 0 {
+		t.Fatalf("other page = %+v, want empty", page.Threads)
 	}
 }

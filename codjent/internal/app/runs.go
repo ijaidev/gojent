@@ -281,17 +281,19 @@ func (s *Service) StartMessageWith(ctx context.Context, threadID string, input S
 		return nil, err
 	}
 
-	thread, err := s.store.GetThread(ctx, threadID)
-	if err != nil {
-		return nil, err
-	}
-	s.normalizeThread(thread)
-
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return nil, ErrClosed
 	}
+	// Load under the lock so a concurrent UpdateThread cannot be overwritten
+	// by this run's title update with a stale snapshot.
+	thread, err := s.store.GetThread(ctx, threadID)
+	if err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	s.normalizeThread(thread)
 	s.clearFinishedActiveLocked(threadID)
 	if s.activeByThread[threadID] != "" {
 		s.mu.Unlock()

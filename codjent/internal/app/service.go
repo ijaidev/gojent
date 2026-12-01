@@ -250,6 +250,16 @@ func (s *Service) ListThreadsFiltered(ctx context.Context, filter ThreadFilter) 
 	if s.isClosed() {
 		return nil, ErrClosed
 	}
+	if cwd := strings.TrimSpace(filter.Cwd); cwd != "" {
+		absolute, err := filepath.Abs(cwd)
+		if err != nil {
+			return nil, fmt.Errorf("%w: cwd %q: %w", ErrInvalidInput, filter.Cwd, err)
+		}
+		filter.Cwd = absolute
+		// Legacy rows have no cwd and resolve to the service workspace, so a
+		// workspace filter must include them.
+		filter.IncludeUnassigned = absolute == s.workspace
+	}
 	page, err := s.store.ListThreadsFiltered(ctx, filter)
 	if err != nil {
 		return nil, err
