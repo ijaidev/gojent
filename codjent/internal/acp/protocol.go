@@ -98,6 +98,35 @@ type cancelParams struct {
 	SessionID string `json:"sessionId"`
 }
 
+type setProviderParams struct {
+	ProviderID string            `json:"providerId"`
+	APIType    string            `json:"apiType"`
+	BaseURL    string            `json:"baseUrl"`
+	Headers    map[string]string `json:"headers"`
+}
+
+type disableProviderParams struct {
+	ProviderID string `json:"providerId"`
+}
+
+// providerList is the ACP providers/list result shape. Providers never expose
+// stored secrets or header values.
+type providerList struct {
+	Providers []providerInfo `json:"providers"`
+}
+
+type providerInfo struct {
+	ProviderID string                 `json:"providerId"`
+	Supported  []string               `json:"supported"`
+	Required   bool                   `json:"required"`
+	Current    *providerCurrentConfig `json:"current"`
+}
+
+type providerCurrentConfig struct {
+	APIType string `json:"apiType"`
+	BaseURL string `json:"baseUrl"`
+}
+
 type contentBlock struct {
 	Type     string            `json:"type"`
 	Text     string            `json:"text"`

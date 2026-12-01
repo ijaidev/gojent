@@ -29,10 +29,11 @@ const defaultMaxMessageBytes = 32 << 20
 
 // Server handles one ACP connection over a reader and writer.
 type Server struct {
-	service *app.Service
-	in      io.Reader
-	out     io.Writer
-	logger  *log.Logger
+	service   *app.Service
+	providers ProviderCatalog
+	in        io.Reader
+	out       io.Writer
+	logger    *log.Logger
 
 	maxMessageBytes int
 	writeMu         sync.Mutex
@@ -67,6 +68,15 @@ func WithLogger(logger *log.Logger) Option {
 		if logger != nil {
 			s.logger = logger
 		}
+	}
+}
+
+// WithProviderCatalog enables ACP provider configuration methods. Without it
+// the server does not advertise capabilities.providers and rejects the
+// providers/* methods.
+func WithProviderCatalog(catalog ProviderCatalog) Option {
+	return func(s *Server) {
+		s.providers = catalog
 	}
 }
 
@@ -165,9 +175,39 @@ func (s *Server) dispatch(ctx context.Context, request rpcRequest) (any, *rpcErr
 		return s.prompt(ctx, request.Params)
 	case "session/cancel":
 		return s.cancelSession(request.Params)
+	case "providers/list":
+		if s.providers == nil {
+			return nil, providerMethodNotFound(request.Method)
+		}
+		if err := decodeParams(request.Params, &struct{}{}); err != nil {
+			return nil, err
+		}
+		return s.listProviders(ctx)
+	case "providers/set":
+		if s.providers == nil {
+			return nil, providerMethodNotFound(request.Method)
+		}
+		var params setProviderParams
+		if err := decodeParams(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return s.setProvider(ctx, params)
+	case "providers/disable":
+		if s.providers == nil {
+			return nil, providerMethodNotFound(request.Method)
+		}
+		var params disableProviderParams
+		if err := decodeParams(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return s.disableProvider(ctx, params)
 	default:
 		return nil, &rpcError{Code: codeMethodNotFound, Message: fmt.Sprintf("method %q not found", request.Method)}
 	}
+}
+
+func providerMethodNotFound(method string) *rpcError {
+	return &rpcError{Code: codeMethodNotFound, Message: fmt.Sprintf("method %q not found", method)}
 }
 
 func (s *Server) initialize(raw json.RawMessage) (any, *rpcError) {
@@ -190,6 +230,25 @@ func (s *Server) initialize(raw json.RawMessage) (any, *rpcError) {
 		}
 	}
 
+	capabilities := map[string]any{
+		"session": map[string]any{
+			"prompt": map[string]any{
+				"image":           map[string]any{},
+				"embeddedContext": map[string]any{},
+			},
+			"mcp": map[string]any{
+				"stdio": map[string]any{},
+				"http":  map[string]any{},
+			},
+			"delete":                map[string]any{},
+			"fork":                  map[string]any{},
+			"additionalDirectories": map[string]any{},
+		},
+	}
+	if s.providers != nil {
+		capabilities["providers"] = map[string]any{}
+	}
+
 	return map[string]any{
 		"protocolVersion": ProtocolVersion,
 		"info": map[string]any{
@@ -197,21 +256,7 @@ func (s *Server) initialize(raw json.RawMessage) (any, *rpcError) {
 			"title":   "Codjent",
 			"version": AgentVersion,
 		},
-		"capabilities": map[string]any{
-			"session": map[string]any{
-				"prompt": map[string]any{
-					"image":           map[string]any{},
-					"embeddedContext": map[string]any{},
-				},
-				"mcp": map[string]any{
-					"stdio": map[string]any{},
-					"http":  map[string]any{},
-				},
-				"delete":                map[string]any{},
-				"fork":                  map[string]any{},
-				"additionalDirectories": map[string]any{},
-			},
-		},
+		"capabilities": capabilities,
 	}, nil
 }
 

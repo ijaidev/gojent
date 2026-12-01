@@ -16,6 +16,7 @@ import (
 
 	"github.com/ijaidev/gojent/codjent/internal/app"
 	"github.com/ijaidev/gojent/codjent/internal/provider"
+	"github.com/ijaidev/gojent/codjent/internal/provider/catalog"
 	"github.com/ijaidev/gojent/codjent/internal/store/sqlite"
 	"github.com/ijaidev/gojent/core/llm"
 	"github.com/ijaidev/gojent/providers/mockllm"
@@ -81,10 +82,45 @@ func newHarness(t *testing.T, newModel func() llm.Model) *harness {
 	if err != nil {
 		t.Fatalf("app.New: %v", err)
 	}
+	return newHarnessForService(t, service)
+}
 
+// newCatalogHarness starts an ACP server backed by a real SQLite provider
+// catalog, so provider methods exercise persistence, model refresh, and
+// session selection together.
+func newCatalogHarness(t *testing.T) (*harness, *catalog.Catalog, *sqlite.Store) {
+	t.Helper()
+	store, err := sqlite.New(context.Background(), filepath.Join(t.TempDir(), "codjent.db"))
+	if err != nil {
+		t.Fatalf("sqlite.New: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("store.Close: %v", err)
+		}
+	})
+	cat, err := catalog.New(context.Background(), store)
+	if err != nil {
+		t.Fatalf("catalog.New: %v", err)
+	}
+	service, err := app.New(app.Config{
+		Store:             store,
+		Models:            cat,
+		Workspace:         t.TempDir(),
+		DefaultAccessMode: app.AccessFull,
+		MaxSteps:          10,
+	})
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
+	return newHarnessForService(t, service, WithProviderCatalog(cat)), cat, store
+}
+
+func newHarnessForService(t *testing.T, service *app.Service, options ...Option) *harness {
+	t.Helper()
 	inReader, inWriter := io.Pipe()
 	outReader, outWriter := io.Pipe()
-	server, err := New(service, inReader, outWriter)
+	server, err := New(service, inReader, outWriter, options...)
 	if err != nil {
 		t.Fatalf("acp.New: %v", err)
 	}

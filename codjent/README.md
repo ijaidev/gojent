@@ -100,17 +100,26 @@ diagnostic to stderr; stdout carries protocol frames only. The tracer supports
 `initialize`, `session/new` (including `cwd`, `additionalDirectories`, and
 per-session `configOptions`), `session/set_config_option`, `session/prompt`
 (text, PNG/JPEG/WebP images, resources, and resource links), and
-`session/cancel`. In ACP sessions every mutating tool (`write_file`,
-`edit_file`, `execute_command`, `kill_process`, and non-read-only external
-tools) asks `session/request_permission` with `allow_once`, `allow_always`,
-`reject_once`, and `reject_always`; the always choices are remembered for that
-session only. `tool_call` and `tool_call_update` updates report the ACP `kind`,
-descriptive titles, affected `locations`, and inline `diff` blocks for file
-writes and edits. `execute_command` also reports an agent-owned terminal: a
+`session/cancel`. It also advertises `capabilities.providers` and implements
+`providers/list`, `providers/set`, and `providers/disable` against the SQLite
+provider catalog. Provider headers are write-only: they are stored but never
+returned by `providers/list`, notifications, errors, or logs. Disabling keeps a
+provider discoverable with `current: null` while excluding it from new sessions;
+a provider used by an existing thread is reported as required and cannot be
+disabled.
+
+In ACP sessions every mutating tool (`write_file`, `edit_file`,
+`execute_command`, `kill_process`, and non-read-only external tools) asks
+`session/request_permission` with `allow_once`, `allow_always`, `reject_once`,
+and `reject_always`; the always choices are remembered for that session only.
+`tool_call` and `tool_call_update` updates report the ACP `kind`, descriptive
+titles, affected `locations`, and inline `diff` blocks for file writes and
+edits. `execute_command` also reports an agent-owned terminal: a
 `terminal_update` on start with the command and working directory, base64
 `terminal_output_chunk` updates for live stdout/stderr, a final
 `terminal_update` with `exitStatus`, and a `terminal` content block linking it
 to the tool call. Plan-mode enforcement, per-session MCP servers, and session
+list/resume/fork/delete are later milestones.
 list/resume/fork/delete are later milestones.
 
 ## Frontend
