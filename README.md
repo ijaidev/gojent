@@ -375,10 +375,17 @@ opaque handles, not raw PIDs. The manager must be closed to stop any processes
 that are still running. `StandardExecTools` remains the single foreground-only
 tool for callers that do not need the managed tool set.
 
-Filesystem tools are sandboxed to `BaseDir` when one is set. Command tools use
-`BaseDir` for relative working directories, but commands run with the host
-user's permissions; gate them with a policy or approver before giving them to a
-model.
+Filesystem tools are sandboxed to `BaseDir` plus any `AdditionalDirs` when
+configured. Relative paths resolve against `BaseDir`, and every access is
+checked after symlink resolution against all configured roots, so a symlinked
+path cannot escape them. `fs.NewGlobFilesTool` and `fs.NewGrepFilesTool` add
+bounded, standard-library-only file-name and content search;
+`StandardFilesystemTools` still returns the original four tools. Inspection
+tools (`read_file`, `list_files`, `glob_files`, `grep_files`) are annotated
+read-only and idempotent, while `write_file` and `edit_file` are destructive.
+Command tools use `BaseDir` for relative working directories, but commands run
+with the host user's permissions; gate them with a policy or approver before
+giving them to a model.
 
 ### MCP servers
 
