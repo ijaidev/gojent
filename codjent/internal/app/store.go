@@ -8,7 +8,9 @@ type Store interface {
 	CreateThread(ctx context.Context, thread *Thread) error
 	GetThread(ctx context.Context, id string) (*Thread, error)
 	ListThreads(ctx context.Context) ([]*Thread, error)
+	ListThreadsFiltered(ctx context.Context, filter ThreadFilter) (*ThreadPage, error)
 	UpdateThread(ctx context.Context, thread *Thread) error
+	CloneThread(ctx context.Context, sourceID string, clone *Thread) error
 	DeleteThread(ctx context.Context, id string) error
 
 	AppendMessages(ctx context.Context, messages ...*Message) error

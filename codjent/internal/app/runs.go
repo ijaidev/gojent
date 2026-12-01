@@ -285,6 +285,7 @@ func (s *Service) StartMessageWith(ctx context.Context, threadID string, input S
 	if err != nil {
 		return nil, err
 	}
+	s.normalizeThread(thread)
 
 	s.mu.Lock()
 	if s.closed {
@@ -615,12 +616,18 @@ func (s *Service) execute(r *run) {
 		return
 	}
 
+	tools, err := s.toolsFor(r.thread.Cwd)
+	if err != nil {
+		s.failRun(r, fmt.Errorf("create tools for %q: %w", r.thread.Cwd, err))
+		return
+	}
+
 	a, err := agent.New(agent.Config{
 		Name:         "codjent",
 		Description:  "A coding agent that inspects and edits the workspace.",
-		Instructions: s.instructions,
+		Instructions: s.instructionsFor(r.thread.Cwd),
 		Model:        model,
-		Tools:        s.tools,
+		Tools:        tools,
 		Policy: agent.Hooks{
 			OnBeforeTool: func(ctx context.Context, req *agent.ToolRequest) (agent.Decision, error) {
 				return s.beforeTool(r, ctx, req)
@@ -640,9 +647,10 @@ func (s *Service) execute(r *run) {
 
 	transcript := &transcriptSink{}
 	execution, err := a.StreamMessagesWith(r.ctx, input, agent.RunOptions{
-		Session: &session.Session{ID: r.thread.ID},
-		Budget:  agent.Budget{MaxSteps: s.maxSteps},
-		Sink:    transcript,
+		Session:   &session.Session{ID: r.thread.ID},
+		Budget:    agent.Budget{MaxSteps: s.maxSteps},
+		Sink:      transcript,
+		Reasoning: reasoningConfig(r.thread.ReasoningLevel),
 	})
 	if err != nil {
 		s.failRun(r, fmt.Errorf("start run: %w", err))
@@ -807,7 +815,7 @@ func (s *Service) persistInterrupted(r *run, transcript *transcriptSink, runErr 
 
 func (s *Service) persistResponse(r *run, resp *agent.Response) ([]string, error) {
 	offset := len(r.history) + 1
-	if s.instructions != "" {
+	if s.instructionsFor(r.thread.Cwd) != "" {
 		offset++
 	}
 	if len(resp.Messages) < offset {
@@ -839,6 +847,15 @@ func (s *Service) persistResponse(r *run, resp *agent.Response) ([]string, error
 		ids[i] = message.ID
 	}
 	return ids, nil
+}
+
+// reasoningConfig maps a thread's persisted level onto run options. An empty
+// level means the agent and provider defaults apply.
+func reasoningConfig(level llm.ReasoningLevel) *llm.ReasoningConfig {
+	if level == "" {
+		return nil
+	}
+	return &llm.ReasoningConfig{Level: level}
 }
 
 func requiresApproval(toolName string) bool {

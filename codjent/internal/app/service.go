@@ -35,12 +35,11 @@ type Config struct {
 
 // Service owns threads, runs, approvals, and the agent loop.
 type Service struct {
-	store        Store
-	models       provider.ModelSource
-	workspace    string
-	instructions string
-	tools        []tool.Tool
-	execTools    *exec.Tools
+	store              Store
+	models             provider.ModelSource
+	workspace          string
+	instructions       string
+	customInstructions bool
 
 	defaultProvider   string
 	defaultModel      string
@@ -57,6 +56,15 @@ type Service struct {
 	wg             sync.WaitGroup
 	closeOnce      sync.Once
 	closeErr       error
+
+	workspaceMu sync.Mutex
+	workspaces  map[string]*workspaceTools
+}
+
+// workspaceTools is one workspace's tool set and its managed exec processes.
+type workspaceTools struct {
+	tools     []tool.Tool
+	execTools *exec.Tools
 }
 
 // New validates dependencies and constructs a service.
@@ -130,26 +138,26 @@ func New(cfg Config) (*Service, error) {
 	}
 
 	instructions := strings.TrimSpace(cfg.Instructions)
-	if instructions == "" {
-		instructions = fmt.Sprintf(defaultInstructions, workspace)
-	}
+	customInstructions := instructions != ""
 
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{
-		store:             cfg.Store,
-		models:            cfg.Models,
-		workspace:         workspace,
-		instructions:      instructions,
-		tools:             tools,
-		execTools:         execTools,
-		defaultProvider:   defaultProvider,
-		defaultModel:      defaultModel,
-		defaultAccessMode: accessMode,
-		maxSteps:          maxSteps,
-		ctx:               ctx,
-		cancel:            cancel,
-		runs:              make(map[string]*run),
-		activeByThread:    make(map[string]string),
+		store:              cfg.Store,
+		models:             cfg.Models,
+		workspace:          workspace,
+		instructions:       instructions,
+		customInstructions: customInstructions,
+		defaultProvider:    defaultProvider,
+		defaultModel:       defaultModel,
+		defaultAccessMode:  accessMode,
+		maxSteps:           maxSteps,
+		ctx:                ctx,
+		cancel:             cancel,
+		runs:               make(map[string]*run),
+		activeByThread:     make(map[string]string),
+		workspaces: map[string]*workspaceTools{
+			workspace: {tools: tools, execTools: execTools},
+		},
 	}, nil
 }
 
@@ -188,15 +196,33 @@ func (s *Service) CreateThread(ctx context.Context, input CreateThreadInput) (*T
 		return nil, fmt.Errorf("%w: access mode %q", ErrInvalidInput, accessMode)
 	}
 
+	cwd, err := s.resolveCwd(input.Cwd)
+	if err != nil {
+		return nil, err
+	}
+	mode := input.CollaborationMode
+	if mode == "" {
+		mode = DefaultCollaborationMode
+	}
+	if !mode.Valid() {
+		return nil, fmt.Errorf("%w: collaboration mode %q", ErrInvalidInput, mode)
+	}
+	if !validReasoningLevel(input.ReasoningLevel) {
+		return nil, fmt.Errorf("%w: reasoning level %q", ErrInvalidInput, input.ReasoningLevel)
+	}
+
 	now := nowUTC()
 	thread := &Thread{
-		ID:         newID("th"),
-		Title:      title,
-		Provider:   providerID,
-		Model:      modelID,
-		AccessMode: accessMode,
-		CreatedAt:  now,
-		UpdatedAt:  now,
+		ID:                newID("th"),
+		Title:             title,
+		Provider:          providerID,
+		Model:             modelID,
+		AccessMode:        accessMode,
+		Cwd:               cwd,
+		ReasoningLevel:    input.ReasoningLevel,
+		CollaborationMode: mode,
+		CreatedAt:         now,
+		UpdatedAt:         now,
 	}
 	if err := s.store.CreateThread(ctx, thread); err != nil {
 		return nil, err
@@ -209,7 +235,29 @@ func (s *Service) ListThreads(ctx context.Context) ([]*Thread, error) {
 	if s.isClosed() {
 		return nil, ErrClosed
 	}
-	return s.store.ListThreads(ctx)
+	threads, err := s.store.ListThreads(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, thread := range threads {
+		s.normalizeThread(thread)
+	}
+	return threads, nil
+}
+
+// ListThreadsFiltered returns one page of threads, optionally filtered by cwd.
+func (s *Service) ListThreadsFiltered(ctx context.Context, filter ThreadFilter) (*ThreadPage, error) {
+	if s.isClosed() {
+		return nil, ErrClosed
+	}
+	page, err := s.store.ListThreadsFiltered(ctx, filter)
+	if err != nil {
+		return nil, err
+	}
+	for _, thread := range page.Threads {
+		s.normalizeThread(thread)
+	}
+	return page, nil
 }
 
 // GetThread returns a thread and its transcript.
@@ -221,6 +269,7 @@ func (s *Service) GetThread(ctx context.Context, id string) (*ThreadDetail, erro
 	if err != nil {
 		return nil, err
 	}
+	s.normalizeThread(thread)
 	messages, err := s.store.ListMessages(ctx, id)
 	if err != nil {
 		return nil, err
@@ -271,6 +320,30 @@ func (s *Service) UpdateThread(ctx context.Context, id string, input UpdateThrea
 	if input.AccessMode != nil {
 		thread.AccessMode = *input.AccessMode
 	}
+	if input.Cwd != nil {
+		cwd, err := s.resolveCwd(*input.Cwd)
+		if err != nil {
+			return nil, err
+		}
+		thread.Cwd = cwd
+	}
+	if input.ReasoningLevel != nil {
+		if !validReasoningLevel(*input.ReasoningLevel) {
+			return nil, fmt.Errorf("%w: reasoning level %q", ErrInvalidInput, *input.ReasoningLevel)
+		}
+		thread.ReasoningLevel = *input.ReasoningLevel
+	}
+	if input.CollaborationMode != nil {
+		mode := *input.CollaborationMode
+		if mode == "" {
+			mode = DefaultCollaborationMode
+		}
+		if !mode.Valid() {
+			return nil, fmt.Errorf("%w: collaboration mode %q", ErrInvalidInput, mode)
+		}
+		thread.CollaborationMode = mode
+	}
+	s.normalizeThread(thread)
 	if thread.Provider == "" {
 		thread.Provider = s.defaultProvider
 	}
@@ -292,6 +365,36 @@ func (s *Service) UpdateThread(ctx context.Context, id string, input UpdateThrea
 		return nil, err
 	}
 	return thread, nil
+}
+
+// ForkThread clones a thread and its messages into a new thread. The clone is
+// independent: later turns and edits do not affect the source thread.
+func (s *Service) ForkThread(ctx context.Context, id string) (*Thread, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, ErrClosed
+	}
+	s.clearFinishedActiveLocked(id)
+	if s.activeByThread[id] != "" {
+		return nil, ErrThreadBusy
+	}
+
+	source, err := s.store.GetThread(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	s.normalizeThread(source)
+
+	now := nowUTC()
+	clone := *source
+	clone.ID = newID("th")
+	clone.CreatedAt = now
+	clone.UpdatedAt = now
+	if err := s.store.CloneThread(ctx, id, &clone); err != nil {
+		return nil, err
+	}
+	return &clone, nil
 }
 
 // DeleteThread removes a thread and its messages.
@@ -342,13 +445,85 @@ func (s *Service) close(ctx context.Context) error {
 	case <-ctx.Done():
 	}
 
+	s.workspaceMu.Lock()
+	sets := make([]*workspaceTools, 0, len(s.workspaces))
+	for _, set := range s.workspaces {
+		sets = append(sets, set)
+	}
+	s.workspaces = make(map[string]*workspaceTools)
+	s.workspaceMu.Unlock()
+
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
 	var execErr error
-	if s.execTools != nil {
-		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		execErr = s.execTools.Close(cleanupCtx)
-		cancel()
+	for _, set := range sets {
+		if set != nil && set.execTools != nil {
+			execErr = errors.Join(execErr, set.execTools.Close(cleanupCtx))
+		}
 	}
 	return errors.Join(execErr, s.store.Close())
+}
+
+// normalizeThread fills defaults for threads persisted before per-thread
+// metadata existed. Empty cwd means the service workspace.
+func (s *Service) normalizeThread(thread *Thread) {
+	if thread == nil {
+		return
+	}
+	if thread.Cwd == "" {
+		thread.Cwd = s.workspace
+	}
+	if thread.CollaborationMode == "" {
+		thread.CollaborationMode = DefaultCollaborationMode
+	}
+}
+
+// resolveCwd validates an explicit thread workspace, defaulting to the service
+// workspace when empty.
+func (s *Service) resolveCwd(cwd string) (string, error) {
+	cwd = strings.TrimSpace(cwd)
+	if cwd == "" {
+		return s.workspace, nil
+	}
+	absolute, err := filepath.Abs(cwd)
+	if err != nil {
+		return "", fmt.Errorf("%w: cwd %q: %w", ErrInvalidInput, cwd, err)
+	}
+	info, err := os.Stat(absolute)
+	if err != nil {
+		return "", fmt.Errorf("%w: cwd %q: %w", ErrInvalidInput, cwd, err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("%w: cwd %q is not a directory", ErrInvalidInput, cwd)
+	}
+	return absolute, nil
+}
+
+// instructionsFor returns the system instructions for one workspace.
+func (s *Service) instructionsFor(workspace string) string {
+	if s.customInstructions {
+		return s.instructions
+	}
+	return fmt.Sprintf(defaultInstructions, workspace)
+}
+
+// toolsFor returns the cached tool set for a workspace, building it on first
+// use. Each workspace owns its exec manager so subprocesses stay contained.
+func (s *Service) toolsFor(workspace string) ([]tool.Tool, error) {
+	s.workspaceMu.Lock()
+	defer s.workspaceMu.Unlock()
+	if existing := s.workspaces[workspace]; existing != nil {
+		return existing.tools, nil
+	}
+	if s.isClosed() {
+		return nil, ErrClosed
+	}
+	tools, execTools, err := newTools(workspace)
+	if err != nil {
+		return nil, err
+	}
+	s.workspaces[workspace] = &workspaceTools{tools: tools, execTools: execTools}
+	return tools, nil
 }
 
 func (s *Service) isClosed() bool {

@@ -199,8 +199,9 @@ func TestBackgroundCommandThroughService(t *testing.T) {
 		t.Fatalf("status output = %s", statusResult.Output)
 	}
 
+	execTools := svc.workspaces[svc.workspace].execTools
 	var running *exec.Snapshot
-	for _, snapshot := range svc.execTools.Manager().List() {
+	for _, snapshot := range execTools.Manager().List() {
 		if snapshot.Kind == exec.ProcessBackground && snapshot.Status == exec.ProcessRunning {
 			candidate := snapshot
 			running = &candidate
@@ -210,7 +211,7 @@ func TestBackgroundCommandThroughService(t *testing.T) {
 	if running == nil {
 		t.Fatal("background process is not tracked by the service manager")
 	}
-	_, confirmed, err := svc.execTools.Manager().Kill(context.Background(), running.ProcessID, exec.SignalTerm, time.Second)
+	_, confirmed, err := execTools.Manager().Kill(context.Background(), running.ProcessID, exec.SignalTerm, time.Second)
 	if err != nil {
 		t.Fatalf("Kill: %v", err)
 	}
@@ -1247,6 +1248,52 @@ func (s *fakeStore) ListThreads(_ context.Context) ([]*Thread, error) {
 	return threads, nil
 }
 
+func (s *fakeStore) ListThreadsFiltered(_ context.Context, filter ThreadFilter) (*ThreadPage, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	threads := make([]*Thread, 0, len(s.threads))
+	for _, thread := range s.threads {
+		threads = append(threads, cloneThread(thread))
+	}
+	sort.Slice(threads, func(i, j int) bool {
+		if threads[i].UpdatedAt.Equal(threads[j].UpdatedAt) {
+			return threads[i].ID > threads[j].ID
+		}
+		return threads[i].UpdatedAt.After(threads[j].UpdatedAt)
+	})
+
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = DefaultThreadPageLimit
+	}
+	if limit > MaxThreadPageLimit {
+		limit = MaxThreadPageLimit
+	}
+	page := &ThreadPage{Threads: make([]*Thread, 0, limit)}
+	for _, thread := range threads {
+		if filter.Cwd != "" && thread.Cwd != filter.Cwd {
+			continue
+		}
+		if filter.After != nil && !threadAfterCursor(thread, filter.After) {
+			continue
+		}
+		if len(page.Threads) == limit {
+			last := page.Threads[limit-1]
+			page.Next = &ThreadCursor{UpdatedAt: last.UpdatedAt, ID: last.ID}
+			break
+		}
+		page.Threads = append(page.Threads, thread)
+	}
+	return page, nil
+}
+
+func threadAfterCursor(thread *Thread, cursor *ThreadCursor) bool {
+	if thread.UpdatedAt.Equal(cursor.UpdatedAt) {
+		return thread.ID < cursor.ID
+	}
+	return thread.UpdatedAt.Before(cursor.UpdatedAt)
+}
+
 func (s *fakeStore) UpdateThread(_ context.Context, thread *Thread) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1254,6 +1301,25 @@ func (s *fakeStore) UpdateThread(_ context.Context, thread *Thread) error {
 		return ErrThreadNotFound
 	}
 	s.threads[thread.ID] = cloneThread(thread)
+	return nil
+}
+
+func (s *fakeStore) CloneThread(_ context.Context, sourceID string, clone *Thread) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.threads[sourceID]; !ok {
+		return ErrThreadNotFound
+	}
+	if _, exists := s.threads[clone.ID]; exists {
+		return fmt.Errorf("duplicate thread")
+	}
+	s.threads[clone.ID] = cloneThread(clone)
+	for _, message := range s.messages[sourceID] {
+		copied := cloneMessage(message)
+		copied.ID = newID("msg")
+		copied.ThreadID = clone.ID
+		s.messages[clone.ID] = append(s.messages[clone.ID], copied)
+	}
 	return nil
 }
 
@@ -1419,4 +1485,312 @@ func assertEvent(t *testing.T, events []Event, eventType string) Event {
 	}
 	t.Fatalf("event %q not found in %+v", eventType, events)
 	return Event{}
+}
+
+func TestThreadPerThreadMetadata(t *testing.T) {
+	svc, store, _, workspace := newTestService(t, AccessAsk)
+	ctx := context.Background()
+
+	thread, err := svc.CreateThread(ctx, CreateThreadInput{})
+	if err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+	if thread.Cwd != workspace {
+		t.Fatalf("default cwd = %q, want %q", thread.Cwd, workspace)
+	}
+	if thread.ReasoningLevel != "" {
+		t.Fatalf("default reasoning level = %q, want empty", thread.ReasoningLevel)
+	}
+	if thread.CollaborationMode != DefaultCollaborationMode {
+		t.Fatalf("default collaboration mode = %q", thread.CollaborationMode)
+	}
+
+	explicitCwd := t.TempDir()
+	explicit, err := svc.CreateThread(ctx, CreateThreadInput{
+		Cwd:               explicitCwd,
+		ReasoningLevel:    llm.ReasoningLevelHigh,
+		CollaborationMode: CollaborationPlan,
+	})
+	if err != nil {
+		t.Fatalf("CreateThread explicit: %v", err)
+	}
+	if explicit.Cwd != explicitCwd || explicit.ReasoningLevel != llm.ReasoningLevelHigh ||
+		explicit.CollaborationMode != CollaborationPlan {
+		t.Fatalf("explicit thread = %+v", explicit)
+	}
+	detail, err := svc.GetThread(ctx, explicit.ID)
+	if err != nil {
+		t.Fatalf("GetThread: %v", err)
+	}
+	if detail.Thread.Cwd != explicitCwd || detail.Thread.ReasoningLevel != llm.ReasoningLevelHigh ||
+		detail.Thread.CollaborationMode != CollaborationPlan {
+		t.Fatalf("persisted thread = %+v", detail.Thread)
+	}
+
+	file := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	invalid := []struct {
+		name  string
+		input CreateThreadInput
+	}{
+		{name: "missing cwd", input: CreateThreadInput{Cwd: filepath.Join(t.TempDir(), "missing")}},
+		{name: "cwd is a file", input: CreateThreadInput{Cwd: file}},
+		{name: "reasoning", input: CreateThreadInput{ReasoningLevel: llm.ReasoningLevel("extreme")}},
+		{name: "collaboration", input: CreateThreadInput{CollaborationMode: CollaborationMode("yolo")}},
+	}
+	for _, tc := range invalid {
+		if _, err := svc.CreateThread(ctx, tc.input); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("%s error = %v, want ErrInvalidInput", tc.name, err)
+		}
+	}
+
+	updatedCwd := t.TempDir()
+	level := llm.ReasoningLevelLow
+	mode := CollaborationPlan
+	updated, err := svc.UpdateThread(ctx, thread.ID, UpdateThreadInput{
+		Cwd:               &updatedCwd,
+		ReasoningLevel:    &level,
+		CollaborationMode: &mode,
+	})
+	if err != nil {
+		t.Fatalf("UpdateThread: %v", err)
+	}
+	if updated.Cwd != updatedCwd || updated.ReasoningLevel != level || updated.CollaborationMode != mode {
+		t.Fatalf("updated thread = %+v", updated)
+	}
+
+	emptyLevel := llm.ReasoningLevel("")
+	emptyMode := CollaborationMode("")
+	cleared, err := svc.UpdateThread(ctx, thread.ID, UpdateThreadInput{
+		ReasoningLevel:    &emptyLevel,
+		CollaborationMode: &emptyMode,
+	})
+	if err != nil {
+		t.Fatalf("UpdateThread clear: %v", err)
+	}
+	if cleared.ReasoningLevel != "" || cleared.CollaborationMode != DefaultCollaborationMode {
+		t.Fatalf("cleared thread = %+v", cleared)
+	}
+
+	badLevel := llm.ReasoningLevel("extreme")
+	badMode := CollaborationMode("yolo")
+	if _, err := svc.UpdateThread(ctx, thread.ID, UpdateThreadInput{ReasoningLevel: &badLevel}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("bad reasoning update = %v", err)
+	}
+	if _, err := svc.UpdateThread(ctx, thread.ID, UpdateThreadInput{CollaborationMode: &badMode}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("bad collaboration update = %v", err)
+	}
+
+	legacy := &Thread{
+		ID:         "th_legacy",
+		Title:      "Legacy",
+		Provider:   "google",
+		Model:      "test-model",
+		AccessMode: AccessAsk,
+		CreatedAt:  time.Now().UTC(),
+		UpdatedAt:  time.Now().UTC(),
+	}
+	if err := store.CreateThread(ctx, legacy); err != nil {
+		t.Fatalf("CreateThread legacy: %v", err)
+	}
+	legacyDetail, err := svc.GetThread(ctx, legacy.ID)
+	if err != nil {
+		t.Fatalf("GetThread legacy: %v", err)
+	}
+	if legacyDetail.Thread.Cwd != workspace || legacyDetail.Thread.CollaborationMode != DefaultCollaborationMode {
+		t.Fatalf("legacy defaults = %+v", legacyDetail.Thread)
+	}
+}
+
+func TestPerThreadWorkspaceTools(t *testing.T) {
+	svc, _, model, defaultWorkspace := newTestService(t, AccessFull,
+		scriptedStep{toolCalls: []llm.ToolCall{{
+			CallID: "call_write",
+			Name:   "write_file",
+			Input:  json.RawMessage(`{"path":"note.txt","content":"alpha"}`),
+		}}},
+		scriptedStep{text: "written"},
+		scriptedStep{toolCalls: []llm.ToolCall{{
+			CallID: "call_read",
+			Name:   "read_file",
+			Input:  json.RawMessage(`{"path":"note.txt"}`),
+		}}},
+		scriptedStep{text: "read done"},
+	)
+	ctx := context.Background()
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+
+	threadA, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: dirA, AccessMode: AccessFull})
+	if err != nil {
+		t.Fatalf("CreateThread A: %v", err)
+	}
+	threadB, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: dirB, AccessMode: AccessFull})
+	if err != nil {
+		t.Fatalf("CreateThread B: %v", err)
+	}
+
+	run := func(threadID, content string) []Event {
+		t.Helper()
+		started, err := svc.StartMessage(ctx, threadID, content)
+		if err != nil {
+			t.Fatalf("StartMessage: %v", err)
+		}
+		reader := subscribe(t, svc, started.ID)
+		events := reader.drain(t)
+		reader.cancel()
+		return events
+	}
+
+	eventsA := run(threadA.ID, "write a note")
+	writeResult := assertEvent(t, eventsA, EventToolResult).Data.(ToolResultEvent)
+	if writeResult.Error != "" {
+		t.Fatalf("write result = %+v", writeResult)
+	}
+	data, err := os.ReadFile(filepath.Join(dirA, "note.txt"))
+	if err != nil {
+		t.Fatalf("read written note: %v", err)
+	}
+	if string(data) != "alpha" {
+		t.Fatalf("written note = %q", data)
+	}
+	if _, err := os.Stat(filepath.Join(dirB, "note.txt")); !os.IsNotExist(err) {
+		t.Fatalf("note leaked into dir B: %v", err)
+	}
+
+	eventsB := run(threadB.ID, "read a note")
+	var readResult *ToolResultEvent
+	for _, event := range eventsB {
+		if event.Type != EventToolResult {
+			continue
+		}
+		result := event.Data.(ToolResultEvent)
+		if result.Name == "read_file" {
+			readResult = &result
+		}
+	}
+	if readResult == nil || readResult.Error == "" {
+		t.Fatalf("read in dir B result = %+v, want a containment/missing-file error", readResult)
+	}
+
+	requests := model.snapshotRequests()
+	if len(requests) != 4 {
+		t.Fatalf("model requests = %d, want 4", len(requests))
+	}
+	if got := requests[0].Messages[0].Text(); !strings.Contains(got, dirA) || strings.Contains(got, defaultWorkspace) {
+		t.Fatalf("thread A instructions = %q", got)
+	}
+	if got := requests[2].Messages[0].Text(); !strings.Contains(got, dirB) {
+		t.Fatalf("thread B instructions = %q", got)
+	}
+}
+
+func TestThreadReasoningPassedToRun(t *testing.T) {
+	svc, _, model, _ := newTestService(t, AccessFull,
+		scriptedStep{text: "high"},
+		scriptedStep{text: "default"},
+	)
+	ctx := context.Background()
+
+	high, err := svc.CreateThread(ctx, CreateThreadInput{ReasoningLevel: llm.ReasoningLevelHigh})
+	if err != nil {
+		t.Fatalf("CreateThread high: %v", err)
+	}
+	plain, err := svc.CreateThread(ctx, CreateThreadInput{})
+	if err != nil {
+		t.Fatalf("CreateThread plain: %v", err)
+	}
+	for _, thread := range []*Thread{high, plain} {
+		run, err := svc.StartMessage(ctx, thread.ID, "hello")
+		if err != nil {
+			t.Fatalf("StartMessage: %v", err)
+		}
+		reader := subscribe(t, svc, run.ID)
+		reader.drain(t)
+		reader.cancel()
+	}
+
+	requests := model.snapshotRequests()
+	if len(requests) != 2 {
+		t.Fatalf("model requests = %d, want 2", len(requests))
+	}
+	if requests[0].Reasoning == nil || requests[0].Reasoning.Level != llm.ReasoningLevelHigh {
+		t.Fatalf("high reasoning = %+v", requests[0].Reasoning)
+	}
+	if requests[1].Reasoning != nil {
+		t.Fatalf("default reasoning = %+v, want nil", requests[1].Reasoning)
+	}
+}
+
+func TestForkThread(t *testing.T) {
+	svc, _, _, _ := newTestService(t, AccessFull,
+		scriptedStep{text: "source turn"},
+		scriptedStep{text: "fork turn"},
+	)
+	ctx := context.Background()
+	source, err := svc.CreateThread(ctx, CreateThreadInput{
+		Cwd:               t.TempDir(),
+		ReasoningLevel:    llm.ReasoningLevelLow,
+		CollaborationMode: CollaborationPlan,
+	})
+	if err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+	run, err := svc.StartMessage(ctx, source.ID, "start")
+	if err != nil {
+		t.Fatalf("StartMessage: %v", err)
+	}
+	reader := subscribe(t, svc, run.ID)
+	reader.drain(t)
+	reader.cancel()
+
+	sourceDetail, err := svc.GetThread(ctx, source.ID)
+	if err != nil {
+		t.Fatalf("GetThread source: %v", err)
+	}
+
+	fork, err := svc.ForkThread(ctx, source.ID)
+	if err != nil {
+		t.Fatalf("ForkThread: %v", err)
+	}
+	if fork.ID == source.ID || fork.Title != sourceDetail.Thread.Title || fork.Cwd != sourceDetail.Thread.Cwd ||
+		fork.ReasoningLevel != sourceDetail.Thread.ReasoningLevel ||
+		fork.CollaborationMode != sourceDetail.Thread.CollaborationMode {
+		t.Fatalf("fork = %+v, source = %+v", fork, sourceDetail.Thread)
+	}
+	forkDetail, err := svc.GetThread(ctx, fork.ID)
+	if err != nil {
+		t.Fatalf("GetThread fork: %v", err)
+	}
+	if len(forkDetail.Messages) != len(sourceDetail.Messages) {
+		t.Fatalf("fork messages = %d, source = %d", len(forkDetail.Messages), len(sourceDetail.Messages))
+	}
+	for i := range sourceDetail.Messages {
+		if forkDetail.Messages[i].ID == sourceDetail.Messages[i].ID {
+			t.Fatalf("fork message %d reused the source ID", i)
+		}
+		if forkDetail.Messages[i].Text() != sourceDetail.Messages[i].Text() {
+			t.Fatalf("fork message %d text = %q, want %q", i,
+				forkDetail.Messages[i].Text(), sourceDetail.Messages[i].Text())
+		}
+	}
+
+	forkRun, err := svc.StartMessage(ctx, fork.ID, "continue")
+	if err != nil {
+		t.Fatalf("StartMessage fork: %v", err)
+	}
+	reader = subscribe(t, svc, forkRun.ID)
+	reader.drain(t)
+	reader.cancel()
+
+	sourceAfter, err := svc.GetThread(ctx, source.ID)
+	if err != nil {
+		t.Fatalf("GetThread source after fork turn: %v", err)
+	}
+	if len(sourceAfter.Messages) != len(sourceDetail.Messages) {
+		t.Fatalf("source messages changed after fork turn: %d -> %d",
+			len(sourceDetail.Messages), len(sourceAfter.Messages))
+	}
 }
