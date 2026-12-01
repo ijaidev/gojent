@@ -16,7 +16,8 @@ The frontend lives in [`frontend/`](frontend) and is designed to feel like
   OpenAI Responses, OpenAI Chat Completions, Anthropic Messages, and Google
   Gen AI, each with an optional custom base URL, its own model list, and static
   or per-run dynamic HTTP headers.
-- File read/write/edit/list tools sandboxed to one workspace.
+- File read/write/edit/list and glob/grep search tools sandboxed to the
+  session's workspace roots, plus managed exec tools with the same containment.
 - Image attachments in prompts: pick, drag/drop, or paste PNG, JPEG, and WebP
   files, preview them in a keyboard-navigable lightbox, and replay them with
   the thread.
@@ -25,14 +26,16 @@ The frontend lives in [`frontend/`](frontend) and is designed to feel like
   immediately. `execute_command` and `kill_process` require approval in `ask`
   mode; `process_status`, `read_process_output`, and `wait_process` are
   read-only. All exec tools run without prompts in `full` mode.
-- Per-thread provider, model, and access-mode settings.
+- Per-thread provider, model, access mode, workspace, reasoning level, and
+  collaboration mode.
+- ACP v2 stdio server for editor clients such as T3 Code (`codjent acp`).
 - Replayable run events and resumable SSE streams.
 - Canceled and failed runs persist the work produced before they stopped:
   partial assistant text and tool results stay in the transcript, and
   unfinished tool calls are closed with an interrupted result.
 
-Threads currently share one configured workspace. Per-thread worktrees are a
-future milestone.
+The HTTP UI creates threads in the configured workspace. ACP clients choose a
+working directory and optional additional roots per session.
 
 ## Run
 
@@ -82,6 +85,23 @@ go run ./codjent/cmd/codjent \
   --model <model-id> \
   --access-mode ask
 ```
+
+## ACP
+
+`codjent acp` serves ACP v2 as newline-delimited JSON-RPC 2.0 over stdin and
+stdout. Add it as a Local ACP command in T3 Code:
+
+```sh
+codjent acp --data-dir /path/to/codjent-data
+```
+
+It accepts the same configuration flags as the HTTP server and writes every
+diagnostic to stderr; stdout carries protocol frames only. The tracer supports
+`initialize`, `session/new` (including `cwd`, `additionalDirectories`, and
+per-session `configOptions`), `session/set_config_option`, `session/prompt`
+(text, PNG/JPEG/WebP images, resources, and resource links), and
+`session/cancel`. Permission gating, plan-mode enforcement, per-session MCP
+servers, and session list/resume/fork/delete are later milestones.
 
 ## Frontend
 

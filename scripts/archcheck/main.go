@@ -167,6 +167,8 @@ func areaFor(rel string) string {
 		return "mcp"
 	case strings.HasPrefix(rel, "codjent/internal/app/"):
 		return "codjent/app"
+	case strings.HasPrefix(rel, "codjent/internal/acp/"):
+		return "codjent/acp"
 	case strings.HasPrefix(rel, "codjent/internal/httpapi/"):
 		return "codjent/httpapi"
 	case strings.HasPrefix(rel, "codjent/internal/provider/"):
@@ -214,6 +216,8 @@ func importArea(importPath string) (string, bool) {
 		return "mcp", true
 	case rest == "codjent/internal/app" || strings.HasPrefix(rest, "codjent/internal/app/"):
 		return "codjent/app", true
+	case rest == "codjent/internal/acp" || strings.HasPrefix(rest, "codjent/internal/acp/"):
+		return "codjent/acp", true
 	case rest == "codjent/internal/httpapi" || strings.HasPrefix(rest, "codjent/internal/httpapi/"):
 		return "codjent/httpapi", true
 	case rest == "codjent/internal/provider" || strings.HasPrefix(rest, "codjent/internal/provider/"):
@@ -254,6 +258,8 @@ func allowed(from, to string) bool {
 	case "providers/internal":
 		return to == "core" || to == "providers/internal"
 	case "codjent/app":
+		return to != "codjent/httpapi" && to != "codjent/acp" && to != "codjent/cmd"
+	case "codjent/acp":
 		return to != "codjent/httpapi" && to != "codjent/cmd"
 	case "codjent/httpapi":
 		return to != "codjent/cmd"
@@ -273,7 +279,7 @@ func allowed(from, to string) bool {
 // providers/mockllm is the only provider that lives in the root module.
 func stdlibOnly(area string) bool {
 	switch area {
-	case "core", "tools", "root", "providers/internal", "provider:mockllm":
+	case "core", "tools", "root", "providers/internal", "provider:mockllm", "codjent/acp":
 		return true
 	default:
 		return false

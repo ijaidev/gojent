@@ -1,0 +1,476 @@
+// Package acp serves codjent over the Agent Client Protocol v2 on stdio.
+//
+// It is a transport adapter: JSON-RPC framing, protocol validation, and
+// translation live here; runs, persistence, tools, and cancellation stay in
+// internal/app.
+package acp
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"strings"
+	"sync"
+
+	"github.com/ijaidev/gojent/codjent/internal/app"
+	"github.com/ijaidev/gojent/codjent/internal/provider"
+	"github.com/ijaidev/gojent/core/llm"
+)
+
+const defaultMaxMessageBytes = 32 << 20
+
+// Server handles one ACP connection over a reader and writer.
+type Server struct {
+	service *app.Service
+	in      io.Reader
+	out     io.Writer
+	logger  *log.Logger
+
+	maxMessageBytes int
+	writeMu         sync.Mutex
+
+	mu       sync.Mutex
+	sessions map[string]*session
+}
+
+type session struct {
+	id string
+
+	mu         sync.Mutex
+	activeRun  string
+	idempotent map[string]string
+}
+
+// Option configures a Server.
+type Option func(*Server)
+
+// WithLogger routes diagnostics. Nothing is ever written to stdout outside
+// JSON-RPC frames. A nil logger discards output.
+func WithLogger(logger *log.Logger) Option {
+	return func(s *Server) {
+		if logger != nil {
+			s.logger = logger
+		}
+	}
+}
+
+// New creates a server for one stdio connection.
+func New(service *app.Service, in io.Reader, out io.Writer, options ...Option) (*Server, error) {
+	if service == nil {
+		return nil, errors.New("acp: service is required")
+	}
+	if in == nil || out == nil {
+		return nil, errors.New("acp: input and output are required")
+	}
+	s := &Server{
+		service:         service,
+		in:              in,
+		out:             out,
+		logger:          log.New(io.Discard, "", 0),
+		maxMessageBytes: defaultMaxMessageBytes,
+		sessions:        make(map[string]*session),
+	}
+	for _, option := range options {
+		option(s)
+	}
+	return s, nil
+}
+
+// Serve reads newline-delimited JSON-RPC messages until stdin closes or ctx is
+// canceled, then cancels every active session run.
+func (s *Server) Serve(ctx context.Context) error {
+	scanner := bufio.NewScanner(s.in)
+	scanner.Buffer(make([]byte, 64*1024), s.maxMessageBytes)
+	for scanner.Scan() {
+		if ctx.Err() != nil {
+			break
+		}
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		s.handle(ctx, append([]byte(nil), line...))
+	}
+	s.cancelAll()
+
+	err := scanner.Err()
+	if err == nil || ctx.Err() != nil || errors.Is(err, os.ErrClosed) {
+		// A closed reader is the normal shutdown path, not a protocol error.
+		return nil //nolint:nilerr // closed stdin and canceled contexts are clean exits
+	}
+	return fmt.Errorf("acp: read input: %w", err)
+}
+
+func (s *Server) handle(ctx context.Context, line []byte) {
+	var request rpcRequest
+	if err := json.Unmarshal(line, &request); err != nil {
+		s.writeError(nil, &rpcError{Code: codeParseError, Message: "parse error"})
+		return
+	}
+	if request.JSONRPC != "" && request.JSONRPC != "2.0" {
+		s.writeError(request.ID, &rpcError{Code: codeInvalidRequest, Message: "jsonrpc must be 2.0"})
+		return
+	}
+	if strings.TrimSpace(request.Method) == "" {
+		s.writeError(request.ID, &rpcError{Code: codeInvalidRequest, Message: "method is required"})
+		return
+	}
+
+	result, rpcErr := s.dispatch(ctx, request)
+	if !request.hasID() {
+		if rpcErr != nil {
+			// Notifications never get an error response. Keep diagnostics on
+			// stderr so a bad cancel cannot corrupt the framing.
+			s.logger.Printf("%s: %v", request.Method, rpcErr)
+		}
+		return
+	}
+	if rpcErr != nil {
+		s.writeError(request.ID, rpcErr)
+		return
+	}
+	s.writeResult(request.ID, result)
+}
+
+func (s *Server) dispatch(ctx context.Context, request rpcRequest) (any, *rpcError) {
+	switch request.Method {
+	case "initialize":
+		return s.initialize(request.Params)
+	case "session/new":
+		return s.newSession(request.Params)
+	case "session/set_config_option":
+		return s.setConfigOption(request.Params)
+	case "session/prompt":
+		return s.prompt(ctx, request.Params)
+	case "session/cancel":
+		return s.cancelSession(request.Params)
+	default:
+		return nil, &rpcError{Code: codeMethodNotFound, Message: fmt.Sprintf("method %q not found", request.Method)}
+	}
+}
+
+func (s *Server) initialize(raw json.RawMessage) (any, *rpcError) {
+	var params initializeParams
+	if err := decodeParams(raw, &params); err != nil {
+		return nil, err
+	}
+	if params.ProtocolVersion == nil {
+		return nil, invalidParams("protocolVersion is required")
+	}
+	requested := *params.ProtocolVersion
+	if requested < ProtocolVersion {
+		return nil, &rpcError{
+			Code:    codeUnsupportedVersion,
+			Message: "unsupported protocol version",
+			Data: map[string]any{
+				"requested": requested,
+				"supported": []int{ProtocolVersion},
+			},
+		}
+	}
+
+	return map[string]any{
+		"protocolVersion": ProtocolVersion,
+		"info": map[string]any{
+			"name":    AgentName,
+			"title":   "Codjent",
+			"version": AgentVersion,
+		},
+		"capabilities": map[string]any{
+			"session": map[string]any{
+				"prompt": map[string]any{
+					"image":           map[string]any{},
+					"embeddedContext": map[string]any{},
+				},
+				"mcp": map[string]any{
+					"stdio": map[string]any{},
+					"http":  map[string]any{},
+				},
+				"delete":                map[string]any{},
+				"fork":                  map[string]any{},
+				"additionalDirectories": map[string]any{},
+			},
+		},
+	}, nil
+}
+
+func (s *Server) newSession(raw json.RawMessage) (any, *rpcError) {
+	var params newSessionParams
+	if err := decodeParams(raw, &params); err != nil {
+		return nil, err
+	}
+	cwd, rpcErr := validateCwd(params.Cwd)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	additionalDirs, rpcErr := validateAdditionalDirectories(params.AdditionalDirectories)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	if len(params.MCPServers) > 0 {
+		// Per-session MCP injection is a later ACP ticket. Accept the field so
+		// clients can connect, but never log server names, env, or headers.
+		s.logger.Printf("session/new: ignoring %d MCP server(s); per-session MCP is not implemented", len(params.MCPServers))
+	}
+
+	thread, err := s.service.CreateThread(context.Background(), app.CreateThreadInput{
+		Cwd:            cwd,
+		AdditionalDirs: additionalDirs,
+	})
+	if err != nil {
+		return nil, mapAppError(err, "")
+	}
+
+	sess := &session{id: thread.ID, idempotent: make(map[string]string)}
+	s.mu.Lock()
+	s.sessions[thread.ID] = sess
+	s.mu.Unlock()
+
+	return map[string]any{
+		"sessionId":     thread.ID,
+		"configOptions": s.configOptions(thread),
+	}, nil
+}
+
+func (s *Server) setConfigOption(raw json.RawMessage) (any, *rpcError) {
+	var params setConfigOptionParams
+	if err := decodeParams(raw, &params); err != nil {
+		return nil, err
+	}
+	sess, rpcErr := s.session(params.SessionID)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	if params.Type != "id" {
+		return nil, invalidParams("type must be %q for select options", "id")
+	}
+
+	var value string
+	if err := json.Unmarshal(params.Value, &value); err != nil {
+		return nil, invalidParams("value must be a string")
+	}
+
+	thread, err := s.service.GetThread(context.Background(), sess.id)
+	if err != nil {
+		return nil, mapAppError(err, sess.id)
+	}
+
+	input := app.UpdateThreadInput{}
+	switch params.ConfigID {
+	case "model":
+		providerID, modelID, ok := strings.Cut(value, "/")
+		if !ok || providerID == "" || modelID == "" || !s.hasModel(providerID, modelID) {
+			return nil, invalidParams("unknown model option %q", value)
+		}
+		input.Provider = &providerID
+		input.Model = &modelID
+	case "thought_level":
+		level, ok := reasoningLevelValue(value)
+		if !ok {
+			return nil, invalidParams("unknown thought_level %q", value)
+		}
+		input.ReasoningLevel = &level
+	case "collaboration_mode":
+		mode := app.CollaborationMode(value)
+		if !mode.Valid() {
+			return nil, invalidParams("unknown collaboration_mode %q", value)
+		}
+		input.CollaborationMode = &mode
+	default:
+		return nil, invalidParams("unknown configId %q", params.ConfigID)
+	}
+
+	updated, err := s.service.UpdateThread(context.Background(), thread.Thread.ID, input)
+	if err != nil {
+		return nil, mapAppError(err, sess.id)
+	}
+	options := s.configOptions(updated)
+	s.notify("session/update", map[string]any{
+		"sessionId": sess.id,
+		"update": map[string]any{
+			"sessionUpdate": "config_option_update",
+			"configOptions": options,
+		},
+	})
+	return map[string]any{"configOptions": options}, nil
+}
+
+func (s *Server) cancelSession(raw json.RawMessage) (any, *rpcError) {
+	var params cancelParams
+	if err := decodeParams(raw, &params); err != nil {
+		return nil, err
+	}
+	sess, rpcErr := s.session(params.SessionID)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	runID := sess.active()
+	if runID == "" {
+		return map[string]any{}, nil
+	}
+	if err := s.service.CancelRun(runID); err != nil &&
+		!errors.Is(err, app.ErrRunNotFound) && !errors.Is(err, app.ErrRunFinished) {
+		return nil, internalError(err)
+	}
+	return map[string]any{}, nil
+}
+
+func (s *Server) session(id string) (*session, *rpcError) {
+	s.mu.Lock()
+	sess := s.sessions[id]
+	s.mu.Unlock()
+	if sess == nil {
+		return nil, unknownSession(id)
+	}
+	return sess, nil
+}
+
+func (s *Server) hasModel(providerID, modelID string) bool {
+	for _, info := range s.service.Providers() {
+		if info.ID != providerID {
+			continue
+		}
+		for _, model := range info.Models {
+			if model.ID == modelID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func reasoningLevelValue(value string) (llm.ReasoningLevel, bool) {
+	if value == reasoningDefaultValue {
+		return "", true
+	}
+	level := llm.ReasoningLevel(value)
+	switch level {
+	case llm.ReasoningLevelNone, llm.ReasoningLevelMinimal, llm.ReasoningLevelLow,
+		llm.ReasoningLevelMedium, llm.ReasoningLevelHigh:
+		return level, true
+	default:
+		return "", false
+	}
+}
+
+func (sess *session) active() string {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return sess.activeRun
+}
+
+func (sess *session) setActive(runID string) {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	sess.activeRun = runID
+}
+
+func (sess *session) clearActive(runID string) {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if sess.activeRun == runID {
+		sess.activeRun = ""
+	}
+}
+
+func (sess *session) lookupIdempotent(key string) (string, bool) {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	messageID, ok := sess.idempotent[key]
+	return messageID, ok
+}
+
+func (sess *session) rememberIdempotent(key, messageID string) {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	sess.idempotent[key] = messageID
+}
+
+func (s *Server) cancelAll() {
+	s.mu.Lock()
+	sessions := make([]*session, 0, len(s.sessions))
+	for _, sess := range s.sessions {
+		sessions = append(sessions, sess)
+	}
+	s.mu.Unlock()
+	for _, sess := range sessions {
+		if runID := sess.active(); runID != "" {
+			_ = s.service.CancelRun(runID)
+		}
+	}
+}
+
+func decodeParams(raw json.RawMessage, target any) *rpcError {
+	if len(raw) == 0 || string(raw) == "null" {
+		return invalidParams("params are required")
+	}
+	if err := json.Unmarshal(raw, target); err != nil {
+		return invalidParams("invalid params: %v", err)
+	}
+	return nil
+}
+
+func mapAppError(err error, sessionID string) *rpcError {
+	switch {
+	case errors.Is(err, app.ErrThreadNotFound):
+		return unknownSession(sessionID)
+	case errors.Is(err, app.ErrRunNotFound):
+		return &rpcError{Code: codeUnknownSession, Message: err.Error()}
+	case errors.Is(err, app.ErrThreadBusy):
+		return invalidParams("session has an active run")
+	case errors.Is(err, app.ErrInvalidInput),
+		errors.Is(err, provider.ErrUnknownProvider),
+		errors.Is(err, provider.ErrUnknownModel):
+		return invalidParams("%v", err)
+	case errors.Is(err, app.ErrClosed):
+		return &rpcError{Code: codeAuthentication, Message: "codjent is shutting down"}
+	default:
+		return internalError(err)
+	}
+}
+
+func (s *Server) notify(method string, params any) {
+	_ = s.writeMessage(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  method,
+		"params":  params,
+	})
+}
+
+func (s *Server) writeResult(id json.RawMessage, result any) {
+	_ = s.writeMessage(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"result":  result,
+	})
+}
+
+func (s *Server) writeError(id json.RawMessage, rpcErr *rpcError) {
+	if len(id) == 0 {
+		id = json.RawMessage("null")
+	}
+	_ = s.writeMessage(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"error":   rpcErr,
+	})
+}
+
+func (s *Server) writeMessage(value any) error {
+	payload, err := json.Marshal(value)
+	if err != nil {
+		s.logger.Printf("encode message: %v", err)
+		return err
+	}
+	payload = append(payload, '\n')
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err = s.out.Write(payload)
+	return err
+}
