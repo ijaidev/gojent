@@ -385,7 +385,11 @@ tools (`read_file`, `list_files`, `glob_files`, `grep_files`) are annotated
 read-only and idempotent, while `write_file` and `edit_file` are destructive.
 Command tools use `BaseDir` for relative working directories, but commands run
 with the host user's permissions; gate them with a policy or approver before
-giving them to a model.
+giving them to a model. `ManagerConfig.AdditionalDirs` adds more allowed roots
+(also without a `BaseDir`); working directories and symlinks must resolve
+inside one of them. Set `ManagerConfig.Observer` to receive start, copied
+stdout/stderr chunk, and exit events for each managed process without polling;
+observer panics are recovered and do not affect buffered reads or shutdown.
 
 ### MCP servers
 

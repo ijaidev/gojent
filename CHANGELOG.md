@@ -24,6 +24,11 @@ under a new `## [x.y.z] - YYYY-MM-DD` heading.
   literal or regular-expression queries, case-insensitive matching, binary and
   oversized-file skipping, and truncation indicators. `StandardFilesystemTools`
   still returns the original four tools.
+- `exec.ManagerConfig.AdditionalDirs` for symlink-safe working-directory
+  containment across multiple roots, including without a `BaseDir`.
+- `exec.ManagerConfig.Observer` for live managed-process start, stdout/stderr
+  output, and exit events, with copied output chunks and recovered observer
+  panics.
 
 ### Changed
 
