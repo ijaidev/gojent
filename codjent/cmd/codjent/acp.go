@@ -25,12 +25,14 @@ func runACP(args []string) error {
 		return err
 	}
 
-	service, _, err := newService(context.Background(), cfg)
+	service, providerCatalog, err := newService(context.Background(), cfg)
 	if err != nil {
 		return err
 	}
 
-	server, err := acp.New(service, os.Stdin, os.Stdout, acp.WithLogger(log.New(os.Stderr, "acp: ", log.LstdFlags)))
+	server, err := acp.New(service, os.Stdin, os.Stdout,
+		acp.WithLogger(log.New(os.Stderr, "acp: ", log.LstdFlags)),
+		acp.WithProviderCatalog(providerCatalog))
 	if err != nil {
 		return errors.Join(err, closeService(service))
 	}

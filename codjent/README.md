@@ -100,8 +100,14 @@ diagnostic to stderr; stdout carries protocol frames only. The tracer supports
 `initialize`, `session/new` (including `cwd`, `additionalDirectories`, and
 per-session `configOptions`), `session/set_config_option`, `session/prompt`
 (text, PNG/JPEG/WebP images, resources, and resource links), and
-`session/cancel`. Permission gating, plan-mode enforcement, per-session MCP
-servers, and session list/resume/fork/delete are later milestones.
+`session/cancel`. It also advertises `capabilities.providers` and implements
+`providers/list`, `providers/set`, and `providers/disable` against the SQLite
+provider catalog. Provider headers are write-only: they are stored but never
+returned by `providers/list`, notifications, errors, or logs. Disabling keeps a
+provider discoverable with `current: null` while excluding it from new sessions;
+a provider used by an existing thread is reported as required and cannot be
+disabled. Permission gating, plan-mode enforcement, per-session MCP servers,
+and session list/resume/fork/delete are later milestones.
 
 ## Frontend
 
