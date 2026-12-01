@@ -15,11 +15,26 @@ under a new `## [x.y.z] - YYYY-MM-DD` heading.
 
 ### Added
 
+- `fs.Config.AdditionalDirs` gives filesystem tools a primary `BaseDir` plus
+  extra allowed roots. Relative paths still resolve against `BaseDir`, and all
+  access is checked after symlink resolution against every configured root,
+  including when `BaseDir` is empty.
+- `glob_files` and `grep_files` filesystem tools: bounded, standard-library-only
+  file-name and content search with recursive `**` patterns, glob filters,
+  literal or regular-expression queries, case-insensitive matching, binary and
+  oversized-file skipping, and truncation indicators. `StandardFilesystemTools`
+  still returns the original four tools.
 - `exec.ManagerConfig.AdditionalDirs` for symlink-safe working-directory
   containment across multiple roots, including without a `BaseDir`.
 - `exec.ManagerConfig.Observer` for live managed-process start, stdout/stderr
   output, and exit events, with copied output chunks and recovered observer
   panics.
+
+### Changed
+
+- Filesystem tool annotations now match their side effects: `read_file`,
+  `list_files`, `glob_files`, and `grep_files` are read-only and idempotent;
+  `write_file` and `edit_file` are destructive.
 
 ## [0.2.0] - 2026-11-11
 
