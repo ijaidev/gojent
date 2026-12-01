@@ -186,7 +186,15 @@ func TestProviderSetPersistsRoutingAndKeepsHeadersWriteOnly(t *testing.T) {
 	if code := errorCode(t, response); code != codeInvalidParams {
 		t.Fatalf("invalid header error code = %d", code)
 	}
-	assertNoSecret(t, response, "leak-me")
+	rpcErr, _ := response["error"].(map[string]any)
+	message, _ := rpcErr["message"].(string)
+	for _, secret := range []string{"leak\x00me", "leak"} {
+		if strings.Contains(message, secret) {
+			t.Fatalf("error message leaked %q: %s", secret, message)
+		}
+	}
+	assertNoSecret(t, response, "leak\x00me")
+	assertNoSecret(t, response, "leak")
 
 	response, _ = h.call(8, "providers/set", map[string]any{
 		"providerId": "missing",
@@ -198,6 +206,87 @@ func TestProviderSetPersistsRoutingAndKeepsHeadersWriteOnly(t *testing.T) {
 	}
 	if after := cat.Configs(); !reflect.DeepEqual(before, after) {
 		t.Fatalf("invalid set mutated configs:\nbefore %+v\nafter  %+v", before, after)
+	}
+}
+
+func TestProviderSetGoogleAPIKeyIsWriteOnly(t *testing.T) {
+	h, cat, store := newCatalogHarness(t)
+	initializeHarness(t, h)
+	ctx := context.Background()
+
+	response, _ := h.call(2, "providers/set", map[string]any{
+		"providerId": "google",
+		"apiType":    "_google",
+		"baseUrl":    "https://generativelanguage.googleapis.com",
+		"headers": map[string]string{
+			"x-goog-api-key": "google-secret",
+			"X-Route":        "blue",
+		},
+	})
+	resultOf(t, response)
+
+	stored, err := store.GetProviderConfig(ctx, "google")
+	if err != nil {
+		t.Fatalf("GetProviderConfig: %v", err)
+	}
+	if stored.APIKey != "google-secret" {
+		t.Fatalf("stored API key = %q", stored.APIKey)
+	}
+	if len(stored.Headers) != 1 || stored.Headers[0].Name != "X-Route" {
+		t.Fatalf("stored headers = %+v", stored.Headers)
+	}
+
+	listed := listProviders(t, h, 3)
+	assertNoSecret(t, listed, "google-secret")
+	session := sessionResult(t, h, 4, t.TempDir())
+	modelOption := findConfigOption(t, session["configOptions"], "model")
+	options, _ := modelOption["options"].([]any)
+	found := false
+	for _, item := range options {
+		option, _ := item.(map[string]any)
+		if option["value"] == "google/gemini-3.8-flash" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("model options = %v", options)
+	}
+
+	// Case-variant duplicates are ambiguous and must not mutate the key.
+	before := cat.Configs()
+	response, _ = h.call(5, "providers/set", map[string]any{
+		"providerId": "google",
+		"apiType":    "_google",
+		"baseUrl":    "https://generativelanguage.googleapis.com",
+		"headers": map[string]string{
+			"x-goog-api-key": "first-secret",
+			"X-Goog-Api-Key": "second-secret",
+		},
+	})
+	if code := errorCode(t, response); code != codeInvalidParams {
+		t.Fatalf("duplicate key error code = %d", code)
+	}
+	assertNoSecret(t, response, "first-secret")
+	assertNoSecret(t, response, "second-secret")
+	if after := cat.Configs(); !reflect.DeepEqual(before, after) {
+		t.Fatalf("duplicate key mutated configs")
+	}
+
+	response, _ = h.call(6, "providers/set", map[string]any{
+		"providerId": "google",
+		"apiType":    "_google",
+		"baseUrl":    "https://generativelanguage.googleapis.com",
+		"headers":    map[string]string{"X-Goog-Api-Key": "   "},
+	})
+	if code := errorCode(t, response); code != codeInvalidParams {
+		t.Fatalf("empty key error code = %d", code)
+	}
+	stored, err = store.GetProviderConfig(ctx, "google")
+	if err != nil {
+		t.Fatalf("GetProviderConfig after invalid set: %v", err)
+	}
+	if stored.APIKey != "google-secret" {
+		t.Fatalf("invalid set changed API key to %q", stored.APIKey)
 	}
 }
 

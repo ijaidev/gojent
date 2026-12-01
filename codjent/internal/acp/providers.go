@@ -182,9 +182,9 @@ func (s *Server) setProvider(ctx context.Context, raw setProviderParams) (any, *
 
 	input := provider.ConfigInput{
 		BaseURL:  baseURL,
-		Headers:  providerHeaders(raw.Headers),
 		Disabled: boolPointer(false),
 	}
+	headers := raw.Headers
 
 	configs := s.providers.Configs()
 	var stored *provider.Config
@@ -219,6 +219,19 @@ func (s *Server) setProvider(ctx context.Context, raw setProviderParams) (any, *
 		input.DefaultModel = slot.defaultModel
 		input.Models = []provider.ModelInfo{{ID: slot.defaultModel, Name: slot.defaultModel}}
 	}
+
+	// The Google SDK applies x-goog-api-key after request headers, so the
+	// catalog rejects it as a header. Accept it here as the write-only API key
+	// instead of exposing a slot that cannot be authenticated.
+	if input.Format == provider.FormatGoogle {
+		apiKey, remaining, rpcErr := googleAPIKey(headers)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		input.APIKey = apiKey
+		headers = remaining
+	}
+	input.Headers = providerHeaders(headers)
 
 	// Normalize before any write so invalid input cannot partially mutate the
 	// catalog. Normalize checks the URL scheme/host, protocol, and headers.
@@ -276,6 +289,45 @@ func providerHeaders(values map[string]string) []provider.Header {
 		headers = append(headers, provider.Header{Name: name, Value: values[name]})
 	}
 	return headers
+}
+
+const maxGoogleAPIKeyLength = 8192
+
+// googleAPIKey extracts x-goog-api-key from write-only headers. The Google
+// adapter sends the key itself, so leaving it in the header map would be
+// rejected by catalog validation. A missing header returns an empty key and
+// preserves any stored secret; multiple case variants are ambiguous and
+// rejected.
+func googleAPIKey(headers map[string]string) (apiKey string, remaining map[string]string, rpcErr *rpcError) {
+	found := false
+	remaining = make(map[string]string, len(headers))
+	for name, value := range headers {
+		if !strings.EqualFold(name, "X-Goog-Api-Key") {
+			remaining[name] = value
+			continue
+		}
+		if found {
+			return "", nil, invalidParams("multiple x-goog-api-key headers")
+		}
+		found = true
+		apiKey = strings.TrimSpace(value)
+		if apiKey == "" {
+			return "", nil, invalidParams("x-goog-api-key is empty")
+		}
+		if len(apiKey) > maxGoogleAPIKeyLength {
+			return "", nil, invalidParams("x-goog-api-key is too long")
+		}
+		for index := 0; index < len(apiKey); index++ {
+			character := apiKey[index]
+			if (character < 0x20 && character != '\t') || character == 0x7f {
+				return "", nil, invalidParams("x-goog-api-key has an invalid value")
+			}
+		}
+	}
+	if !found {
+		return "", headers, nil
+	}
+	return apiKey, remaining, nil
 }
 
 func providerConfigError(err error) *rpcError {
