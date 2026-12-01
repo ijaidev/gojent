@@ -60,6 +60,7 @@ type run struct {
 	thread   *Thread
 	history  []*Message
 	user     *Message
+	approval ToolApprovalFunc
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -320,6 +321,7 @@ func (s *Service) StartMessageWith(ctx context.Context, threadID string, input S
 	}
 	user := userMessageWithParts(thread.ID, parts, nowUTC())
 	r := newRun(s.ctx, thread, history, user)
+	r.approval = input.Approval
 	s.runs[r.id] = r
 	s.activeByThread[threadID] = r.id
 	s.wg.Add(1)
@@ -747,6 +749,32 @@ func (s *Service) beforeTool(r *run, ctx context.Context, req *agent.ToolRequest
 		Name:      call.Name,
 		Arguments: arguments,
 	})
+
+	if r.approval != nil {
+		decision, err := r.approval(ctx, ToolApprovalRequest{
+			ToolCallID: call.ID,
+			Name:       call.Name,
+			Arguments:  arguments,
+		})
+		if err != nil {
+			return agent.Deny, fmt.Errorf("tool approval: %w", err)
+		}
+		if decision.Allow {
+			return agent.Allow, nil
+		}
+		message := fmt.Sprintf("tool %q denied", call.Name)
+		if decision.Note != "" {
+			message += ": " + decision.Note
+		}
+		r.emit(EventToolResult, ToolResultEvent{
+			Index:   call.Index,
+			ID:      call.ID,
+			Name:    call.Name,
+			Error:   message,
+			Skipped: true,
+		})
+		return agent.Deny, nil
+	}
 
 	if r.thread.AccessMode == AccessFull || !requiresApproval(call.Name) {
 		return agent.Allow, nil

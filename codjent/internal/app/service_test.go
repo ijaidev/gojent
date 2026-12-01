@@ -1966,3 +1966,77 @@ func TestListThreadsFilteredNormalizesWorkspace(t *testing.T) {
 		t.Fatalf("other page = %+v, want empty", page.Threads)
 	}
 }
+
+func TestToolApprovalHookReplacesAccessMode(t *testing.T) {
+	for _, testCase := range []struct {
+		name  string
+		allow bool
+	}{
+		{name: "allowed", allow: true},
+		{name: "denied", allow: false},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			svc, _, _, workspace := newTestService(t, AccessFull,
+				scriptedStep{
+					toolCalls: []llm.ToolCall{{
+						CallID: "call_1",
+						Name:   "execute_command",
+						Input:  json.RawMessage(`{"command":"touch hook-marker"}`),
+					}},
+				},
+				scriptedStep{text: "The command finished."},
+			)
+
+			thread, err := svc.CreateThread(context.Background(), CreateThreadInput{})
+			if err != nil {
+				t.Fatalf("CreateThread: %v", err)
+			}
+			var requests []ToolApprovalRequest
+			run, err := svc.StartMessageWith(context.Background(), thread.ID, StartMessageInput{
+				Content: "run the command",
+				Approval: func(_ context.Context, req ToolApprovalRequest) (ToolApprovalDecision, error) {
+					requests = append(requests, req)
+					if testCase.allow {
+						return ToolApprovalDecision{Allow: true}, nil
+					}
+					return ToolApprovalDecision{Allow: false, Note: "transport said no"}, nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("StartMessageWith: %v", err)
+			}
+
+			reader := subscribe(t, svc, run.ID)
+			defer reader.cancel()
+			events := reader.drain(t)
+			for _, event := range events {
+				if event.Type == EventApprovalRequired {
+					t.Fatalf("approval hook still used the built-in approval channel: %+v", event)
+				}
+			}
+			if len(requests) != 1 || requests[0].Name != "execute_command" ||
+				requests[0].ToolCallID != "call_1" || !strings.Contains(requests[0].Arguments, "hook-marker") {
+				t.Fatalf("approval hook requests = %+v", requests)
+			}
+			result := assertEvent(t, events, EventToolResult).Data.(ToolResultEvent)
+			assertEvent(t, events, EventRunCompleted)
+
+			_, statErr := os.Stat(filepath.Join(workspace, "hook-marker"))
+			if testCase.allow {
+				if statErr != nil {
+					t.Fatalf("allowed command did not run: %v", statErr)
+				}
+				if result.Skipped || result.Error != "" {
+					t.Fatalf("allowed tool result = %+v", result)
+				}
+			} else {
+				if !os.IsNotExist(statErr) {
+					t.Fatalf("denied command ran: %v", statErr)
+				}
+				if !result.Skipped || !strings.Contains(result.Error, "transport said no") {
+					t.Fatalf("denied tool result = %+v", result)
+				}
+			}
+		})
+	}
+}

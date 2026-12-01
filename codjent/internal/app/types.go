@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -424,11 +425,31 @@ type CreateThreadInput struct {
 	CollaborationMode CollaborationMode  `json:"collaboration_mode,omitempty"`
 }
 
+// ToolApprovalRequest describes one tool call an approval policy must decide.
+type ToolApprovalRequest struct {
+	ToolCallID string `json:"tool_call_id"`
+	Name       string `json:"name"`
+	Arguments  string `json:"arguments"`
+}
+
+// ToolApprovalDecision is an approval policy's verdict for one tool call.
+type ToolApprovalDecision struct {
+	Allow bool   `json:"allow"`
+	Note  string `json:"note,omitempty"`
+}
+
+// ToolApprovalFunc gates tool calls for one run. A non-nil function replaces
+// the thread access mode for that run, so a transport can enforce its own
+// approval policy without changing Web UI ask mode.
+type ToolApprovalFunc func(ctx context.Context, req ToolApprovalRequest) (ToolApprovalDecision, error)
+
 // StartMessageInput is the request body for starting a user message. Content
 // may be empty when at least one attachment is present.
 type StartMessageInput struct {
 	Content     string            `json:"content"`
 	Attachments []AttachmentInput `json:"attachments,omitempty"`
+	// Approval overrides access-mode gating for this run when set.
+	Approval ToolApprovalFunc `json:"-"`
 }
 
 // UpdateThreadInput is a partial thread update.
