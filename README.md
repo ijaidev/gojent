@@ -375,14 +375,21 @@ opaque handles, not raw PIDs. The manager must be closed to stop any processes
 that are still running. `StandardExecTools` remains the single foreground-only
 tool for callers that do not need the managed tool set.
 
-Filesystem tools are sandboxed to `BaseDir` when one is set. Command tools use
-`BaseDir` for relative working directories, but commands run with the host
-user's permissions; gate them with a policy or approver before giving them to a
-model. `ManagerConfig.AdditionalDirs` adds more allowed roots (also without a
-`BaseDir`); working directories and symlinks must resolve inside one of them.
-Set `ManagerConfig.Observer` to receive start, copied stdout/stderr chunk, and
-exit events for each managed process without polling; observer panics are
-recovered and do not affect buffered reads or shutdown.
+Filesystem tools are sandboxed to `BaseDir` plus any `AdditionalDirs` when
+configured. Relative paths resolve against `BaseDir`, and every access is
+checked after symlink resolution against all configured roots, so a symlinked
+path cannot escape them. `fs.NewGlobFilesTool` and `fs.NewGrepFilesTool` add
+bounded, standard-library-only file-name and content search;
+`StandardFilesystemTools` still returns the original four tools. Inspection
+tools (`read_file`, `list_files`, `glob_files`, `grep_files`) are annotated
+read-only and idempotent, while `write_file` and `edit_file` are destructive.
+Command tools use `BaseDir` for relative working directories, but commands run
+with the host user's permissions; gate them with a policy or approver before
+giving them to a model. `ManagerConfig.AdditionalDirs` adds more allowed roots
+(also without a `BaseDir`); working directories and symlinks must resolve
+inside one of them. Set `ManagerConfig.Observer` to receive start, copied
+stdout/stderr chunk, and exit events for each managed process without polling;
+observer panics are recovered and do not affect buffered reads or shutdown.
 
 ### MCP servers
 

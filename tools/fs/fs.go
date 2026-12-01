@@ -9,14 +9,20 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/ijaidev/gojent/core/tool"
 )
 
-// Config configures filesystem tools, optionally sandboxing operations to BaseDir.
+// Config configures filesystem tools, optionally sandboxing operations to
+// BaseDir and any AdditionalDirs.
 type Config struct {
+	// BaseDir is the primary root. Relative input paths resolve against it.
 	BaseDir string
+	// AdditionalDirs are extra roots allowed alongside BaseDir. Relative
+	// allowed paths resolve against the process working directory.
+	AdditionalDirs []string
 }
 
 // maxScanLineBytes caps a single line read by read_file. bufio.Scanner's 64KB
@@ -24,55 +30,200 @@ type Config struct {
 // raise the limit while keeping a bound on memory use.
 const maxScanLineBytes = 10 * 1024 * 1024
 
-func resolvePath(baseDir, path string) (string, error) {
-	cleanPath := filepath.Clean(path)
-	if baseDir == "" {
-		return cleanPath, nil
+// maxSymlinkDepth matches the kernel limit for symlink traversal.
+const maxSymlinkDepth = 40
+
+// validateConfig rejects containment roots that cannot be trusted. An empty
+// BaseDir means "no primary root", but blank entries inside AdditionalDirs
+// would otherwise be dropped and could silently disable containment.
+func validateConfig(cfg Config) error {
+	if cfg.BaseDir != "" && strings.TrimSpace(cfg.BaseDir) == "" {
+		return errors.New("fs: base directory cannot be blank")
 	}
-	cleanBase := filepath.Clean(baseDir)
-	if !filepath.IsAbs(cleanPath) {
-		cleanPath = filepath.Join(cleanBase, cleanPath)
+	for i, dir := range cfg.AdditionalDirs {
+		if strings.TrimSpace(dir) == "" {
+			return fmt.Errorf("fs: additional directory %d cannot be blank", i)
+		}
+	}
+	return nil
+}
+
+// captureConfig validates and copies the caller's configuration. AdditionalDirs
+// is cloned so later caller mutations cannot widen the sandbox.
+func captureConfig(cfg ...Config) (Config, error) {
+	var config Config
+	if len(cfg) > 0 {
+		config = cfg[0]
+	}
+	if err := validateConfig(config); err != nil {
+		return Config{}, err
+	}
+	config.AdditionalDirs = slices.Clone(config.AdditionalDirs)
+	return config, nil
+}
+
+// configuredRoots returns the cleaned absolute roots in containment order.
+// Duplicate entries are dropped.
+func configuredRoots(cfg Config) ([]string, error) {
+	if err := validateConfig(cfg); err != nil {
+		return nil, err
 	}
 
-	// Compare fully resolved paths so a symlink inside the base cannot smuggle
-	// reads and writes outside it. Components that do not exist yet are
-	// allowed because write_file creates them.
-	resolvedBase, err := evalSymlinksAllowMissing(cleanBase)
-	if err != nil {
-		return "", fmt.Errorf("fs: cannot resolve base directory %q: %w", baseDir, err)
+	dirs := make([]string, 0, 1+len(cfg.AdditionalDirs))
+	if cfg.BaseDir != "" {
+		dirs = append(dirs, cfg.BaseDir)
 	}
+	dirs = append(dirs, cfg.AdditionalDirs...)
+
+	roots := make([]string, 0, len(dirs))
+	seen := make(map[string]struct{}, len(dirs))
+	for _, dir := range dirs {
+		abs, err := filepath.Abs(filepath.Clean(dir))
+		if err != nil {
+			return nil, fmt.Errorf("fs: cannot resolve directory %q: %w", dir, err)
+		}
+		if _, ok := seen[abs]; ok {
+			continue
+		}
+		seen[abs] = struct{}{}
+		roots = append(roots, abs)
+	}
+	return roots, nil
+}
+
+// baseRoot returns the cleaned absolute BaseDir, or "" when none is set.
+func baseRoot(cfg Config) (string, error) {
+	if cfg.BaseDir == "" {
+		return "", nil
+	}
+	abs, err := filepath.Abs(filepath.Clean(cfg.BaseDir))
+	if err != nil {
+		return "", fmt.Errorf("fs: cannot resolve base directory %q: %w", cfg.BaseDir, err)
+	}
+	return abs, nil
+}
+
+// resolvePath resolves path against BaseDir and enforces containment within
+// BaseDir or AdditionalDirs when either is configured. With no roots
+// configured it preserves the historical unsandboxed behavior.
+func resolvePath(cfg Config, path string) (string, error) {
+	cleanPath := filepath.Clean(path)
+	roots, err := configuredRoots(cfg)
+	if err != nil {
+		return "", err
+	}
+	if len(roots) == 0 {
+		return cleanPath, nil
+	}
+
+	if !filepath.IsAbs(cleanPath) {
+		if cfg.BaseDir != "" {
+			base, err := baseRoot(cfg)
+			if err != nil {
+				return "", err
+			}
+			cleanPath = filepath.Join(base, cleanPath)
+		} else {
+			abs, err := filepath.Abs(cleanPath)
+			if err != nil {
+				return "", fmt.Errorf("fs: cannot resolve path %q: %w", path, err)
+			}
+			cleanPath = abs
+		}
+	}
+
+	// Compare fully resolved paths so a symlink inside an allowed root cannot
+	// smuggle reads and writes outside it. Components that do not exist yet are
+	// allowed because write_file creates them.
 	resolvedPath, err := evalSymlinksAllowMissing(cleanPath)
 	if err != nil {
 		return "", fmt.Errorf("fs: cannot resolve path %q: %w", path, err)
 	}
-
-	rel, err := filepath.Rel(resolvedBase, resolvedPath)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("fs: path %q escapes base directory %q", path, baseDir)
+	var rootErrs []error
+	for _, root := range roots {
+		resolvedRoot, err := evalSymlinksAllowMissing(root)
+		if err != nil {
+			// An unreadable root must not hide a later accessible root, but it
+			// is still reported if no root contains the path.
+			rootErrs = append(rootErrs, fmt.Errorf("fs: cannot resolve directory %q: %w", root, err))
+			continue
+		}
+		if isWithin(resolvedRoot, resolvedPath) {
+			return cleanPath, nil
+		}
 	}
-	return cleanPath, nil
+	if len(rootErrs) > 0 {
+		return "", errors.Join(rootErrs...)
+	}
+	return "", fmt.Errorf("fs: path %q escapes the allowed directories", path)
 }
 
-// evalSymlinksAllowMissing resolves symlinks for the deepest existing ancestor
-// of path and re-attaches the components that do not exist yet.
-func evalSymlinksAllowMissing(path string) (string, error) {
-	current := path
-	remainder := ""
-	for {
-		resolved, err := filepath.EvalSymlinks(current)
-		if err == nil {
-			return filepath.Join(resolved, remainder), nil
-		}
-		if !errors.Is(err, fs.ErrNotExist) {
-			return "", err
-		}
-		parent := filepath.Dir(current)
-		if parent == current {
-			return "", err
-		}
-		remainder = filepath.Join(filepath.Base(current), remainder)
-		current = parent
+// isWithin reports whether path is root itself or lies beneath it. Both paths
+// must already be cleaned and resolved to the same form.
+func isWithin(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return false
 	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+// evalSymlinksAllowMissing resolves every existing component of path, follows
+// symlinks whose targets do not exist yet, and re-attaches missing components.
+// Resolving dangling symlinks matters for writes: the kernel follows them when
+// creating the target, so containment must check where the write will land.
+func evalSymlinksAllowMissing(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+
+	volume := filepath.VolumeName(abs)
+	resolved := volume + string(filepath.Separator)
+	remaining := strings.Split(abs[len(volume):], string(filepath.Separator))
+	links := 0
+	for len(remaining) > 0 {
+		component := remaining[0]
+		remaining = remaining[1:]
+		switch component {
+		case "", ".":
+			continue
+		case "..":
+			resolved = filepath.Dir(resolved)
+			continue
+		}
+
+		next := filepath.Join(resolved, component)
+		info, err := os.Lstat(next)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				// Nothing below a missing component can exist, so re-attach the
+				// rest without further probing.
+				return filepath.Join(append([]string{next}, remaining...)...), nil
+			}
+			return "", err
+		}
+		if info.Mode()&fs.ModeSymlink == 0 {
+			resolved = next
+			continue
+		}
+
+		links++
+		if links > maxSymlinkDepth {
+			return "", fmt.Errorf("too many levels of symbolic links resolving %q", path)
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			return "", err
+		}
+		if filepath.IsAbs(target) {
+			targetVolume := filepath.VolumeName(target)
+			resolved = targetVolume + string(filepath.Separator)
+			target = target[len(targetVolume):]
+		}
+		remaining = append(strings.Split(target, string(filepath.Separator)), remaining...)
+	}
+	return resolved, nil
 }
 
 // ReadFileInput defines the parameters for reading a file.
@@ -91,16 +242,20 @@ type ReadFileOutput struct {
 
 // NewReadFileTool creates a Tool for reading file contents with optional line range filtering.
 func NewReadFileTool(cfg ...Config) (tool.Tool, error) {
-	var baseDir string
-	if len(cfg) > 0 {
-		baseDir = cfg[0].BaseDir
+	config, err := captureConfig(cfg...)
+	if err != nil {
+		return nil, err
 	}
 
 	return tool.New(tool.Config[ReadFileInput, ReadFileOutput]{
 		ID:          "read_file",
 		Description: "Read content from a file, optionally specifying start and end line numbers.",
+		Annotations: tool.Annotations{
+			ReadOnly:   true,
+			Idempotent: true,
+		},
 		Execute: func(_ context.Context, in ReadFileInput) (ReadFileOutput, error) {
-			target, err := resolvePath(baseDir, in.Path)
+			target, err := resolvePath(config, in.Path)
 			if err != nil {
 				return ReadFileOutput{}, err
 			}
@@ -157,16 +312,19 @@ type WriteFileOutput struct {
 
 // NewWriteFileTool creates a Tool for creating or overwriting a file.
 func NewWriteFileTool(cfg ...Config) (tool.Tool, error) {
-	var baseDir string
-	if len(cfg) > 0 {
-		baseDir = cfg[0].BaseDir
+	config, err := captureConfig(cfg...)
+	if err != nil {
+		return nil, err
 	}
 
 	return tool.New(tool.Config[WriteFileInput, WriteFileOutput]{
 		ID:          "write_file",
 		Description: "Create or overwrite a file with the specified content, automatically creating parent directories.",
+		Annotations: tool.Annotations{
+			Destructive: true,
+		},
 		Execute: func(_ context.Context, in WriteFileInput) (WriteFileOutput, error) {
-			target, err := resolvePath(baseDir, in.Path)
+			target, err := resolvePath(config, in.Path)
 			if err != nil {
 				return WriteFileOutput{}, err
 			}
@@ -206,16 +364,19 @@ type EditFileOutput struct {
 
 // NewEditFileTool creates a Tool for finding and replacing strings within a file.
 func NewEditFileTool(cfg ...Config) (tool.Tool, error) {
-	var baseDir string
-	if len(cfg) > 0 {
-		baseDir = cfg[0].BaseDir
+	config, err := captureConfig(cfg...)
+	if err != nil {
+		return nil, err
 	}
 
 	return tool.New(tool.Config[EditFileInput, EditFileOutput]{
 		ID:          "edit_file",
 		Description: "Edit an existing file by replacing occurrences of old_string with new_string.",
+		Annotations: tool.Annotations{
+			Destructive: true,
+		},
 		Execute: func(_ context.Context, in EditFileInput) (EditFileOutput, error) {
-			target, err := resolvePath(baseDir, in.Path)
+			target, err := resolvePath(config, in.Path)
 			if err != nil {
 				return EditFileOutput{}, err
 			}
@@ -268,20 +429,24 @@ type ListFilesOutput struct {
 
 // NewListFilesTool creates a Tool for inspecting files and folders.
 func NewListFilesTool(cfg ...Config) (tool.Tool, error) {
-	var baseDir string
-	if len(cfg) > 0 {
-		baseDir = cfg[0].BaseDir
+	config, err := captureConfig(cfg...)
+	if err != nil {
+		return nil, err
 	}
 
 	return tool.New(tool.Config[ListFilesInput, ListFilesOutput]{
 		ID:          "list_files",
 		Description: "List files and directories at a path, optionally with recursion.",
+		Annotations: tool.Annotations{
+			ReadOnly:   true,
+			Idempotent: true,
+		},
 		Execute: func(_ context.Context, in ListFilesInput) (ListFilesOutput, error) {
 			path := in.Path
 			if path == "" {
 				path = "."
 			}
-			target, err := resolvePath(baseDir, path)
+			target, err := resolvePath(config, path)
 			if err != nil {
 				return ListFilesOutput{}, err
 			}
