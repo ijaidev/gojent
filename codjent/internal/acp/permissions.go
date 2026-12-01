@@ -1,0 +1,153 @@
+package acp
+
+import (
+	"context"
+	"encoding/json"
+	"sync"
+
+	"github.com/ijaidev/gojent/codjent/internal/app"
+)
+
+// ACP permission option identifiers. The server always offers all four so a
+// client can render per-call and per-session choices.
+const (
+	permissionAllowOnce    = "allow_once"
+	permissionAllowAlways  = "allow_always"
+	permissionRejectOnce   = "reject_once"
+	permissionRejectAlways = "reject_always"
+)
+
+// Session memory values for allow_always and reject_always.
+const (
+	permissionMemoryAllow  = "allow"
+	permissionMemoryReject = "reject"
+)
+
+type permissionOption struct {
+	OptionID string `json:"optionId"`
+	Name     string `json:"name"`
+	Kind     string `json:"kind"`
+}
+
+type permissionOutcome struct {
+	Outcome  string `json:"outcome"`
+	OptionID string `json:"optionId"`
+}
+
+type permissionResponse struct {
+	Outcome permissionOutcome `json:"outcome"`
+}
+
+func permissionOptions() []permissionOption {
+	return []permissionOption{
+		{OptionID: permissionAllowOnce, Name: "Allow once", Kind: permissionAllowOnce},
+		{OptionID: permissionAllowAlways, Name: "Always allow in this session", Kind: permissionAllowAlways},
+		{OptionID: permissionRejectOnce, Name: "Reject", Kind: permissionRejectOnce},
+		{OptionID: permissionRejectAlways, Name: "Always reject in this session", Kind: permissionRejectAlways},
+	}
+}
+
+// runPermissions carries the metadata captured for tool calls in one prompt.
+// The run goroutine records calls while the stream goroutine takes completions.
+type runPermissions struct {
+	mu      sync.Mutex
+	records map[string]*toolCallRecord
+}
+
+func newRunPermissions() *runPermissions {
+	return &runPermissions{records: make(map[string]*toolCallRecord)}
+}
+
+func (p *runPermissions) record(id string, record *toolCallRecord) {
+	if p == nil || id == "" || record == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.records[id] = record
+}
+
+// take returns and forgets the record for a completed call.
+func (p *runPermissions) take(id string) *toolCallRecord {
+	if p == nil || id == "" {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	record := p.records[id]
+	delete(p.records, id)
+	return record
+}
+
+// approveTool resolves one ACP tool call: read/search tools pass silently,
+// remembered session decisions apply immediately, and everything else asks the
+// client through session/request_permission. A canceled or failed request is a
+// denial, never a failed turn.
+func (s *Server) approveTool(ctx context.Context, sess *session, permissions *runPermissions, req app.ToolApprovalRequest) (app.ToolApprovalDecision, error) {
+	snapshot := sess.snapshotFile(req.Name, req.Arguments)
+	permissions.record(req.ToolCallID, &toolCallRecord{
+		title:     toolTitle(req.Name, req.Arguments),
+		kind:      toolKind(req.Name),
+		locations: sess.toolLocations(req.Name, req.Arguments, snapshot),
+		file:      snapshot,
+		newText:   snapshottedText(snapshot, req.Name, toolArguments(req.Arguments)),
+	})
+
+	if !toolNeedsPermission(req.Name) {
+		return app.ToolApprovalDecision{Allow: true}, nil
+	}
+	switch sess.permissionFor(req.Name) {
+	case permissionMemoryAllow:
+		return app.ToolApprovalDecision{Allow: true}, nil
+	case permissionMemoryReject:
+		return app.ToolApprovalDecision{Allow: false, Note: "rejected for this session"}, nil
+	}
+
+	result, rpcErr := s.request(ctx, "session/request_permission", map[string]any{
+		"sessionId": sess.id,
+		"toolCall":  sess.toolCallFields(req.ToolCallID, req.Name, req.Arguments, "pending", snapshot),
+		"options":   permissionOptions(),
+	})
+	if rpcErr != nil {
+		return app.ToolApprovalDecision{Allow: false, Note: "permission request did not complete"}, nil //nolint:nilerr // an unanswered request fails closed
+	}
+
+	var response permissionResponse
+	if err := json.Unmarshal(result, &response); err != nil {
+		return app.ToolApprovalDecision{Allow: false, Note: "permission response was invalid"}, nil //nolint:nilerr // malformed responses fail closed
+	}
+	switch response.Outcome.Outcome {
+	case "selected":
+		switch response.Outcome.OptionID {
+		case permissionAllowOnce:
+			return app.ToolApprovalDecision{Allow: true}, nil
+		case permissionAllowAlways:
+			sess.rememberPermission(req.Name, permissionMemoryAllow)
+			return app.ToolApprovalDecision{Allow: true}, nil
+		case permissionRejectAlways:
+			sess.rememberPermission(req.Name, permissionMemoryReject)
+			return app.ToolApprovalDecision{Allow: false, Note: "rejected for this session"}, nil
+		case permissionRejectOnce:
+			return app.ToolApprovalDecision{Allow: false, Note: "rejected"}, nil
+		default:
+			return app.ToolApprovalDecision{Allow: false, Note: "unknown permission option"}, nil
+		}
+	case "cancelled": //nolint:misspell // ACP defines the British spelling.
+		return app.ToolApprovalDecision{Allow: false, Note: "permission request was denied by the client"}, nil
+	default:
+		return app.ToolApprovalDecision{Allow: false, Note: "permission request returned no outcome"}, nil
+	}
+}
+
+// permissionFor returns the remembered session decision for a tool, if any.
+func (sess *session) permissionFor(tool string) string {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return sess.permissions[tool]
+}
+
+func (sess *session) rememberPermission(tool, decision string) {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	sess.permissions[tool] = decision
+}

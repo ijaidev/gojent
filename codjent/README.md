@@ -106,8 +106,16 @@ provider catalog. Provider headers are write-only: they are stored but never
 returned by `providers/list`, notifications, errors, or logs. Disabling keeps a
 provider discoverable with `current: null` while excluding it from new sessions;
 a provider used by an existing thread is reported as required and cannot be
-disabled. Permission gating, plan-mode enforcement, per-session MCP servers,
-and session list/resume/fork/delete are later milestones.
+disabled.
+
+In ACP sessions every mutating tool (`write_file`, `edit_file`,
+`execute_command`, `kill_process`, and non-read-only external tools) asks
+`session/request_permission` with `allow_once`, `allow_always`, `reject_once`,
+and `reject_always`; the always choices are remembered for that session only.
+`tool_call` and `tool_call_update` updates report the ACP `kind`, descriptive
+titles, affected `locations`, and inline `diff` blocks for file writes and
+edits. Plan-mode enforcement, per-session MCP servers, and session
+list/resume/fork/delete are later milestones.
 
 ## Frontend
 
