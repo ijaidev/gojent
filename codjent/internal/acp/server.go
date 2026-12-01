@@ -15,6 +15,8 @@ import (
 	"io"
 	"log"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -37,14 +39,22 @@ type Server struct {
 
 	mu       sync.Mutex
 	sessions map[string]*session
+
+	requestMu     sync.Mutex
+	nextRequestID int64
+	requests      map[string]chan rpcResponse
 }
 
 type session struct {
-	id string
+	id            string
+	cwd           string
+	roots         []string
+	resolvedRoots []string
 
-	mu         sync.Mutex
-	activeRun  string
-	idempotent map[string]string
+	mu          sync.Mutex
+	activeRun   string
+	idempotent  map[string]string
+	permissions map[string]string
 }
 
 // Option configures a Server.
@@ -75,6 +85,7 @@ func New(service *app.Service, in io.Reader, out io.Writer, options ...Option) (
 		logger:          log.New(io.Discard, "", 0),
 		maxMessageBytes: defaultMaxMessageBytes,
 		sessions:        make(map[string]*session),
+		requests:        make(map[string]chan rpcResponse),
 	}
 	for _, option := range options {
 		option(s)
@@ -118,6 +129,10 @@ func (s *Server) handle(ctx context.Context, line []byte) {
 		return
 	}
 	if strings.TrimSpace(request.Method) == "" {
+		if request.hasID() && (len(request.Result) > 0 || request.Error != nil) {
+			s.handleResponse(request)
+			return
+		}
 		s.writeError(request.ID, &rpcError{Code: codeInvalidRequest, Message: "method is required"})
 		return
 	}
@@ -227,7 +242,15 @@ func (s *Server) newSession(raw json.RawMessage) (any, *rpcError) {
 		return nil, mapAppError(err, "")
 	}
 
-	sess := &session{id: thread.ID, idempotent: make(map[string]string)}
+	roots := sessionRoots(thread.Cwd, thread.AdditionalDirs)
+	sess := &session{
+		id:            thread.ID,
+		cwd:           thread.Cwd,
+		roots:         roots,
+		resolvedRoots: resolveSessionRoots(roots),
+		idempotent:    make(map[string]string),
+		permissions:   make(map[string]string),
+	}
 	s.mu.Lock()
 	s.sessions[thread.ID] = sess
 	s.mu.Unlock()
@@ -441,6 +464,106 @@ func (s *Server) notify(method string, params any) {
 		"method":  method,
 		"params":  params,
 	})
+}
+
+// rpcResponse is a client response to a request this server sent.
+type rpcResponse struct {
+	Result json.RawMessage
+	Error  *rpcError
+}
+
+// request sends a JSON-RPC request to the client and waits for its response.
+// The response is routed by handleResponse on the read loop, so a request can
+// wait while the loop keeps serving other methods.
+func (s *Server) request(ctx context.Context, method string, params any) (json.RawMessage, *rpcError) {
+	s.requestMu.Lock()
+	s.nextRequestID++
+	id := s.nextRequestID
+	key := strconv.FormatInt(id, 10)
+	responses := make(chan rpcResponse, 1)
+	s.requests[key] = responses
+	s.requestMu.Unlock()
+
+	payload, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"method":  method,
+		"params":  params,
+	})
+	if err != nil {
+		s.dropRequest(key)
+		return nil, internalError(err)
+	}
+	payload = append(payload, '\n')
+	s.writeMu.Lock()
+	_, writeErr := s.out.Write(payload)
+	s.writeMu.Unlock()
+	if writeErr != nil {
+		s.dropRequest(key)
+		return nil, internalError(writeErr)
+	}
+
+	select {
+	case response := <-responses:
+		if response.Error != nil {
+			return nil, response.Error
+		}
+		return response.Result, nil
+	case <-ctx.Done():
+		if s.dropRequest(key) {
+			// Tell the client the request will not be awaited any more.
+			s.notify("$/cancel_request", map[string]any{"requestId": id})
+		}
+		return nil, &rpcError{Code: codeRequestCancelled, Message: "request canceled"}
+	}
+}
+
+func (s *Server) handleResponse(message rpcRequest) {
+	key := string(bytes.TrimSpace(message.ID))
+	s.requestMu.Lock()
+	responses := s.requests[key]
+	delete(s.requests, key)
+	s.requestMu.Unlock()
+	if responses == nil {
+		s.logger.Printf("unexpected response id %s", key)
+		return
+	}
+	responses <- rpcResponse{Result: message.Result, Error: message.Error}
+}
+
+// dropRequest removes a pending request and reports whether it was still
+// waiting for a response.
+func (s *Server) dropRequest(key string) bool {
+	s.requestMu.Lock()
+	defer s.requestMu.Unlock()
+	if _, ok := s.requests[key]; !ok {
+		return false
+	}
+	delete(s.requests, key)
+	return true
+}
+
+// sessionRoots is the session's root set in the form the client supplied so
+// tool locations keep matching the client's own paths.
+func sessionRoots(cwd string, additional []string) []string {
+	roots := make([]string, 0, len(additional)+1)
+	roots = append(roots, filepath.Clean(cwd))
+	for _, root := range additional {
+		roots = append(roots, filepath.Clean(root))
+	}
+	return roots
+}
+
+// resolveSessionRoots resolves symlinked roots for containment checks.
+func resolveSessionRoots(roots []string) []string {
+	resolved := make([]string, 0, len(roots))
+	for _, root := range roots {
+		if value, err := filepath.EvalSymlinks(root); err == nil {
+			root = value
+		}
+		resolved = append(resolved, filepath.Clean(root))
+	}
+	return resolved
 }
 
 func (s *Server) writeResult(id json.RawMessage, result any) {

@@ -100,8 +100,14 @@ diagnostic to stderr; stdout carries protocol frames only. The tracer supports
 `initialize`, `session/new` (including `cwd`, `additionalDirectories`, and
 per-session `configOptions`), `session/set_config_option`, `session/prompt`
 (text, PNG/JPEG/WebP images, resources, and resource links), and
-`session/cancel`. Permission gating, plan-mode enforcement, per-session MCP
-servers, and session list/resume/fork/delete are later milestones.
+`session/cancel`. In ACP sessions every mutating tool (`write_file`,
+`edit_file`, `execute_command`, `kill_process`, and non-read-only external
+tools) asks `session/request_permission` with `allow_once`, `allow_always`,
+`reject_once`, and `reject_always`; the always choices are remembered for that
+session only. `tool_call` and `tool_call_update` updates report the ACP `kind`,
+descriptive titles, affected `locations`, and inline `diff` blocks for file
+writes and edits. Plan-mode enforcement, per-session MCP servers, and session
+list/resume/fork/delete are later milestones.
 
 ## Frontend
 
