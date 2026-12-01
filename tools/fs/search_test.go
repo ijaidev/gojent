@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	iofs "io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -190,8 +191,18 @@ func TestFSTools_AdditionalDirsContainment(t *testing.T) {
 	}
 
 	listTool := newListTool(t, cfg)
-	if _, err := executeTool(t, listTool, fs.ListFilesInput{Path: extraDir}); err != nil {
-		t.Errorf("list_files in an additional directory failed: %v", err)
+	listResult, err := executeTool(t, listTool, fs.ListFilesInput{Path: extraDir})
+	if err != nil {
+		t.Fatalf("list_files in an additional directory failed: %v", err)
+	}
+	listOutput, ok := listResult.Data.(fs.ListFilesOutput)
+	if !ok {
+		t.Fatalf("list_files returned %T, want fs.ListFilesOutput", listResult.Data)
+	}
+	if !slices.ContainsFunc(listOutput.Files, func(entry fs.FileEntry) bool {
+		return entry.Path == "extra.txt"
+	}) {
+		t.Errorf("list_files in additional directory missing extra.txt: %+v", listOutput.Files)
 	}
 }
 
@@ -289,6 +300,9 @@ func TestGlobFiles(t *testing.T) {
 	if len(bounded.Matches) != 1 || !bounded.Truncated {
 		t.Errorf("bounded matches/truncated = %v/%v, want 1/true", bounded.Matches, bounded.Truncated)
 	}
+	if !slices.Equal(bounded.Matches, []string{"a.txt"}) {
+		t.Errorf("bounded match = %v, want [a.txt]", bounded.Matches)
+	}
 
 	byName := globResults(t, globTool, fs.GlobFilesInput{Pattern: "*.go"})
 	wantByName := []string{filepath.Join("sub", "deep", "c.go")}
@@ -312,6 +326,9 @@ func TestGlobFiles(t *testing.T) {
 		Path:    filepath.Join(outsideDir, "secret.txt"),
 	}); err == nil {
 		t.Error("expected glob_files with an escaping start path to fail")
+	}
+	if _, err := executeTool(t, globTool, fs.GlobFilesInput{Pattern: "[z-a]"}); !errors.Is(err, tool.ErrInvalidInput) {
+		t.Errorf("descending glob range error = %v, want tool.ErrInvalidInput", err)
 	}
 
 	duplicateRoot := newGlobTool(t, fs.Config{BaseDir: baseDir, AdditionalDirs: []string{baseDir}})
@@ -405,8 +422,9 @@ func TestGrepFiles(t *testing.T) {
 	}
 
 	bounded := grepResults(t, grepTool, fs.GrepFilesInput{Query: "needle", MaxResults: 1})
-	if len(bounded.Matches) != 1 || !bounded.Truncated {
-		t.Errorf("bounded matches/truncated = %+v/%v, want 1/true", bounded.Matches, bounded.Truncated)
+	wantBounded := []fs.GrepMatch{{Path: "a.txt", Line: 2, Text: "needle here"}}
+	if !slices.Equal(bounded.Matches, wantBounded) || !bounded.Truncated {
+		t.Errorf("bounded matches/truncated = %+v/%v, want %+v/true", bounded.Matches, bounded.Truncated, wantBounded)
 	}
 	exact := grepResults(t, grepTool, fs.GrepFilesInput{Query: "H.llo w[a-z]+d", Regex: true, MaxResults: 1})
 	if len(exact.Matches) != 1 || exact.Truncated {
@@ -421,5 +439,134 @@ func TestGrepFiles(t *testing.T) {
 	}
 	if _, err := executeTool(t, grepTool, fs.GrepFilesInput{Query: "needle", Glob: "["}); !errors.Is(err, tool.ErrInvalidInput) {
 		t.Errorf("invalid glob error = %v, want tool.ErrInvalidInput", err)
+	}
+	if _, err := executeTool(t, grepTool, fs.GrepFilesInput{Query: "needle", Glob: "[z-a]"}); !errors.Is(err, tool.ErrInvalidInput) {
+		t.Errorf("descending glob range error = %v, want tool.ErrInvalidInput", err)
+	}
+	for _, regex := range []bool{false, true} {
+		if _, err := executeTool(t, grepTool, fs.GrepFilesInput{Query: "", Regex: regex}); !errors.Is(err, tool.ErrInvalidInput) {
+			t.Errorf("empty query (regex=%v) error = %v, want tool.ErrInvalidInput", regex, err)
+		}
+	}
+}
+
+func TestFSTools_DanglingSymlinkContainment(t *testing.T) {
+	baseDir := t.TempDir()
+	outsideDir := t.TempDir()
+	writeTool := newWriteTool(t, fs.Config{BaseDir: baseDir})
+
+	if err := os.Symlink(filepath.Join(outsideDir, "pwned.txt"), filepath.Join(baseDir, "dangling.txt")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, err := executeTool(t, writeTool, fs.WriteFileInput{Path: "dangling.txt", Content: "escaped"}); err == nil {
+		t.Fatal("expected a dangling symlink outside the roots to fail")
+	}
+	if _, err := os.Stat(filepath.Join(outsideDir, "pwned.txt")); !errors.Is(err, iofs.ErrNotExist) {
+		t.Fatalf("write escaped through a dangling symlink: stat error = %v", err)
+	}
+
+	// A dangling symlink whose target stays inside the root remains writable.
+	if err := os.MkdirAll(filepath.Join(baseDir, "sub"), 0o755); err != nil {
+		t.Fatalf("failed to create sub directory: %v", err)
+	}
+	if err := os.Symlink(filepath.Join("sub", "created.txt"), filepath.Join(baseDir, "inside-link.txt")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, err := executeTool(t, writeTool, fs.WriteFileInput{Path: "inside-link.txt", Content: "inside"}); err != nil {
+		t.Fatalf("write through an in-root dangling symlink failed: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(baseDir, "sub", "created.txt"))
+	if err != nil {
+		t.Fatalf("failed to read the symlink target: %v", err)
+	}
+	if string(data) != "inside" {
+		t.Errorf("symlink target content = %q, want %q", string(data), "inside")
+	}
+}
+
+func TestFSTools_ConfigValidationAndClone(t *testing.T) {
+	if _, err := fs.NewReadFileTool(fs.Config{AdditionalDirs: []string{"", "   "}}); err == nil {
+		t.Error("expected blank additional directories to be rejected")
+	}
+	if _, err := fs.NewGlobFilesTool(fs.Config{AdditionalDirs: []string{""}}); err == nil {
+		t.Error("expected a blank additional directory to be rejected by glob_files")
+	}
+	if _, err := fs.NewReadFileTool(fs.Config{BaseDir: "   "}); err == nil {
+		t.Error("expected a blank base directory to be rejected")
+	}
+
+	baseDir := t.TempDir()
+	extraDir := t.TempDir()
+	outsideDir := t.TempDir()
+	writeTestFile(t, filepath.Join(extraDir, "extra.txt"), "extra content")
+	writeTestFile(t, filepath.Join(outsideDir, "secret.txt"), "secret content")
+
+	dirs := []string{extraDir}
+	readTool, err := fs.NewReadFileTool(fs.Config{BaseDir: baseDir, AdditionalDirs: dirs})
+	if err != nil {
+		t.Fatalf("failed to create read_file tool: %v", err)
+	}
+	dirs[0] = outsideDir
+
+	if _, err := executeTool(t, readTool, fs.ReadFileInput{Path: filepath.Join(outsideDir, "secret.txt")}); err == nil {
+		t.Error("mutating AdditionalDirs after construction widened the sandbox")
+	}
+	if got := readFileOutput(t, readTool, filepath.Join(extraDir, "extra.txt")); got.Content != "extra content" {
+		t.Errorf("cloned additional directory content = %q, want %q", got.Content, "extra content")
+	}
+}
+
+func TestGlobFiles_NestedRoots(t *testing.T) {
+	baseDir := t.TempDir()
+	writeTestFile(t, filepath.Join(baseDir, "root.txt"), "root")
+	writeTestFile(t, filepath.Join(baseDir, "sub", "nested", "n.txt"), "nested")
+
+	globTool := newGlobTool(t, fs.Config{
+		BaseDir:        baseDir,
+		AdditionalDirs: []string{filepath.Join(baseDir, "sub")},
+	})
+
+	nested := globResults(t, globTool, fs.GlobFilesInput{Pattern: "nested/*.txt"})
+	wantNested := []string{filepath.Join("sub", "nested", "n.txt")}
+	if !slices.Equal(nested.Matches, wantNested) {
+		t.Errorf("nested-root matches = %v, want %v", nested.Matches, wantNested)
+	}
+
+	// A file reachable through both roots is emitted once.
+	all := globResults(t, globTool, fs.GlobFilesInput{Pattern: "**/*.txt"})
+	wantAll := []string{"root.txt", filepath.Join("sub", "nested", "n.txt")}
+	if !slices.Equal(all.Matches, wantAll) {
+		t.Errorf("nested-root dedup matches = %v, want %v", all.Matches, wantAll)
+	}
+}
+
+func TestFSTools_UnreadableRootStillSearches(t *testing.T) {
+	extraDir := t.TempDir()
+	writeTestFile(t, filepath.Join(extraDir, "extra.txt"), "needle")
+
+	badParent := t.TempDir()
+	badRoot := filepath.Join(badParent, "noperm")
+	if err := os.Mkdir(badRoot, 0o755); err != nil {
+		t.Fatalf("failed to create unreadable root: %v", err)
+	}
+	if err := os.Chmod(badParent, 0o000); err != nil {
+		t.Fatalf("failed to make root unreadable: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(badParent, 0o755)
+	})
+
+	readTool, err := fs.NewReadFileTool(fs.Config{AdditionalDirs: []string{badRoot, extraDir}})
+	if err != nil {
+		t.Fatalf("failed to create read_file tool: %v", err)
+	}
+	if got := readFileOutput(t, readTool, filepath.Join(extraDir, "extra.txt")); got.Content != "needle" {
+		t.Errorf("accessible root content = %q, want %q", got.Content, "needle")
+	}
+
+	globTool := newGlobTool(t, fs.Config{BaseDir: extraDir, AdditionalDirs: []string{badRoot}})
+	matches := globResults(t, globTool, fs.GlobFilesInput{Pattern: "*.txt"})
+	if !slices.Equal(matches.Matches, []string{"extra.txt"}) {
+		t.Errorf("accessible-root matches = %v, want [extra.txt]", matches.Matches)
 	}
 }

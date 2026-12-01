@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/ijaidev/gojent/core/tool"
@@ -29,9 +30,45 @@ type Config struct {
 // raise the limit while keeping a bound on memory use.
 const maxScanLineBytes = 10 * 1024 * 1024
 
+// maxSymlinkDepth matches the kernel limit for symlink traversal.
+const maxSymlinkDepth = 40
+
+// validateConfig rejects containment roots that cannot be trusted. An empty
+// BaseDir means "no primary root", but blank entries inside AdditionalDirs
+// would otherwise be dropped and could silently disable containment.
+func validateConfig(cfg Config) error {
+	if cfg.BaseDir != "" && strings.TrimSpace(cfg.BaseDir) == "" {
+		return errors.New("fs: base directory cannot be blank")
+	}
+	for i, dir := range cfg.AdditionalDirs {
+		if strings.TrimSpace(dir) == "" {
+			return fmt.Errorf("fs: additional directory %d cannot be blank", i)
+		}
+	}
+	return nil
+}
+
+// captureConfig validates and copies the caller's configuration. AdditionalDirs
+// is cloned so later caller mutations cannot widen the sandbox.
+func captureConfig(cfg ...Config) (Config, error) {
+	var config Config
+	if len(cfg) > 0 {
+		config = cfg[0]
+	}
+	if err := validateConfig(config); err != nil {
+		return Config{}, err
+	}
+	config.AdditionalDirs = slices.Clone(config.AdditionalDirs)
+	return config, nil
+}
+
 // configuredRoots returns the cleaned absolute roots in containment order.
-// Duplicate and empty entries are dropped.
+// Duplicate entries are dropped.
 func configuredRoots(cfg Config) ([]string, error) {
+	if err := validateConfig(cfg); err != nil {
+		return nil, err
+	}
+
 	dirs := make([]string, 0, 1+len(cfg.AdditionalDirs))
 	if cfg.BaseDir != "" {
 		dirs = append(dirs, cfg.BaseDir)
@@ -41,9 +78,6 @@ func configuredRoots(cfg Config) ([]string, error) {
 	roots := make([]string, 0, len(dirs))
 	seen := make(map[string]struct{}, len(dirs))
 	for _, dir := range dirs {
-		if strings.TrimSpace(dir) == "" {
-			continue
-		}
 		abs, err := filepath.Abs(filepath.Clean(dir))
 		if err != nil {
 			return nil, fmt.Errorf("fs: cannot resolve directory %q: %w", dir, err)
@@ -105,14 +139,21 @@ func resolvePath(cfg Config, path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("fs: cannot resolve path %q: %w", path, err)
 	}
+	var rootErrs []error
 	for _, root := range roots {
 		resolvedRoot, err := evalSymlinksAllowMissing(root)
 		if err != nil {
-			return "", fmt.Errorf("fs: cannot resolve directory %q: %w", root, err)
+			// An unreadable root must not hide a later accessible root, but it
+			// is still reported if no root contains the path.
+			rootErrs = append(rootErrs, fmt.Errorf("fs: cannot resolve directory %q: %w", root, err))
+			continue
 		}
 		if isWithin(resolvedRoot, resolvedPath) {
 			return cleanPath, nil
 		}
+	}
+	if len(rootErrs) > 0 {
+		return "", errors.Join(rootErrs...)
 	}
 	return "", fmt.Errorf("fs: path %q escapes the allowed directories", path)
 }
@@ -127,26 +168,62 @@ func isWithin(root, path string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
-// evalSymlinksAllowMissing resolves symlinks for the deepest existing ancestor
-// of path and re-attaches the components that do not exist yet.
+// evalSymlinksAllowMissing resolves every existing component of path, follows
+// symlinks whose targets do not exist yet, and re-attaches missing components.
+// Resolving dangling symlinks matters for writes: the kernel follows them when
+// creating the target, so containment must check where the write will land.
 func evalSymlinksAllowMissing(path string) (string, error) {
-	current := path
-	remainder := ""
-	for {
-		resolved, err := filepath.EvalSymlinks(current)
-		if err == nil {
-			return filepath.Join(resolved, remainder), nil
-		}
-		if !errors.Is(err, fs.ErrNotExist) {
-			return "", err
-		}
-		parent := filepath.Dir(current)
-		if parent == current {
-			return "", err
-		}
-		remainder = filepath.Join(filepath.Base(current), remainder)
-		current = parent
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
 	}
+
+	volume := filepath.VolumeName(abs)
+	resolved := volume + string(filepath.Separator)
+	remaining := strings.Split(abs[len(volume):], string(filepath.Separator))
+	links := 0
+	for len(remaining) > 0 {
+		component := remaining[0]
+		remaining = remaining[1:]
+		switch component {
+		case "", ".":
+			continue
+		case "..":
+			resolved = filepath.Dir(resolved)
+			continue
+		}
+
+		next := filepath.Join(resolved, component)
+		info, err := os.Lstat(next)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				// Nothing below a missing component can exist, so re-attach the
+				// rest without further probing.
+				return filepath.Join(append([]string{next}, remaining...)...), nil
+			}
+			return "", err
+		}
+		if info.Mode()&fs.ModeSymlink == 0 {
+			resolved = next
+			continue
+		}
+
+		links++
+		if links > maxSymlinkDepth {
+			return "", fmt.Errorf("too many levels of symbolic links resolving %q", path)
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			return "", err
+		}
+		if filepath.IsAbs(target) {
+			targetVolume := filepath.VolumeName(target)
+			resolved = targetVolume + string(filepath.Separator)
+			target = target[len(targetVolume):]
+		}
+		remaining = append(strings.Split(target, string(filepath.Separator)), remaining...)
+	}
+	return resolved, nil
 }
 
 // ReadFileInput defines the parameters for reading a file.
@@ -165,9 +242,9 @@ type ReadFileOutput struct {
 
 // NewReadFileTool creates a Tool for reading file contents with optional line range filtering.
 func NewReadFileTool(cfg ...Config) (tool.Tool, error) {
-	var config Config
-	if len(cfg) > 0 {
-		config = cfg[0]
+	config, err := captureConfig(cfg...)
+	if err != nil {
+		return nil, err
 	}
 
 	return tool.New(tool.Config[ReadFileInput, ReadFileOutput]{
@@ -235,9 +312,9 @@ type WriteFileOutput struct {
 
 // NewWriteFileTool creates a Tool for creating or overwriting a file.
 func NewWriteFileTool(cfg ...Config) (tool.Tool, error) {
-	var config Config
-	if len(cfg) > 0 {
-		config = cfg[0]
+	config, err := captureConfig(cfg...)
+	if err != nil {
+		return nil, err
 	}
 
 	return tool.New(tool.Config[WriteFileInput, WriteFileOutput]{
@@ -287,9 +364,9 @@ type EditFileOutput struct {
 
 // NewEditFileTool creates a Tool for finding and replacing strings within a file.
 func NewEditFileTool(cfg ...Config) (tool.Tool, error) {
-	var config Config
-	if len(cfg) > 0 {
-		config = cfg[0]
+	config, err := captureConfig(cfg...)
+	if err != nil {
+		return nil, err
 	}
 
 	return tool.New(tool.Config[EditFileInput, EditFileOutput]{
@@ -352,9 +429,9 @@ type ListFilesOutput struct {
 
 // NewListFilesTool creates a Tool for inspecting files and folders.
 func NewListFilesTool(cfg ...Config) (tool.Tool, error) {
-	var config Config
-	if len(cfg) > 0 {
-		config = cfg[0]
+	config, err := captureConfig(cfg...)
+	if err != nil {
+		return nil, err
 	}
 
 	return tool.New(tool.Config[ListFilesInput, ListFilesOutput]{

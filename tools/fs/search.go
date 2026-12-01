@@ -23,6 +23,8 @@ const (
 	maxSearchResults = 10_000
 	// maxGrepFileBytes skips files too large to search cheaply.
 	maxGrepFileBytes = 1 << 20
+	// maxGrepMatchBytes bounds the text retained by one grep_files result.
+	maxGrepMatchBytes = 4 << 20
 )
 
 func searchResultLimit(requested int) int {
@@ -59,11 +61,11 @@ func newSearchScope(cfg Config, start string) (searchScope, error) {
 		if err != nil {
 			return searchScope{}, err
 		}
-		resolvedBase, err := evalSymlinksAllowMissing(base)
-		if err != nil {
-			return searchScope{}, fmt.Errorf("fs: cannot resolve base directory %q: %w", cfg.BaseDir, err)
+		// An unreadable base only costs relative display paths; additional
+		// roots may still be searchable.
+		if resolvedBase, err := evalSymlinksAllowMissing(base); err == nil {
+			scope.base = resolvedBase
 		}
-		scope.base = resolvedBase
 	}
 
 	if strings.TrimSpace(start) != "" {
@@ -106,17 +108,20 @@ func newSearchScope(cfg Config, start string) (searchScope, error) {
 		return scope, nil
 	}
 
+	var rootErr error
 	for _, root := range roots {
 		resolved, err := evalSymlinksAllowMissing(root)
 		if err != nil {
-			return searchScope{}, fmt.Errorf("fs: cannot resolve directory %q: %w", root, err)
+			// Keep searching accessible roots instead of failing the search.
+			rootErr = fmt.Errorf("fs: cannot resolve directory %q: %w", root, err)
+			continue
 		}
 		info, err := os.Stat(resolved)
 		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				continue
+			if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, fs.ErrPermission) {
+				rootErr = fmt.Errorf("fs: cannot open directory %q: %w", root, err)
 			}
-			return searchScope{}, fmt.Errorf("fs: cannot open directory %q: %w", root, err)
+			continue
 		}
 		if !info.IsDir() {
 			continue
@@ -124,6 +129,9 @@ func newSearchScope(cfg Config, start string) (searchScope, error) {
 		scope.dirs = append(scope.dirs, resolved)
 	}
 	if len(scope.dirs) == 0 {
+		if rootErr != nil {
+			return searchScope{}, fmt.Errorf("fs: no accessible configured directories: %w", rootErr)
+		}
 		return searchScope{}, fmt.Errorf("fs: no configured directories exist")
 	}
 	return scope, nil
@@ -146,15 +154,6 @@ func (s searchScope) resultPath(file string) string {
 // Relative paths are slash-separated and rooted at the walked directory.
 // Returning stop from fn ends the walk without an error.
 func (s searchScope) walkFiles(ctx context.Context, fn func(file, rel string, d fs.DirEntry) (stop bool, err error)) error {
-	seen := make(map[string]struct{})
-	visit := func(file, rel string, d fs.DirEntry) (bool, error) {
-		if _, ok := seen[file]; ok {
-			return false, nil
-		}
-		seen[file] = struct{}{}
-		return fn(file, rel, d)
-	}
-
 	for _, file := range s.files {
 		info, err := os.Stat(file)
 		if err != nil {
@@ -164,7 +163,7 @@ func (s searchScope) walkFiles(ctx context.Context, fn func(file, rel string, d 
 			return err
 		}
 		d := fs.FileInfoToDirEntry(info)
-		stop, err := visit(file, d.Name(), d)
+		stop, err := fn(file, d.Name(), d)
 		if err != nil {
 			return err
 		}
@@ -194,7 +193,7 @@ func (s searchScope) walkFiles(ctx context.Context, fn func(file, rel string, d 
 			if err != nil {
 				return err
 			}
-			stop, err := visit(file, filepath.ToSlash(rel), d)
+			stop, err := fn(file, filepath.ToSlash(rel), d)
 			if err != nil {
 				return err
 			}
@@ -203,7 +202,10 @@ func (s searchScope) walkFiles(ctx context.Context, fn func(file, rel string, d 
 			}
 			return nil
 		})
-		if err != nil && !errors.Is(err, fs.SkipAll) {
+		if errors.Is(err, fs.SkipAll) {
+			return nil
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -242,6 +244,9 @@ func compileGlob(pattern string) (globPattern, error) {
 			if err := validateGlobSegment(segment); err != nil {
 				return globPattern{}, fmt.Errorf("%w: invalid glob pattern %q: %w", tool.ErrInvalidInput, pattern, err)
 			}
+			if _, err := pathpkg.Match(segment, ""); err != nil {
+				return globPattern{}, fmt.Errorf("%w: invalid glob pattern %q: %w", tool.ErrInvalidInput, pattern, err)
+			}
 		}
 		segments = append(segments, segment)
 	}
@@ -254,8 +259,9 @@ func compileGlob(pattern string) (globPattern, error) {
 	}, nil
 }
 
-// validateGlobSegment rejects the malformed character classes and trailing
-// escapes that path.Match reports as ErrBadPattern.
+// validateGlobSegment rejects the malformed classes that path.Match reports as
+// ErrBadPattern, plus descending character ranges such as [z-a], which
+// path.Match accepts but never matches.
 func validateGlobSegment(segment string) error {
 	for i := 0; i < len(segment); i++ {
 		switch segment[i] {
@@ -265,26 +271,62 @@ func validateGlobSegment(segment string) error {
 			}
 			i++
 		case '[':
-			j := i + 1
-			if j < len(segment) && (segment[j] == '^' || segment[j] == '!') {
-				j++
+			end, err := validateGlobClass(segment, i)
+			if err != nil {
+				return err
 			}
-			if j < len(segment) && segment[j] == ']' {
-				j++
-			}
-			for j < len(segment) && segment[j] != ']' {
-				if segment[j] == '\\' {
-					j++
-				}
-				j++
-			}
-			if j >= len(segment) {
-				return errors.New("unterminated character class")
-			}
-			i = j
+			i = end
 		}
 	}
 	return nil
+}
+
+// validateGlobClass validates the character class starting at start and returns
+// the index of its closing bracket.
+func validateGlobClass(segment string, start int) (int, error) {
+	i := start + 1
+	if i < len(segment) && segment[i] == '^' {
+		i++
+	}
+	count := 0
+	for i < len(segment) && segment[i] != ']' {
+		low, next, err := globClassChar(segment, i)
+		if err != nil {
+			return 0, err
+		}
+		i = next
+		if i < len(segment) && segment[i] == '-' {
+			if i+1 >= len(segment) || segment[i+1] == ']' {
+				return 0, errors.New("unterminated character range")
+			}
+			high, next, err := globClassChar(segment, i+1)
+			if err != nil {
+				return 0, err
+			}
+			if high < low {
+				return 0, fmt.Errorf("invalid character range %q-%q", low, high)
+			}
+			i = next
+		}
+		count++
+	}
+	if i >= len(segment) {
+		return 0, errors.New("unterminated character class")
+	}
+	if count == 0 {
+		return 0, errors.New("empty character class")
+	}
+	return i, nil
+}
+
+func globClassChar(segment string, i int) (value byte, next int, err error) {
+	if segment[i] == '\\' {
+		if i+1 >= len(segment) {
+			return 0, 0, errors.New("trailing escape")
+		}
+		return segment[i+1], i + 2, nil
+	}
+	return segment[i], i + 1, nil
 }
 
 // Match reports whether the file matches the compiled glob. rel is the
@@ -349,9 +391,9 @@ type GlobFilesOutput struct {
 
 // NewGlobFilesTool creates a Tool that finds files whose paths match a glob.
 func NewGlobFilesTool(cfg ...Config) (tool.Tool, error) {
-	var config Config
-	if len(cfg) > 0 {
-		config = cfg[0]
+	config, err := captureConfig(cfg...)
+	if err != nil {
+		return nil, err
 	}
 	return tool.New(tool.Config[GlobFilesInput, GlobFilesOutput]{
 		ID:          "glob_files",
@@ -378,15 +420,20 @@ func globFiles(ctx context.Context, cfg Config, in GlobFilesInput) (GlobFilesOut
 
 	limit := searchResultLimit(in.MaxResults)
 	matches := make([]string, 0, limit)
+	seen := make(map[string]struct{})
 	truncated := false
 	err = scope.walkFiles(ctx, func(file, rel string, d fs.DirEntry) (bool, error) {
 		if !pattern.Match(rel, d.Name()) {
+			return false, nil
+		}
+		if _, ok := seen[file]; ok {
 			return false, nil
 		}
 		if len(matches) >= limit {
 			truncated = true
 			return true, nil
 		}
+		seen[file] = struct{}{}
 		matches = append(matches, scope.resultPath(file))
 		return false, nil
 	})
@@ -424,9 +471,9 @@ type GrepFilesOutput struct {
 // NewGrepFilesTool creates a Tool that searches file contents for literal text
 // or a regular expression.
 func NewGrepFilesTool(cfg ...Config) (tool.Tool, error) {
-	var config Config
-	if len(cfg) > 0 {
-		config = cfg[0]
+	config, err := captureConfig(cfg...)
+	if err != nil {
+		return nil, err
 	}
 	return tool.New(tool.Config[GrepFilesInput, GrepFilesOutput]{
 		ID:          "grep_files",
@@ -461,11 +508,17 @@ func grepFiles(ctx context.Context, cfg Config, in GrepFilesInput) (GrepFilesOut
 
 	limit := searchResultLimit(in.MaxResults)
 	matches := make([]GrepMatch, 0, limit)
+	seen := make(map[string]struct{})
+	retained := 0
 	truncated := false
 	err = scope.walkFiles(ctx, func(file, rel string, d fs.DirEntry) (bool, error) {
 		if filter != nil && !filter.Match(rel, d.Name()) {
 			return false, nil
 		}
+		if _, ok := seen[file]; ok {
+			return false, nil
+		}
+		seen[file] = struct{}{}
 		info, err := d.Info()
 		if err != nil {
 			return false, fmt.Errorf("inspect %q: %w", rel, err)
@@ -491,11 +544,14 @@ func grepFiles(ctx context.Context, cfg Config, in GrepFilesInput) (GrepFilesOut
 			if !matcher.Match(line) {
 				continue
 			}
-			if len(matches) >= limit {
+			if len(matches) >= limit || retained+len(line) > maxGrepMatchBytes {
 				truncated = true
 				return true, nil
 			}
-			matches = append(matches, GrepMatch{Path: resultPath, Line: i + 1, Text: line})
+			// Clone so a retained match does not pin the whole file buffer.
+			text := strings.Clone(line)
+			matches = append(matches, GrepMatch{Path: resultPath, Line: i + 1, Text: text})
+			retained += len(text)
 		}
 		return false, nil
 	})
@@ -520,6 +576,9 @@ type lineMatcher struct {
 }
 
 func newLineMatcher(in GrepFilesInput) (lineMatcher, error) {
+	if in.Query == "" {
+		return lineMatcher{}, fmt.Errorf("%w: query is required", tool.ErrInvalidInput)
+	}
 	matcher := lineMatcher{ignoreCase: in.IgnoreCase}
 	if in.Regex {
 		pattern := in.Query
