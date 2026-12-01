@@ -1,0 +1,380 @@
+package acp
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"unicode/utf8"
+)
+
+// fileSnapshot is the content of a file before a write or edit runs.
+type fileSnapshot struct {
+	path    string
+	oldText *string
+}
+
+// toolCallRecord remembers what a pending call affects so its completion update
+// can repeat accurate metadata without re-parsing forgotten arguments.
+type toolCallRecord struct {
+	title     string
+	kind      string
+	locations []map[string]any
+	file      *fileSnapshot
+	newText   *string
+}
+
+// toolArguments decodes raw tool arguments. Invalid JSON yields nil; the tool
+// itself reports validation errors to the model.
+func toolArguments(raw string) map[string]any {
+	if raw == "" {
+		return nil
+	}
+	var arguments map[string]any
+	if err := json.Unmarshal([]byte(raw), &arguments); err != nil {
+		return nil
+	}
+	return arguments
+}
+
+func argumentString(arguments map[string]any, key string) string {
+	value, _ := arguments[key].(string)
+	return value
+}
+
+func argumentNumber(arguments map[string]any, key string) int {
+	value, _ := arguments[key].(float64)
+	return int(value)
+}
+
+// toolKind maps a tool name to the ACP tool kind.
+func toolKind(name string) string {
+	switch name {
+	case "read_file", "list_files":
+		return "read"
+	case "glob_files", "grep_files":
+		return "search"
+	case "write_file", "edit_file":
+		return "edit"
+	case "execute_command", "kill_process", "process_status", "read_process_output", "wait_process":
+		return "execute"
+	default:
+		return "other"
+	}
+}
+
+// toolNeedsPermission reports whether a call mutates the workspace or process
+// state. Unknown and external tools default to gated; read/search tools do not.
+func toolNeedsPermission(name string) bool {
+	switch name {
+	case "write_file", "edit_file", "execute_command", "kill_process":
+		return true
+	case "read_file", "list_files", "glob_files", "grep_files",
+		"process_status", "read_process_output", "wait_process":
+		return false
+	}
+	switch toolKind(name) {
+	case "read", "search":
+		return false
+	default:
+		return true
+	}
+}
+
+// toolTitle is a short human description of a call for ACP clients.
+func toolTitle(name, rawArguments string) string {
+	arguments := toolArguments(rawArguments)
+	path := argumentString(arguments, "path")
+	switch name {
+	case "read_file":
+		return titleWithPath("Read file", path)
+	case "write_file":
+		return titleWithPath("Write file", path)
+	case "edit_file":
+		return titleWithPath("Edit file", path)
+	case "list_files":
+		if path == "" {
+			return "List files"
+		}
+		return "List " + path
+	case "glob_files":
+		if pattern := argumentString(arguments, "pattern"); pattern != "" {
+			return "Find files matching " + pattern
+		}
+		return "Find files"
+	case "grep_files":
+		if query := argumentString(arguments, "query"); query != "" {
+			return "Search files for " + truncateTitle(query)
+		}
+		return "Search files"
+	case "execute_command":
+		if command := strings.TrimSpace(argumentString(arguments, "command")); command != "" {
+			return "Run " + truncateTitle(command)
+		}
+		return "Run command"
+	case "kill_process":
+		if id := argumentString(arguments, "process_id"); id != "" {
+			return "Stop process " + id
+		}
+		return "Stop process"
+	case "process_status":
+		if id := argumentString(arguments, "process_id"); id != "" {
+			return "Inspect process " + id
+		}
+		return "Inspect processes"
+	case "read_process_output":
+		if id := argumentString(arguments, "process_id"); id != "" {
+			return "Read output of process " + id
+		}
+		return "Read process output"
+	case "wait_process":
+		if id := argumentString(arguments, "process_id"); id != "" {
+			return "Wait for process " + id
+		}
+		return "Wait for process"
+	default:
+		if name == "" {
+			return "Tool call"
+		}
+		return "Run " + name
+	}
+}
+
+func titleWithPath(base, path string) string {
+	if path == "" {
+		return base
+	}
+	return base + " " + path
+}
+
+const maxTitleTargetRunes = 80
+
+func truncateTitle(value string) string {
+	value = strings.Join(strings.Fields(value), " ")
+	if utf8.RuneCountInString(value) <= maxTitleTargetRunes {
+		return value
+	}
+	runes := []rune(value)
+	return string(runes[:maxTitleTargetRunes]) + "..."
+}
+
+// toolLocations lists the workspace paths a call affects. A nil snapshot is
+// allowed; it only adds line numbers to edit calls.
+func (sess *session) toolLocations(name, rawArguments string, snapshot *fileSnapshot) []map[string]any {
+	arguments := toolArguments(rawArguments)
+	switch name {
+	case "read_file":
+		path, ok := sess.locationPath(argumentString(arguments, "path"))
+		if !ok {
+			return nil
+		}
+		location := map[string]any{"path": path}
+		if line := argumentNumber(arguments, "start_line"); line > 0 {
+			location["line"] = line
+		}
+		return []map[string]any{location}
+	case "write_file":
+		path, ok := sess.locationPath(argumentString(arguments, "path"))
+		if !ok {
+			return nil
+		}
+		return []map[string]any{{"path": path}}
+	case "edit_file":
+		path := ""
+		if snapshot != nil {
+			path = snapshot.path
+		} else if resolved, ok := sess.locationPath(argumentString(arguments, "path")); ok {
+			path = resolved
+		}
+		if path == "" {
+			return nil
+		}
+		location := map[string]any{"path": path}
+		if snapshot != nil {
+			if line := snapshot.firstLine(argumentString(arguments, "old_string")); line > 0 {
+				location["line"] = line
+			}
+		}
+		return []map[string]any{location}
+	case "list_files", "glob_files", "grep_files":
+		path := argumentString(arguments, "path")
+		if path == "" {
+			return nil
+		}
+		resolved, ok := sess.locationPath(path)
+		if !ok {
+			return nil
+		}
+		return []map[string]any{{"path": resolved}}
+	default:
+		return nil
+	}
+}
+
+// toolCallFields builds the fields shared by tool_call, tool_call_update, and
+// permission requests.
+func (sess *session) toolCallFields(callID, name, rawArguments, status string, snapshot *fileSnapshot) map[string]any {
+	fields := map[string]any{
+		"toolCallId": callID,
+		"title":      toolTitle(name, rawArguments),
+		"kind":       toolKind(name),
+		"status":     status,
+	}
+	if name != "" {
+		fields["name"] = name
+	}
+	if rawInput := toolArguments(rawArguments); rawInput != nil {
+		fields["rawInput"] = rawInput
+	}
+	if locations := sess.toolLocations(name, rawArguments, snapshot); len(locations) > 0 {
+		fields["locations"] = locations
+	}
+	if content := sess.pendingDiff(name, rawArguments, snapshot); len(content) > 0 {
+		fields["content"] = content
+	}
+	return fields
+}
+
+// pendingDiff previews a write or edit before it runs. It returns nil when the
+// change cannot be described without guessing.
+func (sess *session) pendingDiff(name, rawArguments string, snapshot *fileSnapshot) []map[string]any {
+	return diffContent(snapshot, snapshottedText(snapshot, name, toolArguments(rawArguments)))
+}
+
+// completedDiff reports the change a finished write or edit made. The new text
+// was computed before execution so a later edit cannot rewrite this update.
+func (sess *session) completedDiff(record *toolCallRecord) []map[string]any {
+	if record == nil {
+		return nil
+	}
+	return diffContent(record.file, record.newText)
+}
+
+// diffContent renders one ACP diff block for a captured file change.
+func diffContent(snapshot *fileSnapshot, newText *string) []map[string]any {
+	if snapshot == nil || snapshot.path == "" || newText == nil {
+		return nil
+	}
+	block := map[string]any{
+		"type":    "diff",
+		"path":    snapshot.path,
+		"newText": *newText,
+	}
+	if snapshot.oldText != nil {
+		block["oldText"] = *snapshot.oldText
+	}
+	return []map[string]any{block}
+}
+
+func snapshottedText(snapshot *fileSnapshot, name string, arguments map[string]any) *string {
+	if snapshot == nil {
+		return nil
+	}
+	switch name {
+	case "write_file":
+		if content, ok := arguments["content"].(string); ok {
+			return &content
+		}
+	case "edit_file":
+		if snapshot.oldText == nil {
+			return nil
+		}
+		oldString := argumentString(arguments, "old_string")
+		if oldString == "" || !strings.Contains(*snapshot.oldText, oldString) {
+			return nil
+		}
+		newString, _ := arguments["new_string"].(string)
+		updated := strings.ReplaceAll(*snapshot.oldText, oldString, newString)
+		return &updated
+	}
+	return nil
+}
+
+// firstLine returns the 1-based line where oldString first occurs, or zero.
+func (snapshot *fileSnapshot) firstLine(oldString string) int {
+	if snapshot == nil || snapshot.oldText == nil || oldString == "" {
+		return 0
+	}
+	index := strings.Index(*snapshot.oldText, oldString)
+	if index < 0 {
+		return 0
+	}
+	return strings.Count((*snapshot.oldText)[:index], "\n") + 1
+}
+
+// snapshotFile captures a write or edit target before the tool runs.
+func (sess *session) snapshotFile(name, rawArguments string) *fileSnapshot {
+	switch name {
+	case "write_file", "edit_file":
+	default:
+		return nil
+	}
+	path, ok := sess.locationPath(argumentString(toolArguments(rawArguments), "path"))
+	if !ok {
+		return nil
+	}
+	snapshot := &fileSnapshot{path: path}
+	if text, ok := sess.readContainedText(path); ok {
+		snapshot.oldText = &text
+	}
+	return snapshot
+}
+
+// readContainedText reads a file only when it stays inside the session roots
+// after symlink resolution.
+func (sess *session) readContainedText(path string) (string, bool) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", false
+	}
+	contained := false
+	for _, root := range sess.resolvedRoots {
+		if withinPath(root, resolved) {
+			contained = true
+			break
+		}
+	}
+	if !contained {
+		return "", false
+	}
+	data, err := os.ReadFile(resolved)
+	if err != nil || !utf8.Valid(data) {
+		return "", false
+	}
+	return string(data), true
+}
+
+// locationPath turns a tool path argument into an absolute path inside the
+// session roots, or reports that it escapes them.
+func (sess *session) locationPath(path string) (string, bool) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return "", false
+	}
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(sess.cwd, path)
+	}
+	path = filepath.Clean(path)
+	if !sess.containsPath(path) {
+		return "", false
+	}
+	return path, true
+}
+
+func (sess *session) containsPath(path string) bool {
+	for _, root := range sess.roots {
+		if withinPath(root, path) {
+			return true
+		}
+	}
+	return false
+}
+
+// withinPath reports whether path is root itself or lies beneath it.
+func withinPath(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}

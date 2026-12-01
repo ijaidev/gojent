@@ -39,9 +39,13 @@ func (s *Server) prompt(ctx context.Context, raw json.RawMessage) (any, *rpcErro
 		return nil, rpcErr
 	}
 
+	permissions := newRunPermissions()
 	run, err := s.service.StartMessageWith(ctx, sess.id, app.StartMessageInput{
 		Content:     content,
 		Attachments: attachments,
+		Approval: func(ctx context.Context, req app.ToolApprovalRequest) (app.ToolApprovalDecision, error) {
+			return s.approveTool(ctx, sess, permissions, req)
+		},
 	})
 	if err != nil {
 		return nil, mapAppError(err, sess.id)
@@ -69,7 +73,7 @@ func (s *Server) prompt(ctx context.Context, raw json.RawMessage) (any, *rpcErro
 		},
 	})
 
-	go s.streamRun(ctx, sess, run.ID)
+	go s.streamRun(ctx, sess, run.ID, permissions)
 	return map[string]any{"messageId": messageID}, nil
 }
 
@@ -194,7 +198,7 @@ func imageExtension(mimeType string) string {
 	}
 }
 
-func (s *Server) streamRun(ctx context.Context, sess *session, runID string) {
+func (s *Server) streamRun(ctx context.Context, sess *session, runID string, permissions *runPermissions) {
 	defer sess.clearActive(runID)
 
 	backlog, live, cancel, err := s.service.Subscribe(runID, 0)
@@ -212,6 +216,7 @@ func (s *Server) streamRun(ctx context.Context, sess *session, runID string) {
 		assistantID:   "assistant-" + runID,
 		thoughtID:     "thought-" + runID,
 		contextWindow: 0,
+		permissions:   permissions,
 	}
 	for _, event := range backlog {
 		if state.handle(event) {
@@ -243,6 +248,7 @@ type runStreamState struct {
 	thoughtID     string
 	contextWindow int
 	lastUsage     llm.Usage
+	permissions   *runPermissions
 }
 
 // handle applies one app event. It reports whether the run reached its terminal
@@ -301,12 +307,11 @@ func (s *runStreamState) handle(event app.Event) bool {
 		if !ok {
 			return false
 		}
-		// ACP permission prompts arrive in a later ticket. Until then, deny
-		// rather than leave the run waiting forever. A rejection is a normal
-		// tool failure, not a failed turn.
+		// ACP runs install an approval hook, so this is only reachable if that
+		// hook is missing. Deny rather than leave the run waiting forever.
 		_ = s.server.service.ResolveApproval(s.runID, approval.Approval.ID, app.ApprovalDecision{
 			Allow: false,
-			Note:  "ACP permission requests are not supported yet",
+			Note:  "ACP run has no permission handler",
 		})
 	case app.EventUsage:
 		usage, ok := event.Data.(app.UsageEvent)
@@ -354,24 +359,12 @@ func (s *runStreamState) toolCall(call app.ToolCallEvent, status string) {
 	if call.ID == "" {
 		return
 	}
+	update := s.sess.toolCallFields(call.ID, call.Name, call.Arguments, status, nil)
 	sessionUpdate := "tool_call_update"
 	if status == "pending" {
 		sessionUpdate = "tool_call"
 	}
-	update := map[string]any{
-		"sessionUpdate": sessionUpdate,
-		"toolCallId":    call.ID,
-		"title":         toolTitle(call.Name),
-		"name":          call.Name,
-		"kind":          toolKind(call.Name),
-		"status":        status,
-	}
-	if status == "pending" && call.Arguments != "" {
-		var raw any
-		if err := json.Unmarshal([]byte(call.Arguments), &raw); err == nil {
-			update["rawInput"] = raw
-		}
-	}
+	update["sessionUpdate"] = sessionUpdate
 	s.server.notify("session/update", map[string]any{
 		"sessionId": s.sessionID,
 		"update":    update,
@@ -382,27 +375,47 @@ func (s *runStreamState) toolResult(result app.ToolResultEvent) {
 	if result.ID == "" {
 		return
 	}
+	record := s.permissions.take(result.ID)
 	update := map[string]any{
 		"sessionUpdate": "tool_call_update",
 		"toolCallId":    result.ID,
 		"status":        "completed",
+	}
+	if record != nil {
+		update["title"] = record.title
+		update["kind"] = record.kind
+		if len(record.locations) > 0 {
+			update["locations"] = record.locations
+		}
 	}
 	text := result.Output
 	if result.Error != "" {
 		update["status"] = "failed"
 		text = result.Error
 	} else if result.Skipped {
-		update["status"] = "cancelled" //nolint:misspell // ACP defines the British spelling.
+		// ACP defines pending, in_progress, completed, and failed only.
+		update["status"] = "failed"
+		if text == "" {
+			text = "Tool call was skipped."
+		}
+	}
+
+	content := make([]map[string]any, 0, 2)
+	if record != nil && result.Error == "" && !result.Skipped {
+		content = append(content, s.sess.completedDiff(record)...)
 	}
 	if text != "" {
-		update["content"] = []any{map[string]any{
+		content = append(content, map[string]any{
 			"type": "content",
 			"content": map[string]any{
 				"type": "text",
 				"text": text,
 			},
-		}}
+		})
 		update["rawOutput"] = text
+	}
+	if len(content) > 0 {
+		update["content"] = content
 	}
 	s.server.notify("session/update", map[string]any{
 		"sessionId": s.sessionID,
@@ -457,53 +470,6 @@ func stopReason(reason llm.FinishReason) string {
 		return "refusal"
 	default:
 		return "end_turn"
-	}
-}
-
-func toolKind(name string) string {
-	switch name {
-	case "read_file", "list_files":
-		return "read"
-	case "glob_files", "grep_files":
-		return "search"
-	case "write_file", "edit_file":
-		return "edit"
-	case "execute_command", "kill_process", "process_status", "read_process_output", "wait_process":
-		return "execute"
-	default:
-		return "other"
-	}
-}
-
-func toolTitle(name string) string {
-	switch name {
-	case "read_file":
-		return "Read file"
-	case "write_file":
-		return "Write file"
-	case "edit_file":
-		return "Edit file"
-	case "list_files":
-		return "List files"
-	case "glob_files":
-		return "Find files"
-	case "grep_files":
-		return "Search files"
-	case "execute_command":
-		return "Run command"
-	case "kill_process":
-		return "Stop process"
-	case "process_status":
-		return "Inspect process"
-	case "read_process_output":
-		return "Read process output"
-	case "wait_process":
-		return "Wait for process"
-	default:
-		if name == "" {
-			return "Tool call"
-		}
-		return "Run " + name
 	}
 }
 
