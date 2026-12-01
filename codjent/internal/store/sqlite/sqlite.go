@@ -4,6 +4,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -32,6 +33,7 @@ CREATE TABLE IF NOT EXISTS threads (
     model TEXT NOT NULL,
     access_mode TEXT NOT NULL,
     cwd TEXT NOT NULL DEFAULT '',
+    additional_dirs TEXT NOT NULL DEFAULT '',
     reasoning_level TEXT NOT NULL DEFAULT '',
     collaboration_mode TEXT NOT NULL DEFAULT 'default',
     created_at TEXT NOT NULL,
@@ -152,6 +154,7 @@ var threadColumnMigrations = []struct {
 	statement string
 }{
 	{name: "cwd", statement: `ALTER TABLE threads ADD COLUMN cwd TEXT NOT NULL DEFAULT ''`},
+	{name: "additional_dirs", statement: `ALTER TABLE threads ADD COLUMN additional_dirs TEXT NOT NULL DEFAULT ''`},
 	{name: "reasoning_level", statement: `ALTER TABLE threads ADD COLUMN reasoning_level TEXT NOT NULL DEFAULT ''`},
 	{name: "collaboration_mode", statement: `ALTER TABLE threads ADD COLUMN collaboration_mode TEXT NOT NULL DEFAULT 'default'`},
 }
@@ -266,10 +269,10 @@ func (s *Store) CreateThread(ctx context.Context, thread *app.Thread) error {
 		return fmt.Errorf("%w: thread is nil", app.ErrInvalidInput)
 	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO threads (id, title, provider, model, access_mode, cwd, reasoning_level, collaboration_mode, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		INSERT INTO threads (id, title, provider, model, access_mode, cwd, additional_dirs, reasoning_level, collaboration_mode, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		thread.ID, thread.Title, thread.Provider, thread.Model, string(thread.AccessMode),
-		thread.Cwd, string(thread.ReasoningLevel), string(thread.CollaborationMode),
+		thread.Cwd, encodeStringList(thread.AdditionalDirs), string(thread.ReasoningLevel), string(thread.CollaborationMode),
 		formatTime(thread.CreatedAt), formatTime(thread.UpdatedAt),
 	)
 	if err != nil {
@@ -281,7 +284,7 @@ func (s *Store) CreateThread(ctx context.Context, thread *app.Thread) error {
 // GetThread implements app.Store.
 func (s *Store) GetThread(ctx context.Context, id string) (*app.Thread, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, title, provider, model, access_mode, cwd, reasoning_level, collaboration_mode, created_at, updated_at
+		SELECT id, title, provider, model, access_mode, cwd, additional_dirs, reasoning_level, collaboration_mode, created_at, updated_at
 		FROM threads WHERE id = ?`, id)
 	thread, err := scanThread(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -296,7 +299,7 @@ func (s *Store) GetThread(ctx context.Context, id string) (*app.Thread, error) {
 // ListThreads implements app.Store.
 func (s *Store) ListThreads(ctx context.Context) ([]*app.Thread, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, title, provider, model, access_mode, cwd, reasoning_level, collaboration_mode, created_at, updated_at
+		SELECT id, title, provider, model, access_mode, cwd, additional_dirs, reasoning_level, collaboration_mode, created_at, updated_at
 		FROM threads ORDER BY updated_at DESC, created_at DESC`)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: list threads: %w", err)
@@ -349,7 +352,7 @@ func (s *Store) ListThreadsFiltered(ctx context.Context, filter app.ThreadFilter
 	args = append(args, limit+1)
 
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, title, provider, model, access_mode, cwd, reasoning_level, collaboration_mode, created_at, updated_at
+		SELECT id, title, provider, model, access_mode, cwd, additional_dirs, reasoning_level, collaboration_mode, created_at, updated_at
 		FROM threads WHERE `+strings.Join(conditions, " AND ")+`
 		ORDER BY updated_at DESC, id DESC LIMIT ?`, args...)
 	if err != nil {
@@ -383,10 +386,10 @@ func (s *Store) UpdateThread(ctx context.Context, thread *app.Thread) error {
 	}
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE threads
-		SET title = ?, provider = ?, model = ?, access_mode = ?, cwd = ?, reasoning_level = ?, collaboration_mode = ?, updated_at = ?
+		SET title = ?, provider = ?, model = ?, access_mode = ?, cwd = ?, additional_dirs = ?, reasoning_level = ?, collaboration_mode = ?, updated_at = ?
 		WHERE id = ?`,
 		thread.Title, thread.Provider, thread.Model, string(thread.AccessMode),
-		thread.Cwd, string(thread.ReasoningLevel), string(thread.CollaborationMode),
+		thread.Cwd, encodeStringList(thread.AdditionalDirs), string(thread.ReasoningLevel), string(thread.CollaborationMode),
 		formatTime(thread.UpdatedAt), thread.ID,
 	)
 	if err != nil {
@@ -426,10 +429,10 @@ func (s *Store) CloneThread(ctx context.Context, sourceID string, clone *app.Thr
 	}
 
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO threads (id, title, provider, model, access_mode, cwd, reasoning_level, collaboration_mode, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		INSERT INTO threads (id, title, provider, model, access_mode, cwd, additional_dirs, reasoning_level, collaboration_mode, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		clone.ID, clone.Title, clone.Provider, clone.Model, string(clone.AccessMode),
-		clone.Cwd, string(clone.ReasoningLevel), string(clone.CollaborationMode),
+		clone.Cwd, encodeStringList(clone.AdditionalDirs), string(clone.ReasoningLevel), string(clone.CollaborationMode),
 		formatTime(clone.CreatedAt), formatTime(clone.UpdatedAt),
 	); err != nil {
 		return fmt.Errorf("sqlite: clone thread: %w", err)
@@ -579,6 +582,7 @@ func scanThread(row scanner) (*app.Thread, error) {
 	var (
 		thread            app.Thread
 		accessMode        string
+		additionalDirs    string
 		reasoningLevel    string
 		collaborationMode string
 		createdAt         string
@@ -586,10 +590,15 @@ func scanThread(row scanner) (*app.Thread, error) {
 	)
 	if err := row.Scan(
 		&thread.ID, &thread.Title, &thread.Provider, &thread.Model, &accessMode,
-		&thread.Cwd, &reasoningLevel, &collaborationMode, &createdAt, &updatedAt,
+		&thread.Cwd, &additionalDirs, &reasoningLevel, &collaborationMode, &createdAt, &updatedAt,
 	); err != nil {
 		return nil, err
 	}
+	dirs, err := decodeStringList(additionalDirs)
+	if err != nil {
+		return nil, err
+	}
+	thread.AdditionalDirs = dirs
 	thread.AccessMode = app.AccessMode(accessMode)
 	thread.ReasoningLevel = llm.ReasoningLevel(reasoningLevel)
 	thread.CollaborationMode = app.CollaborationMode(collaborationMode)
@@ -621,6 +630,28 @@ func scanMessage(row scanner) (*app.Message, error) {
 	message.Payload = decoded
 	message.CreatedAt = parseTime(createdAt)
 	return &message, nil
+}
+
+func encodeStringList(values []string) string {
+	if len(values) == 0 {
+		return ""
+	}
+	encoded, err := json.Marshal(values)
+	if err != nil {
+		return ""
+	}
+	return string(encoded)
+}
+
+func decodeStringList(raw string) ([]string, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	var values []string
+	if err := json.Unmarshal([]byte(raw), &values); err != nil {
+		return nil, fmt.Errorf("decode additional directories: %w", err)
+	}
+	return values, nil
 }
 
 func formatTime(t time.Time) string {

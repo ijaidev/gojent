@@ -93,6 +93,7 @@ type Thread struct {
 	Model             string             `json:"model"`
 	AccessMode        AccessMode         `json:"access_mode"`
 	Cwd               string             `json:"cwd"`
+	AdditionalDirs    []string           `json:"additional_dirs,omitempty"`
 	ReasoningLevel    llm.ReasoningLevel `json:"reasoning_level,omitempty"`
 	CollaborationMode CollaborationMode  `json:"collaboration_mode"`
 	CreatedAt         time.Time          `json:"created_at"`
@@ -418,6 +419,7 @@ type CreateThreadInput struct {
 	Model             string             `json:"model"`
 	AccessMode        AccessMode         `json:"access_mode"`
 	Cwd               string             `json:"cwd,omitempty"`
+	AdditionalDirs    []string           `json:"additional_dirs,omitempty"`
 	ReasoningLevel    llm.ReasoningLevel `json:"reasoning_level,omitempty"`
 	CollaborationMode CollaborationMode  `json:"collaboration_mode,omitempty"`
 }

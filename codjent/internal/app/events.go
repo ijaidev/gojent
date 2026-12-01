@@ -14,6 +14,7 @@ const (
 	EventThinkingDelta    = "thinking_delta"
 	EventToolCall         = "tool_call"
 	EventToolResult       = "tool_result"
+	EventUsage            = "usage"
 	EventApprovalRequired = "approval_required"
 	EventApprovalResolved = "approval_resolved"
 	EventRunCompleted     = "run_completed"
@@ -38,15 +39,17 @@ type RunStartedEvent struct {
 }
 
 // TextDeltaEvent is a chunk of assistant text. Index is the canonical part
-// index.
+// index; Step identifies the model exchange it belongs to.
 type TextDeltaEvent struct {
+	Step  int    `json:"step"`
 	Index int    `json:"index"`
 	Text  string `json:"text"`
 }
 
 // ThinkingDeltaEvent is a chunk of model reasoning. Index is the canonical part
-// index.
+// index; Step identifies the model exchange it belongs to.
 type ThinkingDeltaEvent struct {
+	Step  int    `json:"step"`
 	Index int    `json:"index"`
 	Text  string `json:"text"`
 }
@@ -69,6 +72,14 @@ type ToolResultEvent struct {
 	Output  string `json:"output,omitempty"`
 	Error   string `json:"error,omitempty"`
 	Skipped bool   `json:"skipped,omitempty"`
+}
+
+// UsageEvent reports the token usage of one completed model step. ContextWindow
+// is the model's advertised input limit, or zero when unknown.
+type UsageEvent struct {
+	Step          int       `json:"step"`
+	Usage         llm.Usage `json:"usage"`
+	ContextWindow int       `json:"context_window,omitempty"`
 }
 
 // ApprovalRequiredEvent asks the client to allow or deny a tool call.

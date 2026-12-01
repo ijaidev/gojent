@@ -22,6 +22,7 @@ func TestAreaFor(t *testing.T) {
 		{name: "external provider", path: "providers/anthropic/anthropic.go", want: "provider:anthropic"},
 		{name: "store", path: "stores/sqlite/sqlite.go", want: "store:sqlite"},
 		{name: "codjent app", path: "codjent/internal/app/app.go", want: "codjent/app"},
+		{name: "codjent acp", path: "codjent/internal/acp/server.go", want: "codjent/acp"},
 		{name: "codjent httpapi", path: "codjent/internal/httpapi/api.go", want: "codjent/httpapi"},
 		{name: "codjent provider", path: "codjent/internal/provider/provider.go", want: "codjent/provider"},
 		{name: "codjent store", path: "codjent/internal/store/sqlite/store.go", want: "codjent/store"},
@@ -55,6 +56,7 @@ func TestImportArea(t *testing.T) {
 		{name: "store", importPath: "github.com/ijaidev/gojent/stores/sqlite", want: "store:sqlite", wantOK: true},
 		{name: "tools", importPath: "github.com/ijaidev/gojent/tools/fs", want: "tools", wantOK: true},
 		{name: "codjent app", importPath: "github.com/ijaidev/gojent/codjent/internal/app", want: "codjent/app", wantOK: true},
+		{name: "codjent acp", importPath: "github.com/ijaidev/gojent/codjent/internal/acp", want: "codjent/acp", wantOK: true},
 		{name: "codjent command", importPath: "github.com/ijaidev/gojent/codjent/cmd/codjent", want: "codjent/cmd", wantOK: true},
 		{name: "example", importPath: "github.com/ijaidev/gojent/examples/google", want: "example", wantOK: true},
 		{name: "standard library", importPath: "net/http", want: "", wantOK: false},
@@ -94,6 +96,10 @@ func TestAllowed(t *testing.T) {
 		{name: "app may not import httpapi", from: "codjent/app", to: "codjent/httpapi", want: false},
 		{name: "app may import provider", from: "codjent/app", to: "codjent/provider", want: true},
 		{name: "app may import tools", from: "codjent/app", to: "tools", want: true},
+		{name: "app may not import acp", from: "codjent/app", to: "codjent/acp", want: false},
+		{name: "acp may import app", from: "codjent/acp", to: "codjent/app", want: true},
+		{name: "acp may not import httpapi", from: "codjent/acp", to: "codjent/httpapi", want: false},
+		{name: "acp may not import cmd", from: "codjent/acp", to: "codjent/cmd", want: false},
 		{name: "httpapi may import app", from: "codjent/httpapi", to: "codjent/app", want: true},
 		{name: "httpapi may not import cmd", from: "codjent/httpapi", to: "codjent/cmd", want: false},
 		{name: "provider may import app types", from: "codjent/provider", to: "codjent/app", want: true},
@@ -129,6 +135,7 @@ func TestStdlibOnly(t *testing.T) {
 		{name: "external provider", area: "provider:openai", want: false},
 		{name: "store", area: "store:sqlite", want: false},
 		{name: "codjent app", area: "codjent/app", want: false},
+		{name: "codjent acp", area: "codjent/acp", want: true},
 		{name: "example", area: "example", want: false},
 	}
 	for _, tt := range tests {
@@ -220,6 +227,9 @@ import (
 	_ "github.com/ijaidev/gojent/codjent/internal/app"
 	_ "github.com/ijaidev/gojent/codjent/internal/provider"
 )
+`)
+	writeFile(t, root, "codjent/internal/acp/server.go", `package acp
+import _ "github.com/ijaidev/gojent/codjent/internal/app"
 `)
 	writeFile(t, root, "codjent/cmd/codjent/main.go", `package main
 import (

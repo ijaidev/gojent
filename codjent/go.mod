@@ -11,6 +11,11 @@ require (
 	modernc.org/sqlite v1.55.0
 )
 
+// Build codjent against this repository's root module so unreleased core and
+// tool APIs work in a clean checkout without go.work. Downstream consumers
+// ignore replace directives, so the published module graph is unchanged.
+replace github.com/ijaidev/gojent => ../
+
 require (
 	cloud.google.com/go v0.116.0 // indirect
 	cloud.google.com/go/auth v0.9.3 // indirect
