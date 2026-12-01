@@ -13,7 +13,7 @@ import (
 // ListProviderConfigs implements catalog.Store.
 func (s *Store) ListProviderConfigs(ctx context.Context) ([]*provider.Config, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, format, base_url, default_model, api_key, created_at, updated_at
+		SELECT id, name, format, base_url, default_model, api_key, disabled, created_at, updated_at
 		FROM providers ORDER BY created_at ASC, rowid ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: list providers: %w", err)
@@ -56,7 +56,7 @@ func (s *Store) ListProviderConfigs(ctx context.Context) ([]*provider.Config, er
 // GetProviderConfig implements catalog.Store.
 func (s *Store) GetProviderConfig(ctx context.Context, id string) (*provider.Config, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, name, format, base_url, default_model, api_key, created_at, updated_at
+		SELECT id, name, format, base_url, default_model, api_key, disabled, created_at, updated_at
 		FROM providers WHERE id = ?`, id)
 	config, err := scanProvider(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -91,10 +91,10 @@ func (s *Store) CreateProviderConfig(ctx context.Context, config *provider.Confi
 	defer func() { _ = tx.Rollback() }()
 
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO providers (id, name, format, base_url, default_model, api_key, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		INSERT INTO providers (id, name, format, base_url, default_model, api_key, disabled, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		config.ID, config.Name, string(config.Format), config.BaseURL, config.DefaultModel,
-		config.APIKey, formatTime(config.CreatedAt), formatTime(config.UpdatedAt),
+		config.APIKey, boolInt(config.Disabled), formatTime(config.CreatedAt), formatTime(config.UpdatedAt),
 	); err != nil {
 		return fmt.Errorf("sqlite: create provider: %w", err)
 	}
@@ -124,10 +124,10 @@ func (s *Store) UpdateProviderConfig(ctx context.Context, config *provider.Confi
 
 	result, err := tx.ExecContext(ctx, `
 		UPDATE providers
-		SET name = ?, format = ?, base_url = ?, default_model = ?, api_key = ?, updated_at = ?
+		SET name = ?, format = ?, base_url = ?, default_model = ?, api_key = ?, disabled = ?, updated_at = ?
 		WHERE id = ?`,
 		config.Name, string(config.Format), config.BaseURL, config.DefaultModel,
-		config.APIKey, formatTime(config.UpdatedAt), config.ID,
+		config.APIKey, boolInt(config.Disabled), formatTime(config.UpdatedAt), config.ID,
 	)
 	if err != nil {
 		return fmt.Errorf("sqlite: update provider: %w", err)
@@ -285,17 +285,26 @@ func scanProvider(row scanner) (*provider.Config, error) {
 	var (
 		config    provider.Config
 		format    string
+		disabled  int
 		createdAt string
 		updatedAt string
 	)
 	if err := row.Scan(
 		&config.ID, &config.Name, &format, &config.BaseURL, &config.DefaultModel,
-		&config.APIKey, &createdAt, &updatedAt,
+		&config.APIKey, &disabled, &createdAt, &updatedAt,
 	); err != nil {
 		return nil, err
 	}
 	config.Format = provider.Format(format)
+	config.Disabled = disabled != 0
 	config.CreatedAt = parseTime(createdAt)
 	config.UpdatedAt = parseTime(updatedAt)
 	return &config, nil
+}
+
+func boolInt(value bool) int {
+	if value {
+		return 1
+	}
+	return 0
 }
