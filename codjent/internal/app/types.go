@@ -49,15 +49,76 @@ func (m AccessMode) Valid() bool {
 	return m == AccessAsk || m == AccessFull
 }
 
+// CollaborationMode controls how a thread collaborates: execute normally or
+// plan before touching the workspace.
+type CollaborationMode string
+
+const (
+	// CollaborationDefault executes tools normally.
+	CollaborationDefault CollaborationMode = "default"
+	// CollaborationPlan restricts mutating tools to planning.
+	CollaborationPlan CollaborationMode = "plan"
+	// DefaultCollaborationMode is the safe default.
+	DefaultCollaborationMode = CollaborationDefault
+)
+
+// Valid reports whether the mode is recognized.
+func (m CollaborationMode) Valid() bool {
+	return m == CollaborationDefault || m == CollaborationPlan
+}
+
+// validReasoningLevel reports whether a thread reasoning level is recognized.
+// The empty level means the agent default.
+func validReasoningLevel(level llm.ReasoningLevel) bool {
+	switch level {
+	case "", llm.ReasoningLevelNone, llm.ReasoningLevelMinimal,
+		llm.ReasoningLevelLow, llm.ReasoningLevelMedium, llm.ReasoningLevelHigh:
+		return true
+	default:
+		return false
+	}
+}
+
+// DefaultThreadPageLimit is the page size used when a caller omits a limit.
+const DefaultThreadPageLimit = 50
+
+// MaxThreadPageLimit caps a caller-requested page size.
+const MaxThreadPageLimit = 200
+
 // Thread is a persisted conversation and its model settings.
 type Thread struct {
-	ID         string     `json:"id"`
-	Title      string     `json:"title"`
-	Provider   string     `json:"provider"`
-	Model      string     `json:"model"`
-	AccessMode AccessMode `json:"access_mode"`
-	CreatedAt  time.Time  `json:"created_at"`
-	UpdatedAt  time.Time  `json:"updated_at"`
+	ID                string             `json:"id"`
+	Title             string             `json:"title"`
+	Provider          string             `json:"provider"`
+	Model             string             `json:"model"`
+	AccessMode        AccessMode         `json:"access_mode"`
+	Cwd               string             `json:"cwd"`
+	ReasoningLevel    llm.ReasoningLevel `json:"reasoning_level,omitempty"`
+	CollaborationMode CollaborationMode  `json:"collaboration_mode"`
+	CreatedAt         time.Time          `json:"created_at"`
+	UpdatedAt         time.Time          `json:"updated_at"`
+}
+
+// ThreadCursor marks a page boundary in a thread listing.
+type ThreadCursor struct {
+	UpdatedAt time.Time `json:"updated_at"`
+	ID        string    `json:"id"`
+}
+
+// ThreadFilter selects a page of threads. An empty Cwd matches every workspace.
+// IncludeUnassigned also matches threads whose cwd is empty because they
+// predate per-thread workspaces; the service resolves those to its workspace.
+type ThreadFilter struct {
+	Cwd               string
+	After             *ThreadCursor
+	Limit             int
+	IncludeUnassigned bool
+}
+
+// ThreadPage is one page of threads. Next is set only when another page exists.
+type ThreadPage struct {
+	Threads []*Thread     `json:"threads"`
+	Next    *ThreadCursor `json:"next,omitempty"`
 }
 
 // Message is one persisted conversation message: the canonical provider-neutral
@@ -352,10 +413,13 @@ func reasoningText(parts []llm.Part) string {
 
 // CreateThreadInput is the request body for creating a thread.
 type CreateThreadInput struct {
-	Title      string     `json:"title"`
-	Provider   string     `json:"provider"`
-	Model      string     `json:"model"`
-	AccessMode AccessMode `json:"access_mode"`
+	Title             string             `json:"title"`
+	Provider          string             `json:"provider"`
+	Model             string             `json:"model"`
+	AccessMode        AccessMode         `json:"access_mode"`
+	Cwd               string             `json:"cwd,omitempty"`
+	ReasoningLevel    llm.ReasoningLevel `json:"reasoning_level,omitempty"`
+	CollaborationMode CollaborationMode  `json:"collaboration_mode,omitempty"`
 }
 
 // StartMessageInput is the request body for starting a user message. Content
@@ -367,10 +431,13 @@ type StartMessageInput struct {
 
 // UpdateThreadInput is a partial thread update.
 type UpdateThreadInput struct {
-	Title      *string     `json:"title,omitempty"`
-	Provider   *string     `json:"provider,omitempty"`
-	Model      *string     `json:"model,omitempty"`
-	AccessMode *AccessMode `json:"access_mode,omitempty"`
+	Title             *string             `json:"title,omitempty"`
+	Provider          *string             `json:"provider,omitempty"`
+	Model             *string             `json:"model,omitempty"`
+	AccessMode        *AccessMode         `json:"access_mode,omitempty"`
+	Cwd               *string             `json:"cwd,omitempty"`
+	ReasoningLevel    *llm.ReasoningLevel `json:"reasoning_level,omitempty"`
+	CollaborationMode *CollaborationMode  `json:"collaboration_mode,omitempty"`
 }
 
 // ThreadDetail is a thread with its full transcript.
