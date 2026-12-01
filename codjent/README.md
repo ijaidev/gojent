@@ -97,17 +97,23 @@ codjent acp --data-dir /path/to/codjent-data
 
 It accepts the same configuration flags as the HTTP server and writes every
 diagnostic to stderr; stdout carries protocol frames only. The tracer supports
-`initialize`, `session/new` (including `cwd`, `additionalDirectories`, and
-per-session `configOptions`), `session/set_config_option`, `session/prompt`
-(text, PNG/JPEG/WebP images, resources, and resource links), and
-`session/cancel`. In ACP sessions every mutating tool (`write_file`,
-`edit_file`, `execute_command`, `kill_process`, and non-read-only external
-tools) asks `session/request_permission` with `allow_once`, `allow_always`,
-`reject_once`, and `reject_always`; the always choices are remembered for that
-session only. `tool_call` and `tool_call_update` updates report the ACP `kind`,
-descriptive titles, affected `locations`, and inline `diff` blocks for file
-writes and edits. Plan-mode enforcement, per-session MCP servers, and session
-list/resume/fork/delete are later milestones.
+`initialize`, `session/new` (including `cwd`, `additionalDirectories`,
+`mcpServers`, and per-session `configOptions`), `session/set_config_option`,
+`session/prompt` (text, PNG/JPEG/WebP images, resources, and resource links),
+and `session/cancel`. `session/new` connects client-supplied stdio and
+Streamable HTTP MCP servers, registers their tools for the session, adds their
+server instructions to the run's system context, and reports MCP identity
+metadata on tool calls. One unreachable MCP server does not prevent the session
+or the healthy servers from working, and every session client is closed when
+the ACP connection ends. MCP environment values and HTTP headers are never
+written to ACP updates, errors, logs, or transcripts. In ACP sessions every
+mutating tool (`write_file`, `edit_file`, `execute_command`, `kill_process`,
+and non-read-only external tools) asks `session/request_permission` with
+`allow_once`, `allow_always`, `reject_once`, and `reject_always`; the always
+choices are remembered for that session only. `tool_call` and
+`tool_call_update` updates report the ACP `kind`, descriptive titles, affected
+`locations`, and inline `diff` blocks for file writes and edits. Plan-mode
+enforcement and session list/resume/fork/delete are later milestones.
 
 ## Frontend
 

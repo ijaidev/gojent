@@ -23,6 +23,7 @@ import (
 	"github.com/ijaidev/gojent/codjent/internal/app"
 	"github.com/ijaidev/gojent/codjent/internal/provider"
 	"github.com/ijaidev/gojent/core/llm"
+	"github.com/ijaidev/gojent/mcp"
 )
 
 const defaultMaxMessageBytes = 32 << 20
@@ -50,6 +51,7 @@ type session struct {
 	cwd           string
 	roots         []string
 	resolvedRoots []string
+	mcp           *sessionMCP
 
 	mu          sync.Mutex
 	activeRun   string
@@ -109,6 +111,7 @@ func (s *Server) Serve(ctx context.Context) error {
 		s.handle(ctx, append([]byte(nil), line...))
 	}
 	s.cancelAll()
+	s.closeMCPClients()
 
 	err := scanner.Err()
 	if err == nil || ctx.Err() != nil || errors.Is(err, os.ErrClosed) {
@@ -158,7 +161,7 @@ func (s *Server) dispatch(ctx context.Context, request rpcRequest) (any, *rpcErr
 	case "initialize":
 		return s.initialize(request.Params)
 	case "session/new":
-		return s.newSession(request.Params)
+		return s.newSession(ctx, request.Params)
 	case "session/set_config_option":
 		return s.setConfigOption(request.Params)
 	case "session/prompt":
@@ -215,7 +218,7 @@ func (s *Server) initialize(raw json.RawMessage) (any, *rpcError) {
 	}, nil
 }
 
-func (s *Server) newSession(raw json.RawMessage) (any, *rpcError) {
+func (s *Server) newSession(ctx context.Context, raw json.RawMessage) (any, *rpcError) {
 	var params newSessionParams
 	if err := decodeParams(raw, &params); err != nil {
 		return nil, err
@@ -228,17 +231,31 @@ func (s *Server) newSession(raw json.RawMessage) (any, *rpcError) {
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
-	if len(params.MCPServers) > 0 {
-		// Per-session MCP injection is a later ACP ticket. Accept the field so
-		// clients can connect, but never log server names, env, or headers.
-		s.logger.Printf("session/new: ignoring %d MCP server(s); per-session MCP is not implemented", len(params.MCPServers))
+	mcpConfigs, rpcErr := parseMCPServers(params.MCPServers)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	for index := range mcpConfigs {
+		if mcpConfigs[index].Command != "" {
+			// ACP asks agents to launch stdio servers with the session cwd.
+			mcpConfigs[index].Dir = cwd
+		}
+	}
+	mcpSession, statuses, mcpErr := connectSessionMCP(ctx, mcpConfigs)
+	if mcpErr != nil {
+		_ = mcpSession.close()
+		// Connection failures are reported per server in statuses; an error
+		// here is a configuration problem. Keep values out of the response.
+		s.logger.Printf("session/new: mcp configuration: %v", mcpErr)
+		return nil, invalidParams("mcpServers: invalid configuration")
 	}
 
-	thread, err := s.service.CreateThread(context.Background(), app.CreateThreadInput{
+	thread, err := s.service.CreateThread(ctx, app.CreateThreadInput{
 		Cwd:            cwd,
 		AdditionalDirs: additionalDirs,
 	})
 	if err != nil {
+		_ = mcpSession.close()
 		return nil, mapAppError(err, "")
 	}
 
@@ -248,17 +265,52 @@ func (s *Server) newSession(raw json.RawMessage) (any, *rpcError) {
 		cwd:           thread.Cwd,
 		roots:         roots,
 		resolvedRoots: resolveSessionRoots(roots),
+		mcp:           mcpSession,
 		idempotent:    make(map[string]string),
 		permissions:   make(map[string]string),
 	}
 	s.mu.Lock()
 	s.sessions[thread.ID] = sess
 	s.mu.Unlock()
+	s.logMCPStatuses(statuses)
+	if mcpSession != nil && mcpSession.toolsErr != nil {
+		s.logger.Printf("session/new: MCP tools unavailable: %v", mcpSession.toolsErr)
+	}
 
 	return map[string]any{
 		"sessionId":     thread.ID,
 		"configOptions": s.configOptions(thread),
 	}, nil
+}
+
+// logMCPStatuses reports failed servers without environment values, headers, or
+// endpoint credentials. Healthy servers stay quiet.
+func (s *Server) logMCPStatuses(statuses []mcp.ServerStatus) {
+	for _, status := range statuses {
+		if status.Status == mcp.StatusConnected {
+			continue
+		}
+		s.logger.Printf("session/new: MCP server %q is %s", status.Name, status.Status)
+		if status.Err != nil {
+			s.logger.Printf("session/new: MCP server %q: %v", status.Name, status.Err)
+		}
+	}
+}
+
+// closeMCPClients stops every session MCP client, including stdio
+// subprocesses and notification goroutines, when the connection ends.
+func (s *Server) closeMCPClients() {
+	s.mu.Lock()
+	sessions := make([]*session, 0, len(s.sessions))
+	for _, sess := range s.sessions {
+		sessions = append(sessions, sess)
+	}
+	s.mu.Unlock()
+	for _, sess := range sessions {
+		if err := sess.closeMCP(); err != nil {
+			s.logger.Printf("session %s: close MCP: %v", sess.id, err)
+		}
+	}
 }
 
 func (s *Server) setConfigOption(raw json.RawMessage) (any, *rpcError) {

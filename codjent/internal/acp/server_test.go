@@ -2,10 +2,12 @@ package acp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,10 +44,30 @@ type harness struct {
 	done     chan error
 	readErr  chan error
 	messages chan map[string]any
+	logs     *lockedBuffer
 
 	stopOnce sync.Once
 	stopErr  error
 	pending  []map[string]any
+}
+
+// lockedBuffer captures stderr diagnostics for tests that assert secrets never
+// reach logs.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(data []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(data)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 func newHarness(t *testing.T, newModel func() llm.Model) *harness {
@@ -84,7 +106,8 @@ func newHarness(t *testing.T, newModel func() llm.Model) *harness {
 
 	inReader, inWriter := io.Pipe()
 	outReader, outWriter := io.Pipe()
-	server, err := New(service, inReader, outWriter)
+	logs := &lockedBuffer{}
+	server, err := New(service, inReader, outWriter, WithLogger(log.New(logs, "", 0)))
 	if err != nil {
 		t.Fatalf("acp.New: %v", err)
 	}
@@ -97,6 +120,7 @@ func newHarness(t *testing.T, newModel func() llm.Model) *harness {
 		done:     make(chan error, 1),
 		readErr:  make(chan error, 1),
 		messages: make(chan map[string]any, 256),
+		logs:     logs,
 	}
 	go func() {
 		h.done <- server.Serve(ctx)
