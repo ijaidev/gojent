@@ -106,7 +106,11 @@ tools) asks `session/request_permission` with `allow_once`, `allow_always`,
 `reject_once`, and `reject_always`; the always choices are remembered for that
 session only. `tool_call` and `tool_call_update` updates report the ACP `kind`,
 descriptive titles, affected `locations`, and inline `diff` blocks for file
-writes and edits. Plan-mode enforcement, per-session MCP servers, and session
+writes and edits. `execute_command` also reports an agent-owned terminal: a
+`terminal_update` on start with the command and working directory, base64
+`terminal_output_chunk` updates for live stdout/stderr, a final
+`terminal_update` with `exitStatus`, and a `terminal` content block linking it
+to the tool call. Plan-mode enforcement, per-session MCP servers, and session
 list/resume/fork/delete are later milestones.
 
 ## Frontend
