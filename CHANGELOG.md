@@ -13,6 +13,14 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 Changes land here until a release. When cutting a version, move the entries
 under a new `## [x.y.z] - YYYY-MM-DD` heading.
 
+### Added
+
+- `exec.ManagerConfig.AdditionalDirs` for symlink-safe working-directory
+  containment across multiple roots, including without a `BaseDir`.
+- `exec.ManagerConfig.Observer` for live managed-process start, stdout/stderr
+  output, and exit events, with copied output chunks and recovered observer
+  panics.
+
 ## [0.2.0] - 2026-11-11
 
 ### Added
