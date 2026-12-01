@@ -199,7 +199,7 @@ func (s *Server) streamRun(ctx context.Context, sess *session, runID string) {
 
 	backlog, live, cancel, err := s.service.Subscribe(runID, 0)
 	if err != nil {
-		s.notifyIdle(sess.id, "error", err.Error())
+		s.notifyIdle(sess.id, "error", err.Error(), nil)
 		return
 	}
 	defer cancel()
@@ -322,14 +322,12 @@ func (s *runStreamState) handle(event app.Event) bool {
 			completed = app.RunCompletedEvent{}
 		}
 		s.lastUsage = completed.Usage
-		s.finalUsage()
 		s.sess.clearActive(s.runID)
-		s.server.notifyIdle(s.sessionID, stopReason(completed.FinishReason), "")
+		s.server.notifyIdle(s.sessionID, stopReason(completed.FinishReason), "", &completed.Usage)
 		return true
 	case app.EventRunCanceled:
-		s.finalUsage()
 		s.sess.clearActive(s.runID)
-		s.server.notifyIdle(s.sessionID, "cancelled", "") //nolint:misspell // ACP defines the British spelling.
+		s.server.notifyIdle(s.sessionID, "cancelled", "", s.usagePointer()) //nolint:misspell // ACP defines the British spelling.
 		return true
 	case app.EventRunFailed:
 		failed, ok := event.Data.(app.RunFailedEvent)
@@ -337,20 +335,31 @@ func (s *runStreamState) handle(event app.Event) bool {
 		if ok && failed.Error != "" {
 			message = failed.Error
 		}
-		s.finalUsage()
 		s.sess.clearActive(s.runID)
-		s.server.notifyIdle(s.sessionID, "error", message)
+		s.server.notifyIdle(s.sessionID, "error", message, s.usagePointer())
 		return true
 	}
 	return false
+}
+
+func (s *runStreamState) usagePointer() *llm.Usage {
+	if s.lastUsage.TotalTokens == 0 && s.lastUsage.PromptTokens == 0 && s.lastUsage.CompletionTokens == 0 {
+		return nil
+	}
+	usage := s.lastUsage
+	return &usage
 }
 
 func (s *runStreamState) toolCall(call app.ToolCallEvent, status string) {
 	if call.ID == "" {
 		return
 	}
+	sessionUpdate := "tool_call_update"
+	if status == "pending" {
+		sessionUpdate = "tool_call"
+	}
 	update := map[string]any{
-		"sessionUpdate": "tool_call_update",
+		"sessionUpdate": sessionUpdate,
 		"toolCallId":    call.ID,
 		"title":         toolTitle(call.Name),
 		"name":          call.Name,
@@ -416,24 +425,9 @@ func (s *runStreamState) usage(event app.UsageEvent) {
 	})
 }
 
-func (s *runStreamState) finalUsage() {
-	used, size := usageCounts(s.lastUsage, s.contextWindow)
-	if used <= 0 {
-		return
-	}
-	s.server.notify("session/update", map[string]any{
-		"sessionId": s.sessionID,
-		"update": map[string]any{
-			"sessionUpdate": "usage_update",
-			"used":          used,
-			"size":          size,
-		},
-	})
-}
-
 func (s *runStreamState) fail(message string) {
 	s.sess.clearActive(s.runID)
-	s.server.notifyIdle(s.sessionID, "error", message)
+	s.server.notifyIdle(s.sessionID, "error", message, s.usagePointer())
 }
 
 func usageCounts(usage llm.Usage, contextWindow int) (used, size int) {
@@ -513,11 +507,14 @@ func toolTitle(name string) string {
 	}
 }
 
-func (s *Server) notifyIdle(sessionID, reason, message string) {
+func (s *Server) notifyIdle(sessionID, reason, message string, usage *llm.Usage) {
 	update := map[string]any{
 		"sessionUpdate": "state_update",
 		"state":         "idle",
 		"stopReason":    reason,
+	}
+	if usage != nil {
+		update["usage"] = usageObject(*usage)
 	}
 	if reason == "error" && message != "" {
 		update["error"] = map[string]any{
@@ -529,4 +526,23 @@ func (s *Server) notifyIdle(sessionID, reason, message string) {
 		"sessionId": sessionID,
 		"update":    update,
 	})
+}
+
+func usageObject(usage llm.Usage) map[string]any {
+	total := usage.TotalTokens
+	if total == 0 {
+		total = usage.PromptTokens + usage.CompletionTokens
+	}
+	object := map[string]any{
+		"inputTokens":  usage.PromptTokens,
+		"outputTokens": usage.CompletionTokens,
+		"totalTokens":  total,
+	}
+	if usage.ReasoningTokens > 0 {
+		object["thoughtTokens"] = usage.ReasoningTokens
+	}
+	if usage.CachedTokens > 0 {
+		object["cachedReadTokens"] = usage.CachedTokens
+	}
+	return object
 }

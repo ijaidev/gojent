@@ -681,7 +681,8 @@ func (s *Service) execute(r *run) {
 			}
 			emitToolResult(r, typed)
 		case agent.StepEnd:
-			if typed.Err == nil && typed.Usage.TotalTokens > 0 {
+			if typed.Err == nil && (typed.Usage.TotalTokens > 0 ||
+				typed.Usage.PromptTokens > 0 || typed.Usage.CompletionTokens > 0) {
 				r.emit(EventUsage, UsageEvent{
 					Step:          typed.Step,
 					Usage:         typed.Usage,

@@ -455,7 +455,16 @@ const testPNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPh
 
 func TestPromptStreamsTextThoughtImageAndUsage(t *testing.T) {
 	h := newHarness(t, func() llm.Model {
-		return mockllm.New("hello from codjent").ApplyOptions(mockllm.WithReasoning("thinking about it"))
+		return mockllm.New("hello from codjent").ApplyOptions(
+			mockllm.WithReasoning("thinking about it"),
+			mockllm.WithUsage(llm.Usage{
+				PromptTokens:     10,
+				CompletionTokens: 20,
+				TotalTokens:      30,
+				ReasoningTokens:  3,
+				CachedTokens:     4,
+			}),
+		)
 	})
 	initializeHarness(t, h)
 	sessionID := createSession(t, h, 2, t.TempDir(), nil)
@@ -474,6 +483,7 @@ func TestPromptStreamsTextThoughtImageAndUsage(t *testing.T) {
 	}
 
 	var sawThought, sawText, sawUsage, sawIdle bool
+	usageUpdates := 0
 	for !sawIdle {
 		update := h.nextUpdate("")
 		switch update["sessionUpdate"] {
@@ -483,6 +493,7 @@ func TestPromptStreamsTextThoughtImageAndUsage(t *testing.T) {
 			sawText = true
 		case "usage_update":
 			sawUsage = true
+			usageUpdates++
 			if _, ok := update["used"].(float64); !ok {
 				t.Fatalf("usage_update used = %v", update["used"])
 			}
@@ -495,11 +506,22 @@ func TestPromptStreamsTextThoughtImageAndUsage(t *testing.T) {
 				if update["stopReason"] != "end_turn" {
 					t.Fatalf("stopReason = %v", update["stopReason"])
 				}
+				usage, _ := update["usage"].(map[string]any)
+				if usage["inputTokens"] != float64(10) || usage["outputTokens"] != float64(20) ||
+					usage["totalTokens"] != float64(30) {
+					t.Fatalf("terminal usage = %v", usage)
+				}
+				if usage["thoughtTokens"] != float64(3) || usage["cachedReadTokens"] != float64(4) {
+					t.Fatalf("terminal optional usage = %v", usage)
+				}
 			}
 		}
 	}
 	if !sawThought || !sawText || !sawUsage {
 		t.Fatalf("stream coverage: thought=%t text=%t usage=%t", sawThought, sawText, sawUsage)
+	}
+	if usageUpdates != 1 {
+		t.Fatalf("usage_update count = %d, want one per-step update without a terminal duplicate", usageUpdates)
 	}
 
 	detail, err := h.service.GetThread(context.Background(), sessionID)
@@ -579,9 +601,17 @@ func TestSessionRootsContainACPControlledTools(t *testing.T) {
 
 	toolStatus := make(map[string]string)
 	toolText := make(map[string]string)
+	sawToolCall := false
 	for {
 		update := h.nextUpdate("")
-		if update["sessionUpdate"] == "tool_call_update" {
+		switch update["sessionUpdate"] {
+		case "tool_call":
+			sawToolCall = true
+			if update["status"] != "pending" {
+				t.Fatalf("initial tool_call status = %v, want pending", update["status"])
+			}
+			continue
+		case "tool_call_update":
 			id, _ := update["toolCallId"].(string)
 			if status, ok := update["status"].(string); ok {
 				toolStatus[id] = status
@@ -600,6 +630,9 @@ func TestSessionRootsContainACPControlledTools(t *testing.T) {
 			t.Fatalf("stopReason = %v", update["stopReason"])
 		}
 		break
+	}
+	if !sawToolCall {
+		t.Fatal("no initial tool_call session update")
 	}
 
 	if toolStatus["call_glob"] != "completed" {
