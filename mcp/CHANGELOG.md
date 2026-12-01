@@ -9,6 +9,12 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 ## [Unreleased]
 
+### Added
+
+- `Client.ToolOrigin` returns the exact configured server name and raw MCP
+  tool name behind a normalized tool name, following catalog refreshes,
+  reconnects, and close.
+
 ## [0.1.0] - 2026-11-29
 
 ### Added
