@@ -41,6 +41,14 @@ type ManagerConfig struct {
 	// BaseDir bounds working directories when set. It is not a sandbox:
 	// commands still run with the host user's permissions.
 	BaseDir string
+	// AdditionalDirs are extra roots that working directories may use
+	// alongside BaseDir. Containment compares symlink-resolved paths, so a
+	// path or symlink must resolve inside BaseDir or one of these directories.
+	// They also enforce containment when BaseDir is empty.
+	AdditionalDirs []string
+	// Observer receives live process lifecycle and stdout/stderr events. It is
+	// optional; nil disables observation.
+	Observer ProcessObserver
 	// MaxProcesses is the number of concurrently running processes.
 	MaxProcesses int
 	// MaxFinished is the number of finished process records retained for late
@@ -91,6 +99,20 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 			return nil, fmt.Errorf("exec: resolve base directory: %w", err)
 		}
 		cfg.BaseDir = filepath.Clean(abs)
+	}
+	if len(cfg.AdditionalDirs) > 0 {
+		additional := make([]string, 0, len(cfg.AdditionalDirs))
+		for i, dir := range cfg.AdditionalDirs {
+			if strings.TrimSpace(dir) == "" {
+				return nil, fmt.Errorf("exec: additional directory %d is blank", i)
+			}
+			abs, err := filepath.Abs(dir)
+			if err != nil {
+				return nil, fmt.Errorf("exec: resolve additional directory: %w", err)
+			}
+			additional = append(additional, filepath.Clean(abs))
+		}
+		cfg.AdditionalDirs = additional
 	}
 	if cfg.MaxProcesses <= 0 {
 		cfg.MaxProcesses = defaultProcessMax
@@ -145,7 +167,9 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 
 // Config returns a copy of the effective configuration.
 func (m *Manager) Config() ManagerConfig {
-	return m.cfg
+	cfg := m.cfg
+	cfg.AdditionalDirs = append([]string(nil), m.cfg.AdditionalDirs...)
+	return cfg
 }
 
 // Start launches a process. Once started, the process is owned by the manager
@@ -176,7 +200,7 @@ func (m *Manager) Start(ctx context.Context, spec Spec) (Snapshot, error) {
 	if lifetime > m.cfg.MaxLifetime {
 		lifetime = m.cfg.MaxLifetime
 	}
-	workDir, err := resolveWorkDir(m.cfg.BaseDir, spec.WorkingDir)
+	workDir, err := resolveWorkDir(m.cfg.BaseDir, m.cfg.AdditionalDirs, spec.WorkingDir)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -201,7 +225,7 @@ func (m *Manager) Start(ctx context.Context, spec Spec) (Snapshot, error) {
 		m.mu.Unlock()
 		return Snapshot{}, fmt.Errorf("%w: %d running", ErrProcessLimit, running)
 	}
-	p := newProcess(id, kind, spec.Command, workDir, m.cfg.StreamBytes, m.cfg.BufferBytes)
+	p := newProcess(id, kind, spec.Command, workDir, m.cfg.StreamBytes, m.cfg.BufferBytes, m.cfg.Observer)
 	m.processes[id] = p
 	m.mu.Unlock()
 
@@ -221,6 +245,10 @@ func (m *Manager) Start(ctx context.Context, spec Spec) (Snapshot, error) {
 		return Snapshot{}, fmt.Errorf("exec: start command: %w", err)
 	}
 
+	// Capture the start snapshot before reaping so it reports the running
+	// state, and before emitting so later output is not repeated in it.
+	startSnap := p.snapshot(time.Now())
+
 	// Reap immediately so a cancellation race or a very short-lived command
 	// still has an owner that calls Wait. The lifetime timer is armed before
 	// the reaper can observe it, and the reaper stops it on exit.
@@ -234,6 +262,13 @@ func (m *Manager) Start(ctx context.Context, spec Spec) (Snapshot, error) {
 		p.mu.Unlock()
 	}
 	go p.reap()
+
+	// Deliver the start event after enforcement and reaping are running, so a
+	// slow observer cannot delay the lifetime timer or process cleanup. Output
+	// writers and the exit event wait on startEventDone, preserving
+	// start, output, exit order even when the command writes immediately.
+	p.emitStart(startSnap)
+	close(p.startEventDone)
 
 	// If the call was canceled between Start and the result being delivered,
 	// do not leave an invisible process behind. The agent will not receive the
@@ -568,31 +603,111 @@ func newProcessID() (string, error) {
 	return "proc_" + hex.EncodeToString(raw[:]), nil
 }
 
-func resolveWorkDir(base, requested string) (string, error) {
-	if requested == "" {
-		return base, nil
+func resolveWorkDir(base string, additional []string, requested string) (string, error) {
+	roots := make([]string, 0, len(additional)+1)
+	if base != "" {
+		roots = append(roots, base)
 	}
-	if base == "" {
-		if filepath.IsAbs(requested) {
-			return filepath.Clean(requested), nil
+	roots = append(roots, additional...)
+
+	if requested == "" {
+		if base != "" {
+			resolved, err := evalSymlinksAllowMissing(base)
+			if err != nil {
+				return "", fmt.Errorf("exec: resolve base directory: %w", err)
+			}
+			return resolved, nil
 		}
-		abs, err := filepath.Abs(requested)
+		if len(roots) == 0 {
+			return "", nil
+		}
+		// With only additional roots, an omitted working directory still
+		// inherits the host process working directory. Resolve it so it is
+		// checked against those roots instead of silently escaping them.
+		cwd, err := os.Getwd()
 		if err != nil {
 			return "", fmt.Errorf("exec: resolve working directory: %w", err)
 		}
-		return abs, nil
+		requested = cwd
 	}
-	abs := requested
-	if !filepath.IsAbs(abs) {
-		abs = filepath.Join(base, requested)
+
+	var abs string
+	switch {
+	case filepath.IsAbs(requested):
+		abs = filepath.Clean(requested)
+	case base != "":
+		abs = filepath.Clean(filepath.Join(base, requested))
+	default:
+		var err error
+		abs, err = filepath.Abs(requested)
+		if err != nil {
+			return "", fmt.Errorf("exec: resolve working directory: %w", err)
+		}
+		abs = filepath.Clean(abs)
 	}
-	abs = filepath.Clean(abs)
-	rel, err := filepath.Rel(base, abs)
+
+	if len(roots) == 0 {
+		resolved, err := evalSymlinksAllowMissing(abs)
+		if err != nil {
+			return "", fmt.Errorf("exec: resolve working directory: %w", err)
+		}
+		return resolved, nil
+	}
+
+	// Compare fully resolved paths so a symlink inside a root cannot smuggle
+	// a process outside it. Components that do not exist yet are allowed
+	// through; the command start reports a missing directory itself.
+	resolved, err := evalSymlinksAllowMissing(abs)
 	if err != nil {
-		return "", fmt.Errorf("%w: %s", ErrWorkingDirOutsideBase, requested)
+		return "", fmt.Errorf("exec: resolve working directory: %w", err)
 	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("%w: %s", ErrWorkingDirOutsideBase, requested)
+	accessible := 0
+	var resolveErr error
+	for _, root := range roots {
+		resolvedRoot, err := evalSymlinksAllowMissing(root)
+		if err != nil {
+			// A broken or unreadable root must not hide a later valid root.
+			if resolveErr == nil {
+				resolveErr = err
+			}
+			continue
+		}
+		accessible++
+		rel, err := filepath.Rel(resolvedRoot, resolved)
+		if err != nil {
+			continue
+		}
+		if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		// Run from the resolved path so a symlink swap after validation
+		// cannot move the child outside the allowed roots.
+		return resolved, nil
 	}
-	return abs, nil
+	if accessible == 0 && resolveErr != nil {
+		return "", fmt.Errorf("exec: resolve allowed directory: %w", resolveErr)
+	}
+	return "", fmt.Errorf("%w: %s", ErrWorkingDirOutsideBase, requested)
+}
+
+// evalSymlinksAllowMissing resolves symlinks for the deepest existing ancestor
+// of path and re-attaches the components that do not exist yet.
+func evalSymlinksAllowMissing(path string) (string, error) {
+	current := path
+	remainder := ""
+	for {
+		resolved, err := filepath.EvalSymlinks(current)
+		if err == nil {
+			return filepath.Join(resolved, remainder), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return "", err
+		}
+		remainder = filepath.Join(filepath.Base(current), remainder)
+		current = parent
+	}
 }
