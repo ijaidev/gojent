@@ -132,18 +132,21 @@ type StreamOutput struct {
 }
 
 type process struct {
-	id       string
-	kind     ProcessKind
-	cmd      *osExec.Cmd
-	command  string
-	workDir  string
-	started  time.Time
-	stdout   *boundedBuffer
-	stderr   *boundedBuffer
-	combined *boundedBuffer
-	lastOut  atomic.Int64
-	timer    *time.Timer
-	done     chan struct{}
+	id             string
+	kind           ProcessKind
+	cmd            *osExec.Cmd
+	command        string
+	workDir        string
+	started        time.Time
+	stdout         *boundedBuffer
+	stderr         *boundedBuffer
+	combined       *boundedBuffer
+	observer       ProcessObserver
+	observeMu      sync.Mutex
+	startEventDone chan struct{}
+	lastOut        atomic.Int64
+	timer          *time.Timer
+	done           chan struct{}
 
 	mu         sync.Mutex
 	status     ProcessStatus
@@ -154,25 +157,27 @@ type process struct {
 	waitErr    string
 }
 
-func newProcess(id string, kind ProcessKind, command, workDir string, streamBytes, bufferBytes int) *process {
+func newProcess(id string, kind ProcessKind, command, workDir string, streamBytes, bufferBytes int, observer ProcessObserver) *process {
 	return &process{
-		id:       id,
-		kind:     kind,
-		command:  command,
-		workDir:  workDir,
-		started:  time.Now(),
-		stdout:   newBoundedBuffer(streamBytes),
-		stderr:   newBoundedBuffer(streamBytes),
-		combined: newBoundedBuffer(bufferBytes),
-		status:   ProcessRunning,
-		done:     make(chan struct{}),
+		id:             id,
+		kind:           kind,
+		command:        command,
+		workDir:        workDir,
+		started:        time.Now(),
+		stdout:         newBoundedBuffer(streamBytes),
+		stderr:         newBoundedBuffer(streamBytes),
+		combined:       newBoundedBuffer(bufferBytes),
+		observer:       observer,
+		startEventDone: make(chan struct{}),
+		status:         ProcessRunning,
+		done:           make(chan struct{}),
 	}
 }
 
 func (p *process) attach(cmd *osExec.Cmd) {
 	p.cmd = cmd
-	cmd.Stdout = &processWriter{process: p, stream: p.stdout}
-	cmd.Stderr = &processWriter{process: p, stream: p.stderr}
+	cmd.Stdout = &processWriter{process: p, stream: p.stdout, name: ProcessStdout}
+	cmd.Stderr = &processWriter{process: p, stream: p.stderr, name: ProcessStderr}
 }
 
 // reap waits for the command and publishes its final state. It is the only
@@ -230,6 +235,7 @@ func (p *process) reap() {
 	p.stdout.Close()
 	p.stderr.Close()
 	p.combined.Close()
+	p.emitExit()
 	close(p.done)
 }
 
@@ -361,6 +367,7 @@ func (p *process) read(ctx context.Context, cursor int64, maxBytes int, wait tim
 type processWriter struct {
 	process *process
 	stream  *boundedBuffer
+	name    ProcessStream
 }
 
 func (w *processWriter) Write(data []byte) (int, error) {
@@ -371,6 +378,7 @@ func (w *processWriter) Write(data []byte) (int, error) {
 		return 0, err
 	}
 	w.process.lastOut.Store(time.Now().UnixNano())
+	w.process.emitOutput(w.name, data)
 	return len(data), nil
 }
 
