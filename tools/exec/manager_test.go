@@ -235,6 +235,124 @@ func TestManager_WorkingDirContainment(t *testing.T) {
 	}
 }
 
+func TestManager_AdditionalWorkingDirs(t *testing.T) {
+	requirePOSIXShell(t)
+	base := t.TempDir()
+	extra := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Mkdir(filepath.Join(base, "sub"), 0o755); err != nil {
+		t.Fatalf("mkdir sub: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(base, "escape")); err != nil {
+		t.Fatalf("symlink escape: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(extra, "escape")); err != nil {
+		t.Fatalf("symlink escape: %v", err)
+	}
+	if err := os.Symlink(extra, filepath.Join(base, "extra-link")); err != nil {
+		t.Fatalf("symlink extra: %v", err)
+	}
+
+	m := newTestManager(t, exec.ManagerConfig{
+		BaseDir:        base,
+		AdditionalDirs: []string{extra},
+	})
+	ctx := context.Background()
+
+	translated := m.Config()
+	translated.AdditionalDirs[0] = outside
+	if got := m.Config().AdditionalDirs[0]; got != extra {
+		t.Fatalf("Config leaked AdditionalDirs mutation: %q", got)
+	}
+
+	for name, workingDir := range map[string]string{
+		"base":       base,
+		"base sub":   filepath.Join(base, "sub"),
+		"additional": extra,
+		"base link":  filepath.Join(base, "extra-link"),
+	} {
+		started, err := m.Start(ctx, exec.Spec{Command: "pwd", WorkingDir: workingDir})
+		if err != nil {
+			t.Fatalf("%s start: %v", name, err)
+		}
+		finished, still, err := m.Wait(ctx, started.ProcessID, 2*time.Second)
+		if err != nil {
+			t.Fatalf("%s wait: %v", name, err)
+		}
+		if still || finished.Status != exec.ProcessExited {
+			t.Fatalf("%s status = %q, still = %v, want exited", name, finished.Status, still)
+		}
+	}
+
+	for name, workingDir := range map[string]string{
+		"outside":         outside,
+		"relative escape": "..",
+		"base symlink":    filepath.Join(base, "escape"),
+		"additional link": filepath.Join(extra, "escape"),
+	} {
+		if _, err := m.Start(ctx, exec.Spec{Command: "pwd", WorkingDir: workingDir}); !errors.Is(err, exec.ErrWorkingDirOutsideBase) {
+			t.Fatalf("%s error = %v, want ErrWorkingDirOutsideBase", name, err)
+		}
+	}
+}
+
+func TestManager_AdditionalDirsWithoutBase(t *testing.T) {
+	requirePOSIXShell(t)
+	extra := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(extra, "escape")); err != nil {
+		t.Fatalf("symlink escape: %v", err)
+	}
+	m, err := exec.NewManager(exec.ManagerConfig{AdditionalDirs: []string{extra}})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = m.Close(ctx)
+	})
+	ctx := context.Background()
+
+	started, err := m.Start(ctx, exec.Spec{Command: "pwd", WorkingDir: extra})
+	if err != nil {
+		t.Fatalf("additional start: %v", err)
+	}
+	if _, still, err := m.Wait(ctx, started.ProcessID, 2*time.Second); err != nil || still {
+		t.Fatalf("additional wait: still = %v, err = %v", still, err)
+	}
+
+	for name, workingDir := range map[string]string{
+		"outside": outside,
+		"link":    filepath.Join(extra, "escape"),
+	} {
+		if _, err := m.Start(ctx, exec.Spec{Command: "pwd", WorkingDir: workingDir}); !errors.Is(err, exec.ErrWorkingDirOutsideBase) {
+			t.Fatalf("%s error = %v, want ErrWorkingDirOutsideBase", name, err)
+		}
+	}
+}
+
+func TestManager_NoRootsAllowWorkingDirs(t *testing.T) {
+	requirePOSIXShell(t)
+	m, err := exec.NewManager(exec.ManagerConfig{})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = m.Close(ctx)
+	})
+	workingDir := t.TempDir()
+	started, err := m.Start(context.Background(), exec.Spec{Command: "pwd", WorkingDir: workingDir})
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if _, still, err := m.Wait(context.Background(), started.ProcessID, 2*time.Second); err != nil || still {
+		t.Fatalf("wait: still = %v, err = %v", still, err)
+	}
+}
+
 func TestManager_Lifetime(t *testing.T) {
 	requirePOSIXShell(t)
 	m := newTestManager(t, exec.ManagerConfig{})
