@@ -489,7 +489,12 @@ named `<server>_<tool>` with ASCII normalization, and a name collision is an
 error before any model call. `AllowedTools` and `DeniedTools` match the
 server's declared tool names before normalization and are applied before
 collision detection; an empty allow list permits every tool, and a denied name
-wins over an allowed one.
+wins over an allowed one. `client.ToolOrigin(name)` recovers the exact
+configured server name and raw MCP tool name behind a name returned by
+`client.Tools()` without splitting the normalized string, so underscores and
+punctuation survive. It follows the live catalog across list-changed refreshes
+and reconnects, and reports not found for unknown or filtered names, ambiguous
+collisions, disconnected servers, and a closed client.
 
 `client.Instructions()` exposes the guidance each server returned during
 initialization. Gojent never adds it to an agent's system prompt, so the host
