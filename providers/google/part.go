@@ -1,9 +1,11 @@
 package google
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 
 	"github.com/ijaidev/gojent/core/llm"
@@ -296,7 +298,7 @@ func toolResponseMap(result llm.ToolResult) (map[string]any, error) {
 		}
 	}
 
-	text := result.Text()
+	text := nonDuplicateResultText(result)
 	if text != "" {
 		if _, exists := response["output"]; !exists {
 			response["output"] = text
@@ -308,11 +310,71 @@ func toolResponseMap(result llm.ToolResult) (map[string]any, error) {
 
 	switch result.Status {
 	case llm.ToolStatusError, llm.ToolStatusDenied, llm.ToolStatusIncomplete:
-		detail := text
+		detail := result.Text()
 		if detail == "" {
 			detail = string(result.Status)
 		}
 		response["error"] = detail
 	}
 	return response, nil
+}
+
+// nonDuplicateResultText joins the result's text parts, omitting any part that
+// already carries the same JSON value as result.Structured (ignoring whitespace
+// and object key order).
+func nonDuplicateResultText(result llm.ToolResult) string {
+	trimmedStructured := bytes.TrimSpace(result.Structured)
+	var (
+		parts            []string
+		parsedStructured any
+		structuredReady  bool
+		structuredValid  = len(trimmedStructured) > 0 && json.Valid(trimmedStructured)
+	)
+	for _, part := range result.Content {
+		textPart, ok := part.(*llm.TextPart)
+		if !ok || textPart.Text == "" {
+			continue
+		}
+		if structuredValid && textDuplicatesStructured(textPart.Text, trimmedStructured, &parsedStructured, &structuredReady) {
+			continue
+		}
+		parts = append(parts, textPart.Text)
+	}
+	return strings.Join(parts, "\n")
+}
+
+func textDuplicatesStructured(text string, trimmedStructured []byte, parsedStructured *any, structuredReady *bool) bool {
+	trimmedText := bytes.TrimSpace([]byte(text))
+	if len(trimmedText) == 0 {
+		return false
+	}
+	if bytes.Equal(trimmedText, trimmedStructured) {
+		return true
+	}
+	if !json.Valid(trimmedText) {
+		return false
+	}
+	if !*structuredReady {
+		decoded, err := decodeJSONValue(trimmedStructured)
+		if err != nil {
+			return false
+		}
+		*parsedStructured = decoded
+		*structuredReady = true
+	}
+	parsedText, err := decodeJSONValue(trimmedText)
+	if err != nil {
+		return false
+	}
+	return reflect.DeepEqual(parsedText, *parsedStructured)
+}
+
+func decodeJSONValue(raw []byte) (any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var value any
+	if err := dec.Decode(&value); err != nil {
+		return nil, err
+	}
+	return value, nil
 }

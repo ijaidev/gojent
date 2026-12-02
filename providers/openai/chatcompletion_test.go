@@ -623,3 +623,58 @@ func TestNewChatCompletionRejectsInvalidHeaders(t *testing.T) {
 		t.Fatalf("NewChatCompletion error = %v, want an openai-prefixed error", err)
 	}
 }
+
+func TestChatToolResultDeduplicatesStructuredPayload(t *testing.T) {
+	tests := []struct {
+		name       string
+		content    []llm.Part
+		structured json.RawMessage
+		want       string
+	}{
+		{
+			name:       "exact duplicate JSON from typed tool",
+			content:    []llm.Part{llm.NewTextPart(`{"path":"go.mod","total_lines":3}`)},
+			structured: json.RawMessage(`{"path":"go.mod","total_lines":3}`),
+			want:       `{"path":"go.mod","total_lines":3}`,
+		},
+		{
+			name:       "equivalent JSON with different key order",
+			content:    []llm.Part{llm.NewTextPart(`{"issues":[{"key":"35"}],"nextCursors":{},"errors":[]}`)},
+			structured: json.RawMessage(`{"errors":[],"issues":[{"key":"35"}],"nextCursors":{}}`),
+			want:       `{"issues":[{"key":"35"}],"nextCursors":{},"errors":[]}`,
+		},
+		{
+			name:       "distinct prose and structured both kept",
+			content:    []llm.Part{llm.NewTextPart("42")},
+			structured: json.RawMessage(`{"answer":42}`),
+			want:       "42\n{\"answer\":42}",
+		},
+		{
+			name:       "structured only is kept",
+			structured: json.RawMessage(`{"ok":true}`),
+			want:       `{"ok":true}`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			msg, err := convertChatToolResult(&llm.ToolResult{
+				CallID:     "call_1",
+				Name:       "read_file",
+				Kind:       llm.ToolKindFunction,
+				Status:     llm.ToolStatusCompleted,
+				Content:    tc.content,
+				Structured: tc.structured,
+			})
+			if err != nil {
+				t.Fatalf("convertChatToolResult: %v", err)
+			}
+			if msg.OfTool == nil {
+				t.Fatalf("message = %+v, want tool message", msg)
+			}
+			if got := msg.OfTool.Content.OfString.Value; got != tc.want {
+				t.Fatalf("content = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

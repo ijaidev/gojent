@@ -12,13 +12,16 @@ require (
 	modernc.org/sqlite v1.55.0
 )
 
-// Build codjent against this repository's root and MCP modules so unreleased
-// core, tool, and MCP APIs work in a clean checkout without go.work.
-// Downstream consumers ignore replace directives, so the published module
-// graph is unchanged.
+// Build codjent against this repository's root, MCP, and provider modules so
+// unreleased core, tool, MCP, and provider changes work in a clean checkout
+// without go.work. Downstream consumers ignore replace directives, so the
+// published module graph is unchanged.
 replace (
 	github.com/ijaidev/gojent => ../
 	github.com/ijaidev/gojent/mcp => ../mcp
+	github.com/ijaidev/gojent/providers/anthropic => ../providers/anthropic
+	github.com/ijaidev/gojent/providers/google => ../providers/google
+	github.com/ijaidev/gojent/providers/openai => ../providers/openai
 )
 
 require (
