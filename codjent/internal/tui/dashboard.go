@@ -72,7 +72,8 @@ func (m *Model) updateDashboard(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	case "r":
 		if !m.refreshing {
-			return m, m.triggerCatalogRefresh()
+			cmd := m.triggerCatalogRefresh()
+			return m, cmd
 		}
 	}
 	return m, nil

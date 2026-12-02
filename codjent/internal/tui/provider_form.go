@@ -203,7 +203,8 @@ func (m *Model) updateProviderForm(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	case "ctrl+f":
 		m.openModelPicker()
-		return m, m.triggerModelDiscovery()
+		cmd := m.triggerModelDiscovery()
+		return m, cmd
 	}
 
 	switch m.form.focus {

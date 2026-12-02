@@ -284,7 +284,8 @@ func (m *Model) updateModelPicker(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "ctrl+f":
 		if !m.modelPicker.discovering {
-			return m, m.triggerModelDiscovery()
+			cmd := m.triggerModelDiscovery()
+			return m, cmd
 		}
 		return m, nil
 	case "ctrl+r":

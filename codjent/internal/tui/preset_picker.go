@@ -34,7 +34,8 @@ func (m *Model) filteredPresets() []presetChoice {
 		}
 		choices = append(choices, presetChoice{preset: p})
 	}
-	if query == "" || strings.Contains("custom provider manual endpoint", query) {
+	customHaystack := "custom provider manual endpoint"
+	if query == "" || strings.Contains(customHaystack, query) {
 		choices = append(choices, presetChoice{custom: true})
 	}
 	return choices
@@ -75,7 +76,8 @@ func (m *Model) updatePresetPicker(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "ctrl+r":
 		if !m.refreshing {
-			return m, m.triggerCatalogRefresh()
+			cmd := m.triggerCatalogRefresh()
+			return m, cmd
 		}
 		return m, nil
 	}
