@@ -21,6 +21,13 @@ type Catalog interface {
 	SetDisabled(ctx context.Context, id string, disabled bool) (provider.Config, error)
 	InUse(ctx context.Context, id string) (bool, error)
 	Reload(ctx context.Context) error
+	DiscoverModels(
+		ctx context.Context,
+		providerID string,
+		clearAPIKey bool,
+		req presets.DiscoveryRequest,
+		discover func(context.Context, presets.DiscoveryRequest) ([]provider.ModelInfo, error),
+	) ([]provider.ModelInfo, error)
 }
 
 // PresetManager loads and refreshes provider presets and model catalogs.

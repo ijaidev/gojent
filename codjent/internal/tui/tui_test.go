@@ -787,3 +787,104 @@ func TestDiscoveryOmitsRetainedHeadersWhenBaseURLChanges(t *testing.T) {
 		t.Fatalf("expected retained headers omitted after BaseURL edit, got %+v", captured[1])
 	}
 }
+
+func TestSavedProviderDiscoveryHydratesStoredCredentialsWithoutLeaking(t *testing.T) {
+	var captured []presets.DiscoveryRequest
+	discover := func(_ context.Context, req presets.DiscoveryRequest) ([]provider.ModelInfo, error) {
+		cloned := req
+		cloned.Headers = append([]provider.Header(nil), req.Headers...)
+		captured = append(captured, cloned)
+		return []provider.ModelInfo{{ID: "discovered-model", Name: "Discovered"}}, nil
+	}
+
+	model, cat, _ := newTestModel(t, nil, discover)
+	const (
+		storedKey    = "sk-stored-discovery-key"
+		storedSecret = "lic-stored-secret-99"
+	)
+	_, err := cat.Create(context.Background(), provider.ConfigInput{
+		Name:    "Saved Auth Endpoint",
+		Format:  provider.FormatOpenAICompletion,
+		BaseURL: "https://api.example.com/v1",
+		APIKey:  storedKey,
+		Models:  []provider.ModelInfo{{ID: "m1", Name: "m1"}},
+		Headers: []provider.Header{
+			{Name: "X-License", Value: storedSecret, Secret: true},
+			{Name: "X-Tenant", Value: "acme"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	model.reloadConfigs()
+
+	// Open edit form: stored credentials must stay out of form state and views.
+	pressSpecial(model, tea.KeyEnter)
+	if model.form.apiKeyInput.Value() != "" {
+		t.Fatal("stored API key leaked into form input")
+	}
+	if model.form.headers[0].Value != "" {
+		t.Fatal("stored secret header leaked into form headers")
+	}
+	if strings.Contains(model.View(), storedKey) || strings.Contains(model.View(), storedSecret) {
+		t.Fatal("stored credentials leaked in edit form view")
+	}
+
+	// Trigger discovery without changing BaseURL: Catalog hydrates stored key and secret header.
+	runCmd(model, pressSpecial(model, tea.KeyCtrlF))
+	if len(captured) != 1 {
+		t.Fatalf("captured len = %d, want 1", len(captured))
+	}
+	if captured[0].APIKey != storedKey {
+		t.Fatalf("discovery APIKey = %q, want stored key", captured[0].APIKey)
+	}
+	if len(captured[0].Headers) != 2 || captured[0].Headers[0].Value != storedSecret || captured[0].Headers[1].Value != "acme" {
+		t.Fatalf("discovery headers = %+v, want hydrated secret header + tenant", captured[0].Headers)
+	}
+	// Form state, Config.Public(), and views must remain secret-free.
+	if model.form.apiKeyInput.Value() != "" || model.form.headers[0].Value != "" {
+		t.Fatal("discovery mutated form state with stored secrets")
+	}
+	if strings.Contains(model.View(), storedKey) || strings.Contains(model.View(), storedSecret) {
+		t.Fatal("stored credentials leaked in model picker view")
+	}
+	pub := model.Configs()[0]
+	if pub.APIKey != "" || !pub.APIKeySet || pub.Headers[0].Value != "" || !pub.Headers[0].Secret {
+		t.Fatalf("Config.Public() redaction violated: %+v", pub)
+	}
+
+	// Clearing the stored API key via Ctrl+K prevents hydrating it for discovery.
+	pressSpecial(model, tea.KeyEsc)
+	pressSpecial(model, tea.KeyCtrlK)
+	runCmd(model, pressSpecial(model, tea.KeyCtrlF))
+	if len(captured) != 2 {
+		t.Fatalf("captured len = %d, want 2", len(captured))
+	}
+	if captured[1].APIKey != "" {
+		t.Fatalf("expected cleared API key omitted from discovery, got %q", captured[1].APIKey)
+	}
+	if len(captured[1].Headers) != 2 || captured[1].Headers[0].Value != storedSecret {
+		t.Fatalf("expected stored secret header still hydrated, got %+v", captured[1].Headers)
+	}
+
+	// Un-clear key, modify BaseURL, and re-run discovery: stored key and retained headers must NOT be sent.
+	pressSpecial(model, tea.KeyEsc)
+	pressSpecial(model, tea.KeyCtrlK)
+	for range 6 {
+		if model.form.focus == fieldBaseURL {
+			break
+		}
+		pressSpecial(model, tea.KeyTab)
+	}
+	pressRunes(model, "/untrusted")
+	runCmd(model, pressSpecial(model, tea.KeyCtrlF))
+	if len(captured) != 3 {
+		t.Fatalf("captured len = %d, want 3", len(captured))
+	}
+	if captured[2].APIKey != "" {
+		t.Fatalf("stored API key sent to modified BaseURL: %q", captured[2].APIKey)
+	}
+	if len(captured[2].Headers) != 0 {
+		t.Fatalf("retained headers sent to modified BaseURL: %+v", captured[2].Headers)
+	}
+}

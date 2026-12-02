@@ -190,11 +190,14 @@ func (m *Model) triggerModelDiscovery() tea.Cmd {
 		Headers: m.effectiveDiscoveryHeaders(),
 	}
 	ctx := m.ctx
+	cat := m.catalog
+	editingID := m.form.editingID
+	clearAPIKey := m.form.clearAPIKey
 	discover := m.discover
 	return tea.Batch(
 		m.spinner.Tick,
 		func() tea.Msg {
-			models, err := discover(ctx, req)
+			models, err := cat.DiscoverModels(ctx, editingID, clearAPIKey, req, discover)
 			return discoverModelsMsg{requestID: reqID, models: models, err: err}
 		},
 	)

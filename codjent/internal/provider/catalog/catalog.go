@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ijaidev/gojent/codjent/internal/provider"
+	"github.com/ijaidev/gojent/codjent/internal/provider/presets"
 	"github.com/ijaidev/gojent/core/llm"
 	"github.com/ijaidev/gojent/core/session"
 	anthropic "github.com/ijaidev/gojent/providers/anthropic"
@@ -400,6 +401,78 @@ func (c *Catalog) InUse(ctx context.Context, id string) (bool, error) {
 		return false, err
 	}
 	return count > 0, nil
+}
+
+// DiscoverModels resolves stored credentials for an existing saved provider
+// when providerID matches and the discovery target still points at the saved
+// endpoint, then runs discover. Stored secrets are never returned to the caller.
+func (c *Catalog) DiscoverModels(
+	ctx context.Context,
+	providerID string,
+	clearAPIKey bool,
+	req presets.DiscoveryRequest,
+	discover func(context.Context, presets.DiscoveryRequest) ([]provider.ModelInfo, error),
+) ([]provider.ModelInfo, error) {
+	if discover == nil {
+		discover = presets.DiscoverModels
+	}
+	req.Headers = slices.Clone(req.Headers)
+
+	if id := strings.TrimSpace(providerID); id != "" {
+		c.mu.RLock()
+		var (
+			stored provider.Config
+			found  bool
+		)
+		for index := range c.configs {
+			if c.configs[index].ID == id {
+				stored = c.configs[index]
+				stored.Headers = slices.Clone(c.configs[index].Headers)
+				found = true
+				break
+			}
+		}
+		c.mu.RUnlock()
+
+		if found && sameDiscoveryTarget(stored, req) {
+			if strings.TrimSpace(req.APIKey) == "" && !clearAPIKey {
+				req.APIKey = stored.APIKey
+			}
+			storedSecrets := make(map[string]string, len(stored.Headers))
+			for _, h := range stored.Headers {
+				if !h.Dynamic && h.Value != "" && (h.Secret || provider.IsSensitiveHeaderName(h.Name)) {
+					storedSecrets[strings.ToLower(strings.TrimSpace(h.Name))] = h.Value
+				}
+			}
+			for index := range req.Headers {
+				h := &req.Headers[index]
+				if !h.Dynamic && strings.TrimSpace(h.Value) == "" && (h.Secret || provider.IsSensitiveHeaderName(h.Name)) {
+					if val, ok := storedSecrets[strings.ToLower(strings.TrimSpace(h.Name))]; ok {
+						h.Value = val
+					}
+				}
+			}
+		}
+	}
+
+	filtered := make([]provider.Header, 0, len(req.Headers))
+	for _, h := range req.Headers {
+		if !h.Dynamic && strings.TrimSpace(h.Value) == "" && (h.Secret || provider.IsSensitiveHeaderName(h.Name)) {
+			continue
+		}
+		filtered = append(filtered, h)
+	}
+	req.Headers = filtered
+	return discover(ctx, req)
+}
+
+func sameDiscoveryTarget(stored provider.Config, req presets.DiscoveryRequest) bool {
+	storedBase := strings.TrimRight(strings.TrimSpace(stored.BaseURL), "/")
+	reqBase := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
+	if storedBase != reqBase {
+		return false
+	}
+	return storedBase != "" || stored.Format == req.Format
 }
 
 func (c *Catalog) reloadLocked(ctx context.Context) error {

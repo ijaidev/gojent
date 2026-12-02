@@ -26,6 +26,7 @@ const (
 type formState struct {
 	editingID     string
 	savedBaseURL  string
+	savedFormat   provider.Format
 	pendingReload bool
 	apiKeySet     bool
 	clearAPIKey   bool
@@ -150,6 +151,7 @@ func (m *Model) openEditForm(cfg provider.Config) {
 	m.form = formState{
 		editingID:         cfg.ID,
 		savedBaseURL:      cfg.BaseURL,
+		savedFormat:       cfg.Format,
 		apiKeySet:         cfg.APIKeySet,
 		disabled:          cfg.Disabled,
 		preset:            matched,
@@ -190,7 +192,10 @@ func normalizeBaseURLForCompare(raw string) string {
 // provider if the operator edited the base URL without saving yet, preventing
 // unsaved-destination header egress during live model discovery.
 func (m *Model) effectiveDiscoveryHeaders() []provider.Header {
-	if m.form.editingID == "" || normalizeBaseURLForCompare(m.form.baseURLInput.Value()) == normalizeBaseURLForCompare(m.form.savedBaseURL) {
+	savedBase := normalizeBaseURLForCompare(m.form.savedBaseURL)
+	curBase := normalizeBaseURLForCompare(m.form.baseURLInput.Value())
+	sameTarget := m.form.editingID == "" || (curBase == savedBase && (savedBase != "" || m.currentFormat() == m.form.savedFormat))
+	if sameTarget {
 		return slices.Clone(m.form.headers)
 	}
 	filtered := make([]provider.Header, 0, len(m.form.headers))

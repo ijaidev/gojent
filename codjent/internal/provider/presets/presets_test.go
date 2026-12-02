@@ -522,6 +522,23 @@ func TestDiscoverModelsSecurityAndEmbeddingOnlyRejection(t *testing.T) {
 		t.Fatal("cross-origin redirect target received credentialed request")
 	}
 
+	// Cross-origin redirect must also be blocked with a custom Secret header and no API key.
+	_, err = DiscoverModels(context.Background(), DiscoveryRequest{
+		Format:     provider.FormatOpenAICompletion,
+		BaseURL:    origin.URL,
+		Headers:    []provider.Header{{Name: "X-Access", Value: "custom-secret-token", Secret: true}},
+		HTTPClient: origin.Client(),
+	})
+	if err == nil {
+		t.Fatal("expected error for cross-origin redirect with custom secret header and empty API key")
+	}
+	if strings.Contains(err.Error(), "secret-redirect-param") || strings.Contains(err.Error(), target.URL) || strings.Contains(err.Error(), "custom-secret-token") {
+		t.Fatalf("redirect error leaked sensitive details: %v", err)
+	}
+	if targetHit {
+		t.Fatal("cross-origin redirect target received custom secret header request")
+	}
+
 	// Embedding-only OpenAI-compatible endpoint must return error instead of restoring rejected models.
 	embedOnly := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"data":[{"id":"nomic-embed-text"}]}`))
