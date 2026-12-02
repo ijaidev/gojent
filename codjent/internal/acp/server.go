@@ -62,11 +62,13 @@ type session struct {
 	tasks         *sessionTasks
 	askUser       tool.Tool
 
-	mu          sync.Mutex
-	activeRun   string
-	idle        chan struct{}
-	idempotent  map[string]string
-	permissions map[string]string
+	mu               sync.Mutex
+	activeRun        string
+	idle             chan struct{}
+	idempotent       map[string]string
+	permissions      map[string]string
+	compactionCancel context.CancelFunc
+	compactionDone   chan struct{}
 }
 
 // newSession builds the runtime state for one persisted thread. idle starts
@@ -488,14 +490,15 @@ func (s *Server) cancelSession(raw json.RawMessage) (any, *rpcError) {
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
-	runID := sess.active()
-	if runID == "" {
-		return map[string]any{}, nil
+	if runID := sess.active(); runID != "" {
+		if err := s.service.CancelRun(runID); err != nil &&
+			!errors.Is(err, app.ErrRunNotFound) && !errors.Is(err, app.ErrRunFinished) {
+			return nil, internalError(err)
+		}
 	}
-	if err := s.service.CancelRun(runID); err != nil &&
-		!errors.Is(err, app.ErrRunNotFound) && !errors.Is(err, app.ErrRunFinished) {
-		return nil, internalError(err)
-	}
+	// A finished run can still hold activeRun while its terminals stream, and
+	// compaction may be the actual foreground work to cancel.
+	sess.cancelCompaction()
 	return map[string]any{}, nil
 }
 
@@ -561,6 +564,47 @@ func (sess *session) clearActive(runID string) {
 	}
 }
 
+func (sess *session) beginCompaction(cancel context.CancelFunc, done chan struct{}) {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	sess.compactionCancel = cancel
+	sess.compactionDone = done
+}
+
+func (sess *session) endCompaction(done chan struct{}) {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if sess.compactionDone == done {
+		sess.compactionCancel = nil
+		sess.compactionDone = nil
+	}
+}
+
+// cancelCompaction stops an active compaction and reports whether one was
+// registered.
+func (sess *session) cancelCompaction() bool {
+	sess.mu.Lock()
+	cancel := sess.compactionCancel
+	sess.mu.Unlock()
+	if cancel == nil {
+		return false
+	}
+	cancel()
+	return true
+}
+
+func (sess *session) compactionFinished() <-chan struct{} {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return sess.compactionDone
+}
+
+func (sess *session) compacting() bool {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return sess.compactionDone != nil
+}
+
 // waitIdle blocks until no run is active. It reports false when ctx ends first.
 func (sess *session) waitIdle(ctx context.Context) bool {
 	sess.mu.Lock()
@@ -602,6 +646,7 @@ func (s *Server) cancelAll() {
 		if runID := sess.active(); runID != "" {
 			_ = s.service.CancelRun(runID)
 		}
+		sess.cancelCompaction()
 	}
 }
 
