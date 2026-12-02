@@ -399,25 +399,23 @@ func TestToolResponseMap(t *testing.T) {
 		}
 	})
 
-	t.Run("identical 64-bit integer preserves precision when deduplicating", func(t *testing.T) {
-		response, err := toolResponseMap(llm.ToolResult{
-			CallID:     "call-1",
-			Status:     llm.ToolStatusCompleted,
-			Content:    []llm.Part{llm.NewTextPart(`{"id":9007199254740993}`)},
-			Structured: json.RawMessage(`{"id":9007199254740993}`),
-		})
-		if err != nil {
-			t.Fatalf("toolResponseMap: %v", err)
-		}
-		if response["output"] != "" {
-			t.Errorf("output = %v, want empty (no duplicate JSON)", response["output"])
-		}
-		encoded, err := json.Marshal(response)
-		if err != nil {
-			t.Fatalf("marshal response: %v", err)
-		}
-		if !bytes.Contains(encoded, []byte(`"id":9007199254740993`)) {
-			t.Fatalf("encoded response = %s, want exact 64-bit integer preserved", encoded)
+	t.Run("identical lossy 64-bit integers retain exact text in output", func(t *testing.T) {
+		for _, raw := range []string{
+			`{"id":9007199254740993}`,
+			`{"id":1000000000000000128}`,
+		} {
+			response, err := toolResponseMap(llm.ToolResult{
+				CallID:     "call-1",
+				Status:     llm.ToolStatusCompleted,
+				Content:    []llm.Part{llm.NewTextPart(raw)},
+				Structured: json.RawMessage(raw),
+			})
+			if err != nil {
+				t.Fatalf("%s: toolResponseMap: %v", raw, err)
+			}
+			if response["output"] != raw {
+				t.Errorf("%s: output = %v, want exact text %q preserved", raw, response["output"], raw)
+			}
 		}
 	})
 }

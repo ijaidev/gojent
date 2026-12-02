@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"strconv"
 	"strings"
 
 	"github.com/ijaidev/gojent/core/llm"
@@ -285,12 +284,13 @@ func convertFilePartToFunctionResponse(part *llm.FilePart) (*genai.FunctionRespo
 // carries the result and "error" carries failure details.
 func toolResponseMap(result llm.ToolResult) (map[string]any, error) {
 	response := make(map[string]any)
+	structuredLossy := false
 	if len(result.Structured) > 0 {
-		structured, err := decodeJSONValue(result.Structured)
-		if err != nil {
+		var structured any
+		if err := json.Unmarshal(result.Structured, &structured); err != nil {
 			return nil, fmt.Errorf("google: decode structured tool result: %w", err)
 		}
-		structured = normalizeResponseNumbers(structured)
+		structuredLossy = structuredHasLossyFloat64(result.Structured)
 		if object, ok := structured.(map[string]any); ok {
 			for key, value := range object {
 				response[key] = value
@@ -300,7 +300,16 @@ func toolResponseMap(result llm.ToolResult) (map[string]any, error) {
 		}
 	}
 
-	text := nonDuplicateResultText(result)
+	var text string
+	if structuredLossy {
+		// google.golang.org/genai converts FunctionResponse.Response through
+		// ordinary float64 JSON decoding, which rounds large/high-precision
+		// numbers. Keep the exact text in "output" whenever any number would
+		// change under that conversion.
+		text = result.Text()
+	} else {
+		text = nonDuplicateResultText(result)
+	}
 	if text != "" {
 		if _, exists := response["output"]; !exists {
 			response["output"] = text
@@ -381,34 +390,42 @@ func decodeJSONValue(raw []byte) (any, error) {
 	return value, nil
 }
 
-// normalizeResponseNumbers converts exact JSON numbers to float64 for callers
-// expecting standard encoding/json types, while preserving json.Number for
-// values such as >2^53 integers that would lose precision as float64.
-func normalizeResponseNumbers(value any) any {
+// structuredHasLossyFloat64 reports whether raw contains any JSON number whose
+// float64 JSON serialization differs from its original text (for example,
+// integers above 2^53 or integers whose shortest-round-trip float64 encoding
+// drops trailing digits).
+func structuredHasLossyFloat64(raw json.RawMessage) bool {
+	decoded, err := decodeJSONValue(raw)
+	if err != nil {
+		return true
+	}
+	return valueHasLossyFloat64(decoded)
+}
+
+func valueHasLossyFloat64(value any) bool {
 	switch typed := value.(type) {
 	case json.Number:
-		if i, err := typed.Int64(); err == nil {
-			f := float64(i)
-			if int64(f) == i && strconv.FormatInt(i, 10) == typed.String() {
-				return f
-			}
-			return typed
+		f, err := typed.Float64()
+		if err != nil {
+			return true
 		}
-		if f, err := typed.Float64(); err == nil && strconv.FormatFloat(f, 'g', -1, 64) == typed.String() {
-			return f
+		encoded, err := json.Marshal(f)
+		if err != nil {
+			return true
 		}
-		return typed
+		return string(encoded) != typed.String()
 	case map[string]any:
-		for key, item := range typed {
-			typed[key] = normalizeResponseNumbers(item)
+		for _, item := range typed {
+			if valueHasLossyFloat64(item) {
+				return true
+			}
 		}
-		return typed
 	case []any:
-		for i, item := range typed {
-			typed[i] = normalizeResponseNumbers(item)
+		for _, item := range typed {
+			if valueHasLossyFloat64(item) {
+				return true
+			}
 		}
-		return typed
-	default:
-		return value
 	}
+	return false
 }

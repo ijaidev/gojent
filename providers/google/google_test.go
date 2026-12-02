@@ -351,6 +351,53 @@ func TestGenerate_ToolResultsUseUserRole(t *testing.T) {
 	}
 }
 
+func TestGenerate_ToolResultPreservesExactLargeIntegersOnWire(t *testing.T) {
+	var rawBody []byte
+	m := newModel(t, func(w http.ResponseWriter, r *http.Request) {
+		var err error
+		rawBody, err = io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatalf("read body: %v", err)
+		}
+		writeJSON(t, w, map[string]any{
+			"candidates": []map[string]any{{
+				"content":      map[string]any{"role": "model", "parts": []map[string]any{{"text": "ok"}}},
+				"finishReason": "STOP",
+			}},
+		})
+	})
+
+	assistant := llm.AssistantMessageWithParts(
+		llm.NewToolCallPart(llm.ToolCall{CallID: "call-1", Name: "lookup", Input: json.RawMessage(`{}`)}),
+		llm.NewToolCallPart(llm.ToolCall{CallID: "call-2", Name: "lookup", Input: json.RawMessage(`{}`)}),
+	)
+	results := llm.ToolResultsMessage(
+		llm.ToolResult{
+			CallID:     "call-1",
+			Status:     llm.ToolStatusCompleted,
+			Content:    []llm.Part{llm.NewTextPart(`{"id":9007199254740993}`)},
+			Structured: json.RawMessage(`{"id":9007199254740993}`),
+		},
+		llm.ToolResult{
+			CallID:     "call-2",
+			Status:     llm.ToolStatusCompleted,
+			Content:    []llm.Part{llm.NewTextPart(`{"id":1000000000000000128}`)},
+			Structured: json.RawMessage(`{"id":1000000000000000128}`),
+		},
+	)
+
+	if _, err := m.Generate(context.Background(), &llm.Request{Messages: []llm.Message{
+		llm.UserMessage("ids?"),
+		assistant,
+		results,
+	}}); err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if !bytes.Contains(rawBody, []byte("9007199254740993")) || !bytes.Contains(rawBody, []byte("1000000000000000128")) {
+		t.Fatalf("outbound request lost exact 64-bit integer text: %s", rawBody)
+	}
+}
+
 func TestGenerate_ToolResultFile(t *testing.T) {
 	var captured map[string]any
 	m := newModel(t, func(w http.ResponseWriter, r *http.Request) {
