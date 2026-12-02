@@ -279,6 +279,17 @@ func (s *Server) stopSession(ctx context.Context, sess *session) {
 		}
 		cancel()
 	}
+	if sess.cancelCompaction() {
+		if done := sess.compactionFinished(); done != nil {
+			waitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			select {
+			case <-done:
+			case <-waitCtx.Done():
+				s.logger.Printf("session %s: compaction did not stop before close", sess.id)
+			}
+			cancel()
+		}
+	}
 	if err := sess.closeMCP(); err != nil {
 		s.logger.Printf("session %s: close MCP: %v", sess.id, err)
 	}

@@ -23,6 +23,18 @@ func (s *Server) prompt(ctx context.Context, raw json.RawMessage) (any, *rpcErro
 	if len(params.Prompt) == 0 {
 		return nil, invalidParams("prompt must not be empty")
 	}
+
+	content, attachments, rpcErr := parsePrompt(params.Prompt)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	if instructions, ok := compactCommand(content); ok {
+		if len(attachments) > 0 {
+			return nil, invalidParams("/compact accepts text instructions only")
+		}
+		return s.compact(ctx, sess, instructions)
+	}
+
 	key := ""
 	if params.IdempotencyKey != nil {
 		key = *params.IdempotencyKey
@@ -32,11 +44,6 @@ func (s *Server) prompt(ctx context.Context, raw json.RawMessage) (any, *rpcErro
 		if messageID, ok := sess.lookupIdempotent(key); ok {
 			return map[string]any{"messageId": messageID}, nil
 		}
-	}
-
-	content, attachments, rpcErr := parsePrompt(params.Prompt)
-	if rpcErr != nil {
-		return nil, rpcErr
 	}
 
 	permissions := newRunPermissions()

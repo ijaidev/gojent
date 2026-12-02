@@ -30,6 +30,9 @@ var (
 	ErrClosed = errors.New("service is closed")
 	// ErrInvalidInput is returned for invalid request data.
 	ErrInvalidInput = errors.New("invalid input")
+	// ErrCompactionCanceled is returned when explicit context compaction is
+	// interrupted before its replacement history is persisted.
+	ErrCompactionCanceled = errors.New("compaction canceled")
 )
 
 const defaultThreadTitle = "New thread"

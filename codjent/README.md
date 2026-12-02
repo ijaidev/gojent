@@ -136,6 +136,14 @@ edits. `execute_command` also reports an agent-owned terminal: a
 `terminal_update` with `exitStatus`, and a `terminal` content block linking it
 to the tool call. Plan-mode enforcement is a later milestone.
 
+Sending `/compact` (optionally followed by preservation instructions) summarizes
+the session transcript with the thread's configured model. The client receives
+`compaction_update` progress, streamed `compaction_summary_chunk` text, and a
+final `compaction_update` with the completed summary or an error. A successful
+compaction atomically replaces the stored transcript with one summary message;
+a failed or canceled compaction leaves the prior transcript untouched.
+Compaction only runs when explicitly requested.
+
 ## Frontend
 
 The frontend is a static Next.js export embedded into the Go binary at build
