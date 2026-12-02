@@ -495,6 +495,73 @@ func TestInputToolResult(t *testing.T) {
 	}
 }
 
+func TestInputToolResultDeduplicatesStructuredPayload(t *testing.T) {
+	tests := []struct {
+		name       string
+		content    []llm.Part
+		structured json.RawMessage
+		want       string
+	}{
+		{
+			name:       "exact duplicate JSON from typed tool",
+			content:    []llm.Part{llm.NewTextPart(`{"path":"go.mod","total_lines":3}`)},
+			structured: json.RawMessage(`{"path":"go.mod","total_lines":3}`),
+			want:       `{"path":"go.mod","total_lines":3}`,
+		},
+		{
+			name:       "equivalent JSON with different key order and whitespace",
+			content:    []llm.Part{llm.NewTextPart("{\n  \"issues\": [1, 2],\n  \"errors\": []\n}")},
+			structured: json.RawMessage(`{"errors":[],"issues":[1,2]}`),
+			want:       "{\n  \"issues\": [1, 2],\n  \"errors\": []\n}",
+		},
+		{
+			name: "prose plus duplicate JSON keeps prose and drops second copy",
+			content: []llm.Part{
+				llm.NewTextPart("Summary: 2 issues"),
+				llm.NewTextPart(`{"issues":[1,2],"errors":[]}`),
+			},
+			structured: json.RawMessage(`{"errors":[],"issues":[1,2]}`),
+			want:       "Summary: 2 issues\n{\"issues\":[1,2],\"errors\":[]}",
+		},
+		{
+			name:       "distinct prose and structured both kept",
+			content:    []llm.Part{llm.NewTextPart("42")},
+			structured: json.RawMessage(`{"answer":42}`),
+			want:       "42\n{\"answer\":42}",
+		},
+		{
+			name:       "distinct 64-bit integers are not conflated",
+			content:    []llm.Part{llm.NewTextPart(`{"id":9007199254740992}`)},
+			structured: json.RawMessage(`{"id":9007199254740993}`),
+			want:       "{\"id\":9007199254740992}\n{\"id\":9007199254740993}",
+		},
+		{
+			name:       "structured only is kept",
+			structured: json.RawMessage(`{"ok":true}`),
+			want:       `{"ok":true}`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			item, err := inputToolResult(&llm.ToolResult{
+				CallID:     "call_1",
+				Name:       "read_file",
+				Kind:       llm.ToolKindFunction,
+				Status:     llm.ToolStatusCompleted,
+				Content:    tc.content,
+				Structured: tc.structured,
+			})
+			if err != nil {
+				t.Fatalf("inputToolResult: %v", err)
+			}
+			if got := item.OfFunctionCallOutput.Output; got != tc.want {
+				t.Fatalf("output = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestInputToolResultRejectsUnsupportedContent(t *testing.T) {
 	result := &llm.ToolResult{
 		CallID:  "call_1",

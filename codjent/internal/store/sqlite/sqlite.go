@@ -4,11 +4,13 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/ijaidev/gojent/codjent/internal/app"
@@ -30,6 +32,10 @@ CREATE TABLE IF NOT EXISTS threads (
     provider TEXT NOT NULL,
     model TEXT NOT NULL,
     access_mode TEXT NOT NULL,
+    cwd TEXT NOT NULL DEFAULT '',
+    additional_dirs TEXT NOT NULL DEFAULT '',
+    reasoning_level TEXT NOT NULL DEFAULT '',
+    collaboration_mode TEXT NOT NULL DEFAULT 'default',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -50,6 +56,7 @@ CREATE TABLE IF NOT EXISTS providers (
     base_url TEXT NOT NULL DEFAULT '',
     default_model TEXT NOT NULL DEFAULT '',
     api_key TEXT NOT NULL DEFAULT '',
+    disabled INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -133,7 +140,100 @@ func New(ctx context.Context, path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("sqlite: migrate: %w", err)
 	}
+	if err := migrateColumns(ctx, db, "threads", threadColumnMigrations); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := migrateColumns(ctx, db, "providers", providerColumnMigrations); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return store, nil
+}
+
+// columnMigration is one additive column upgrade. Each statement runs only when
+// its column is missing, so opening the same database repeatedly is safe.
+type columnMigration struct {
+	name      string
+	statement string
+}
+
+// threadColumnMigrations are additive upgrades for databases created before
+// per-thread ACP metadata.
+var threadColumnMigrations = []columnMigration{
+	{name: "cwd", statement: `ALTER TABLE threads ADD COLUMN cwd TEXT NOT NULL DEFAULT ''`},
+	{name: "additional_dirs", statement: `ALTER TABLE threads ADD COLUMN additional_dirs TEXT NOT NULL DEFAULT ''`},
+	{name: "reasoning_level", statement: `ALTER TABLE threads ADD COLUMN reasoning_level TEXT NOT NULL DEFAULT ''`},
+	{name: "collaboration_mode", statement: `ALTER TABLE threads ADD COLUMN collaboration_mode TEXT NOT NULL DEFAULT 'default'`},
+}
+
+// providerColumnMigrations are additive upgrades for databases created before
+// ACP provider configuration could disable a provider.
+var providerColumnMigrations = []columnMigration{
+	{name: "disabled", statement: `ALTER TABLE providers ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0`},
+}
+
+func migrateColumns(ctx context.Context, db *sql.DB, table string, migrations []columnMigration) error {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("sqlite: inspect %s table: %w", table, err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	// BEGIN IMMEDIATE serializes concurrent migrations, so two processes
+	// opening the same old database cannot both decide to add a column.
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return fmt.Errorf("sqlite: begin %s migration: %w", table, err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
+		}
+	}()
+
+	if err := addMissingColumns(ctx, conn, table, migrations); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return fmt.Errorf("sqlite: commit %s migration: %w", table, err)
+	}
+	committed = true
+	return nil
+}
+
+func addMissingColumns(ctx context.Context, conn *sql.Conn, table string, migrations []columnMigration) error {
+	rows, err := conn.QueryContext(ctx, fmt.Sprintf(`SELECT name FROM pragma_table_info('%s')`, table))
+	if err != nil {
+		return fmt.Errorf("sqlite: inspect %s table: %w", table, err)
+	}
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("sqlite: inspect %s table: %w", table, err)
+		}
+		existing[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("sqlite: inspect %s table: %w", table, err)
+	}
+	// Close before ALTER: one connection serves the transaction.
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("sqlite: inspect %s table: %w", table, err)
+	}
+
+	for _, migration := range migrations {
+		if existing[migration.name] {
+			continue
+		}
+		if _, err := conn.ExecContext(ctx, migration.statement); err != nil {
+			return fmt.Errorf("sqlite: add %s.%s: %w", table, migration.name, err)
+		}
+	}
+	return nil
 }
 
 // ensureCompatibleSchema fails fast when an existing database predates the v2
@@ -183,9 +283,10 @@ func (s *Store) CreateThread(ctx context.Context, thread *app.Thread) error {
 		return fmt.Errorf("%w: thread is nil", app.ErrInvalidInput)
 	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO threads (id, title, provider, model, access_mode, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		INSERT INTO threads (id, title, provider, model, access_mode, cwd, additional_dirs, reasoning_level, collaboration_mode, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		thread.ID, thread.Title, thread.Provider, thread.Model, string(thread.AccessMode),
+		thread.Cwd, encodeStringList(thread.AdditionalDirs), string(thread.ReasoningLevel), string(thread.CollaborationMode),
 		formatTime(thread.CreatedAt), formatTime(thread.UpdatedAt),
 	)
 	if err != nil {
@@ -197,7 +298,7 @@ func (s *Store) CreateThread(ctx context.Context, thread *app.Thread) error {
 // GetThread implements app.Store.
 func (s *Store) GetThread(ctx context.Context, id string) (*app.Thread, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, title, provider, model, access_mode, created_at, updated_at
+		SELECT id, title, provider, model, access_mode, cwd, additional_dirs, reasoning_level, collaboration_mode, created_at, updated_at
 		FROM threads WHERE id = ?`, id)
 	thread, err := scanThread(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -212,7 +313,7 @@ func (s *Store) GetThread(ctx context.Context, id string) (*app.Thread, error) {
 // ListThreads implements app.Store.
 func (s *Store) ListThreads(ctx context.Context) ([]*app.Thread, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, title, provider, model, access_mode, created_at, updated_at
+		SELECT id, title, provider, model, access_mode, cwd, additional_dirs, reasoning_level, collaboration_mode, created_at, updated_at
 		FROM threads ORDER BY updated_at DESC, created_at DESC`)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: list threads: %w", err)
@@ -234,6 +335,64 @@ func (s *Store) ListThreads(ctx context.Context) ([]*app.Thread, error) {
 	return threads, nil
 }
 
+// ListThreadsFiltered implements app.Store.
+func (s *Store) ListThreadsFiltered(ctx context.Context, filter app.ThreadFilter) (*app.ThreadPage, error) {
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = app.DefaultThreadPageLimit
+	}
+	if limit > app.MaxThreadPageLimit {
+		limit = app.MaxThreadPageLimit
+	}
+
+	conditions := []string{"1 = 1"}
+	args := make([]any, 0, 5)
+	if cwd := strings.TrimSpace(filter.Cwd); cwd != "" {
+		if filter.IncludeUnassigned {
+			conditions = append(conditions, "(cwd = ? OR cwd = '')")
+		} else {
+			conditions = append(conditions, "cwd = ?")
+		}
+		args = append(args, cwd)
+	}
+	if filter.After != nil {
+		if filter.After.ID == "" || filter.After.UpdatedAt.IsZero() {
+			return nil, fmt.Errorf("%w: thread cursor is incomplete", app.ErrInvalidInput)
+		}
+		boundary := formatTime(filter.After.UpdatedAt)
+		conditions = append(conditions, "(updated_at < ? OR (updated_at = ? AND id < ?))")
+		args = append(args, boundary, boundary, filter.After.ID)
+	}
+	args = append(args, limit+1)
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, title, provider, model, access_mode, cwd, additional_dirs, reasoning_level, collaboration_mode, created_at, updated_at
+		FROM threads WHERE `+strings.Join(conditions, " AND ")+`
+		ORDER BY updated_at DESC, id DESC LIMIT ?`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: list threads: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	page := &app.ThreadPage{Threads: make([]*app.Thread, 0, limit)}
+	for rows.Next() {
+		thread, err := scanThread(rows)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite: scan thread: %w", err)
+		}
+		if len(page.Threads) == limit {
+			last := page.Threads[limit-1]
+			page.Next = &app.ThreadCursor{UpdatedAt: last.UpdatedAt, ID: last.ID}
+			break
+		}
+		page.Threads = append(page.Threads, thread)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("sqlite: list threads: %w", err)
+	}
+	return page, nil
+}
+
 // UpdateThread implements app.Store.
 func (s *Store) UpdateThread(ctx context.Context, thread *app.Thread) error {
 	if thread == nil {
@@ -241,9 +400,10 @@ func (s *Store) UpdateThread(ctx context.Context, thread *app.Thread) error {
 	}
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE threads
-		SET title = ?, provider = ?, model = ?, access_mode = ?, updated_at = ?
+		SET title = ?, provider = ?, model = ?, access_mode = ?, cwd = ?, additional_dirs = ?, reasoning_level = ?, collaboration_mode = ?, updated_at = ?
 		WHERE id = ?`,
 		thread.Title, thread.Provider, thread.Model, string(thread.AccessMode),
+		thread.Cwd, encodeStringList(thread.AdditionalDirs), string(thread.ReasoningLevel), string(thread.CollaborationMode),
 		formatTime(thread.UpdatedAt), thread.ID,
 	)
 	if err != nil {
@@ -255,6 +415,55 @@ func (s *Store) UpdateThread(ctx context.Context, thread *app.Thread) error {
 	}
 	if affected == 0 {
 		return app.ErrThreadNotFound
+	}
+	return nil
+}
+
+// CloneThread implements app.Store.
+func (s *Store) CloneThread(ctx context.Context, sourceID string, clone *app.Thread) error {
+	if clone == nil {
+		return fmt.Errorf("%w: thread is nil", app.ErrInvalidInput)
+	}
+	if sourceID == "" || clone.ID == "" {
+		return fmt.Errorf("%w: source and clone thread IDs are required", app.ErrInvalidInput)
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("sqlite: begin clone: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var exists int
+	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM threads WHERE id = ?`, sourceID).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return app.ErrThreadNotFound
+		}
+		return fmt.Errorf("sqlite: find thread: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO threads (id, title, provider, model, access_mode, cwd, additional_dirs, reasoning_level, collaboration_mode, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		clone.ID, clone.Title, clone.Provider, clone.Model, string(clone.AccessMode),
+		clone.Cwd, encodeStringList(clone.AdditionalDirs), string(clone.ReasoningLevel), string(clone.CollaborationMode),
+		formatTime(clone.CreatedAt), formatTime(clone.UpdatedAt),
+	); err != nil {
+		return fmt.Errorf("sqlite: clone thread: %w", err)
+	}
+
+	// Message IDs are generated in SQL so the copy stays one statement.
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO messages (id, thread_id, format_version, message, created_at)
+		SELECT 'msg_' || lower(hex(randomblob(8))), ?, format_version, message, created_at
+		FROM messages WHERE thread_id = ? ORDER BY seq ASC`,
+		clone.ID, sourceID,
+	); err != nil {
+		return fmt.Errorf("sqlite: clone messages: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("sqlite: commit clone: %w", err)
 	}
 	return nil
 }
@@ -302,6 +511,81 @@ func (s *Store) AppendMessages(ctx context.Context, messages ...*app.Message) er
 		return fmt.Errorf("sqlite: find thread: %w", err)
 	}
 
+	if err := insertMessages(ctx, tx, threadID, messages); err != nil {
+		return err
+	}
+
+	result, err := tx.ExecContext(ctx, `UPDATE threads SET updated_at = ? WHERE id = ?`, formatTime(time.Now().UTC()), threadID)
+	if err != nil {
+		return fmt.Errorf("sqlite: touch thread: %w", err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("sqlite: touch thread: %w", err)
+	}
+	if affected == 0 {
+		return app.ErrThreadNotFound
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("sqlite: commit append: %w", err)
+	}
+	return nil
+}
+
+// ReplaceMessages implements app.Store. Deleting and inserting in one
+// transaction means a crash or validation error never leaves a half-compacted
+// transcript.
+func (s *Store) ReplaceMessages(ctx context.Context, threadID string, messages ...*app.Message) error {
+	if threadID == "" {
+		return fmt.Errorf("%w: thread ID is required", app.ErrInvalidInput)
+	}
+	if len(messages) == 0 {
+		return fmt.Errorf("%w: replacement messages are required", app.ErrInvalidInput)
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("sqlite: begin replace: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var exists int
+	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM threads WHERE id = ?`, threadID).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return app.ErrThreadNotFound
+		}
+		return fmt.Errorf("sqlite: find thread: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE thread_id = ?`, threadID); err != nil {
+		return fmt.Errorf("sqlite: clear messages: %w", err)
+	}
+	if err := insertMessages(ctx, tx, threadID, messages); err != nil {
+		return err
+	}
+
+	result, err := tx.ExecContext(ctx, `UPDATE threads SET updated_at = ? WHERE id = ?`, formatTime(time.Now().UTC()), threadID)
+	if err != nil {
+		return fmt.Errorf("sqlite: touch thread: %w", err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("sqlite: touch thread: %w", err)
+	}
+	if affected == 0 {
+		return app.ErrThreadNotFound
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("sqlite: commit replace: %w", err)
+	}
+	return nil
+}
+
+// insertMessages validates and inserts one thread's messages inside an open
+// transaction.
+func insertMessages(ctx context.Context, tx *sql.Tx, threadID string, messages []*app.Message) error {
 	for _, message := range messages {
 		if message == nil || message.ID == "" {
 			return fmt.Errorf("%w: message and message ID are required", app.ErrInvalidInput)
@@ -329,22 +613,6 @@ func (s *Store) AppendMessages(ctx context.Context, messages ...*app.Message) er
 		); err != nil {
 			return fmt.Errorf("sqlite: append message: %w", err)
 		}
-	}
-
-	result, err := tx.ExecContext(ctx, `UPDATE threads SET updated_at = ? WHERE id = ?`, formatTime(time.Now().UTC()), threadID)
-	if err != nil {
-		return fmt.Errorf("sqlite: touch thread: %w", err)
-	}
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("sqlite: touch thread: %w", err)
-	}
-	if affected == 0 {
-		return app.ErrThreadNotFound
-	}
-
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("sqlite: commit append: %w", err)
 	}
 	return nil
 }
@@ -385,18 +653,28 @@ type scanner interface {
 
 func scanThread(row scanner) (*app.Thread, error) {
 	var (
-		thread     app.Thread
-		accessMode string
-		createdAt  string
-		updatedAt  string
+		thread            app.Thread
+		accessMode        string
+		additionalDirs    string
+		reasoningLevel    string
+		collaborationMode string
+		createdAt         string
+		updatedAt         string
 	)
 	if err := row.Scan(
 		&thread.ID, &thread.Title, &thread.Provider, &thread.Model, &accessMode,
-		&createdAt, &updatedAt,
+		&thread.Cwd, &additionalDirs, &reasoningLevel, &collaborationMode, &createdAt, &updatedAt,
 	); err != nil {
 		return nil, err
 	}
+	dirs, err := decodeStringList(additionalDirs)
+	if err != nil {
+		return nil, err
+	}
+	thread.AdditionalDirs = dirs
 	thread.AccessMode = app.AccessMode(accessMode)
+	thread.ReasoningLevel = llm.ReasoningLevel(reasoningLevel)
+	thread.CollaborationMode = app.CollaborationMode(collaborationMode)
 	thread.CreatedAt = parseTime(createdAt)
 	thread.UpdatedAt = parseTime(updatedAt)
 	return &thread, nil
@@ -425,6 +703,28 @@ func scanMessage(row scanner) (*app.Message, error) {
 	message.Payload = decoded
 	message.CreatedAt = parseTime(createdAt)
 	return &message, nil
+}
+
+func encodeStringList(values []string) string {
+	if len(values) == 0 {
+		return ""
+	}
+	encoded, err := json.Marshal(values)
+	if err != nil {
+		return ""
+	}
+	return string(encoded)
+}
+
+func decodeStringList(raw string) ([]string, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	var values []string
+	if err := json.Unmarshal([]byte(raw), &values); err != nil {
+		return nil, fmt.Errorf("decode additional directories: %w", err)
+	}
+	return values, nil
 }
 
 func formatTime(t time.Time) string {

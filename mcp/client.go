@@ -8,10 +8,11 @@
 // file, and data values, bounded by a configurable size limit. Connect,
 // catalog, and call operations honor per-server deadlines and the caller's
 // context. Per-server allow and deny lists filter the catalog before naming
-// and collision checks, and server instructions are exposed separately. A tool
-// call that needs host input uses multi-round-trip elicitation and an optional
-// ElicitationHandler. Gojent's policy and approver remain the final gate for
-// every call.
+// and collision checks, and server instructions are exposed separately.
+// ToolOrigin maps an exposed normalized tool name back to the exact configured
+// server name and raw MCP tool name. A tool call that needs host input uses
+// multi-round-trip elicitation and an optional ElicitationHandler. Gojent's
+// policy and approver remain the final gate for every call.
 //
 // Resources and prompts stay host APIs: Resources, ResourceTemplates,
 // ReadResource, Prompts, and GetPrompt return Gojent parts and messages that
@@ -721,6 +722,47 @@ func (c *Client) Tools() ([]tool.Tool, error) {
 		}
 	}
 	return tools, nil
+}
+
+// ToolOrigin reports the exact configured server name and raw MCP tool name
+// behind a normalized Gojent tool name returned by Tools. It reports ok false
+// when the name is not currently exposed: unknown, excluded by a server's
+// allow or deny list, produced by more than one tool, owned by a server with
+// no session, or queried on a closed client. Results come from the live
+// catalog, so a list-changed refresh or reconnect is visible immediately.
+func (c *Client) ToolOrigin(name string) (serverName, rawName string, ok bool) {
+	if c == nil {
+		return "", "", false
+	}
+	servers, err := c.snapshotServers()
+	if err != nil {
+		return "", "", false
+	}
+	for _, srv := range servers {
+		srv.mu.RLock()
+		connected := srv.session != nil
+		definitions := append([]*sdk.Tool(nil), srv.tools...)
+		srv.mu.RUnlock()
+		if !connected {
+			continue
+		}
+		for _, definition := range definitions {
+			if definition == nil || !toolAllowed(srv.config, definition.Name) {
+				continue
+			}
+			normalized, err := toolName(srv.config.Name, definition.Name)
+			if err != nil || normalized != name {
+				continue
+			}
+			if ok && (serverName != srv.config.Name || rawName != definition.Name) {
+				// Two exposed tools normalize to one name, so no single origin
+				// is authoritative. Tools reports the same case as a collision.
+				return "", "", false
+			}
+			serverName, rawName, ok = srv.config.Name, definition.Name, true
+		}
+	}
+	return serverName, rawName, ok
 }
 
 func (c *Client) snapshotServers() ([]*server, error) {

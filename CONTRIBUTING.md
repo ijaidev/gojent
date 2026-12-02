@@ -68,8 +68,9 @@ Go modules are released by pushing semver tags; there is no build artifact to up
 ### Cutting a submodule release
 
 1. Confirm the core version it requires is already released.
-2. Write the module's release notes from the merged pull requests; the root `CHANGELOG.md` covers only the core. A module with its own `CHANGELOG.md` (currently `mcp`) must move its `Unreleased` entries under `## [x.y.z] - YYYY-MM-DD` before tagging. Run the module checks, for example `just --justfile providers/google/justfile test`.
-3. Tag with the directory prefix and push it: `git tag providers/google/vX.Y.Z` then `git push origin providers/google/vX.Y.Z`.
-4. Publish the release and verify: `go list -m github.com/ijaidev/gojent/providers/google@vX.Y.Z`. A tag for a module with its own changelog opens a draft GitHub Release from that changelog (`mcp/vX.Y.Z` uses `mcp/CHANGELOG.md`); other submodule releases stay manual because the root `CHANGELOG.md` covers only the core.
+2. Move the module's `Unreleased` entries in `<dir>/CHANGELOG.md` under `## [x.y.z] - YYYY-MM-DD`, update the compare and version links at the bottom of the file, and run the module checks (for example `just --justfile providers/google/justfile test`).
+3. Commit the release prep: `git commit -am "chore(release): <dir>/vX.Y.Z"`.
+4. Tag with the directory prefix and push it: `git tag providers/google/vX.Y.Z` then `git push origin main providers/google/vX.Y.Z`. The tag push opens a draft GitHub Release populated from `<dir>/CHANGELOG.md` (`examples/google` is a runnable example module and is not released via this workflow).
+5. Review and publish the draft release, then verify the module resolves: `go list -m github.com/ijaidev/gojent/providers/google@vX.Y.Z`.
 
-Do not tag or publish a release unless asked. Keep release notes user-facing: what changed, why it matters, and any migration step. Root releases create a draft automatically from `CHANGELOG.md`; `mcp` releases do the same from `mcp/CHANGELOG.md`; other submodule releases stay manual until they have a module changelog.
+Do not tag or publish a release unless asked. Keep release notes user-facing: what changed, why it matters, and any migration step. Every released module (`CHANGELOG.md`, `codjent/CHANGELOG.md`, `mcp/CHANGELOG.md`, `providers/*/CHANGELOG.md`, `stores/*/CHANGELOG.md`) drives its draft GitHub Release automatically from its own changelog.

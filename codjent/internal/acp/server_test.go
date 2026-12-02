@@ -1,0 +1,833 @@
+package acp
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ijaidev/gojent/codjent/internal/app"
+	"github.com/ijaidev/gojent/codjent/internal/provider"
+	"github.com/ijaidev/gojent/codjent/internal/provider/catalog"
+	"github.com/ijaidev/gojent/codjent/internal/store/sqlite"
+	"github.com/ijaidev/gojent/core/llm"
+	"github.com/ijaidev/gojent/providers/mockllm"
+)
+
+type testProvider struct {
+	info     provider.Info
+	newModel func() llm.Model
+}
+
+func (p *testProvider) Info() provider.Info {
+	return p.info
+}
+
+func (p *testProvider) NewModel(context.Context, string) (llm.Model, error) {
+	return p.newModel(), nil
+}
+
+type harness struct {
+	t        *testing.T
+	service  *app.Service
+	in       *io.PipeWriter
+	out      *io.PipeWriter
+	done     chan error
+	readErr  chan error
+	messages chan map[string]any
+	logs     *lockedBuffer
+
+	stopOnce sync.Once
+	stopErr  error
+	pending  []map[string]any
+}
+
+// lockedBuffer captures stderr diagnostics for tests that assert secrets never
+// reach logs.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(data []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(data)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func newHarness(t *testing.T, newModel func() llm.Model) *harness {
+	t.Helper()
+	store, err := sqlite.New(context.Background(), filepath.Join(t.TempDir(), "codjent.db"))
+	if err != nil {
+		t.Fatalf("sqlite.New: %v", err)
+	}
+	registry, err := provider.NewRegistry(&testProvider{
+		info: provider.Info{
+			ID:           "mock",
+			Name:         "Mock",
+			DefaultModel: "mock-1",
+			Models: []provider.ModelInfo{
+				{ID: "mock-1", Name: "Mock One"},
+				{ID: "mock-2", Name: "Mock Two"},
+			},
+		},
+		newModel: newModel,
+	})
+	if err != nil {
+		t.Fatalf("provider.NewRegistry: %v", err)
+	}
+	service, err := app.New(app.Config{
+		Store:             store,
+		Models:            registry,
+		Workspace:         t.TempDir(),
+		DefaultProvider:   "mock",
+		DefaultModel:      "mock-1",
+		DefaultAccessMode: app.AccessFull,
+		MaxSteps:          10,
+	})
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
+	return newHarnessForService(t, service)
+}
+
+// newCatalogHarness starts an ACP server backed by a real SQLite provider
+// catalog, so provider methods exercise persistence, model refresh, and
+// session selection together.
+func newCatalogHarness(t *testing.T) (*harness, *catalog.Catalog, *sqlite.Store) {
+	t.Helper()
+	store, err := sqlite.New(context.Background(), filepath.Join(t.TempDir(), "codjent.db"))
+	if err != nil {
+		t.Fatalf("sqlite.New: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("store.Close: %v", err)
+		}
+	})
+	cat, err := catalog.New(context.Background(), store)
+	if err != nil {
+		t.Fatalf("catalog.New: %v", err)
+	}
+	service, err := app.New(app.Config{
+		Store:             store,
+		Models:            cat,
+		Workspace:         t.TempDir(),
+		DefaultAccessMode: app.AccessFull,
+		MaxSteps:          10,
+	})
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
+	return newHarnessForService(t, service, WithProviderCatalog(cat)), cat, store
+}
+
+func newHarnessForService(t *testing.T, service *app.Service, options ...Option) *harness {
+	t.Helper()
+	inReader, inWriter := io.Pipe()
+	outReader, outWriter := io.Pipe()
+	logs := &lockedBuffer{}
+	serverOptions := append([]Option{WithLogger(log.New(logs, "", 0))}, options...)
+	server, err := New(service, inReader, outWriter, serverOptions...)
+	if err != nil {
+		t.Fatalf("acp.New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	h := &harness{
+		t:        t,
+		service:  service,
+		in:       inWriter,
+		out:      outWriter,
+		done:     make(chan error, 1),
+		readErr:  make(chan error, 1),
+		messages: make(chan map[string]any, 256),
+		logs:     logs,
+	}
+	go func() {
+		h.done <- server.Serve(ctx)
+		cancel()
+	}()
+
+	reader := bufio.NewReader(outReader)
+	go func() {
+		for {
+			line, err := reader.ReadBytes('\n')
+			if len(line) > 0 {
+				var message map[string]any
+				if unmarshalErr := json.Unmarshal(line, &message); unmarshalErr != nil {
+					h.readErr <- fmt.Errorf("non-JSON stdout frame %q: %w", line, unmarshalErr)
+					return
+				}
+				h.messages <- message
+			}
+			if err != nil {
+				h.readErr <- err
+				return
+			}
+		}
+	}()
+
+	t.Cleanup(func() {
+		if err := h.stop(); err != nil {
+			t.Errorf("harness.stop: %v", err)
+		}
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer closeCancel()
+		if err := service.Close(closeCtx); err != nil {
+			t.Errorf("service.Close: %v", err)
+		}
+	})
+	return h
+}
+
+func (h *harness) stop() error {
+	h.stopOnce.Do(func() {
+		_ = h.in.Close()
+		select {
+		case err := <-h.done:
+			h.stopErr = err
+		case <-time.After(5 * time.Second):
+			h.stopErr = fmt.Errorf("server did not stop")
+		}
+		_ = h.out.Close()
+	})
+	return h.stopErr
+}
+
+func (h *harness) write(message any) {
+	h.t.Helper()
+	payload, err := json.Marshal(message)
+	if err != nil {
+		h.t.Fatalf("marshal request: %v", err)
+	}
+	if _, err := h.in.Write(append(payload, '\n')); err != nil {
+		h.t.Fatalf("write request: %v", err)
+	}
+}
+
+func (h *harness) next() map[string]any {
+	h.t.Helper()
+	if len(h.pending) > 0 {
+		message := h.pending[0]
+		h.pending = h.pending[1:]
+		return message
+	}
+	select {
+	case message := <-h.messages:
+		return message
+	case err := <-h.readErr:
+		h.t.Fatalf("read stdout: %v", err)
+	case <-time.After(10 * time.Second):
+		h.t.Fatal("timed out waiting for stdout frame")
+	}
+	return nil
+}
+
+// call sends a request and returns its response plus any notifications that
+// arrived before the response.
+func (h *harness) call(id int, method string, params any) (response map[string]any, notifications []map[string]any) {
+	h.t.Helper()
+	h.write(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"method":  method,
+		"params":  params,
+	})
+	for {
+		message := h.next()
+		if _, ok := message["method"]; ok {
+			notifications = append(notifications, message)
+			continue
+		}
+		if got, ok := message["id"].(float64); !ok || int(got) != id {
+			h.t.Fatalf("response id = %v, want %d (%v)", message["id"], id, message)
+		}
+		if len(notifications) > 0 {
+			h.pending = append(notifications, h.pending...)
+		}
+		return message, notifications
+	}
+}
+
+func (h *harness) notify(method string, params any) {
+	h.t.Helper()
+	h.write(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  method,
+		"params":  params,
+	})
+}
+
+func (h *harness) nextUpdate(kind string) map[string]any {
+	h.t.Helper()
+	for {
+		message := h.next()
+		if message["method"] != "session/update" {
+			continue
+		}
+		params, _ := message["params"].(map[string]any)
+		update, _ := params["update"].(map[string]any)
+		if kind == "" || update["sessionUpdate"] == kind {
+			return update
+		}
+	}
+}
+
+// notificationsExcept returns setup notifications whose sessionUpdate is not
+// in allowed, so a test can ignore expected session setup frames.
+func notificationsExcept(notifications []map[string]any, allowed ...string) []map[string]any {
+	allowedSet := make(map[string]struct{}, len(allowed))
+	for _, kind := range allowed {
+		allowedSet[kind] = struct{}{}
+	}
+	rest := make([]map[string]any, 0, len(notifications))
+	for _, message := range notifications {
+		if message["method"] == "session/update" {
+			params, _ := message["params"].(map[string]any)
+			update, _ := params["update"].(map[string]any)
+			kind, _ := update["sessionUpdate"].(string)
+			if _, ok := allowedSet[kind]; ok {
+				continue
+			}
+		}
+		rest = append(rest, message)
+	}
+	return rest
+}
+
+func resultOf(t *testing.T, response map[string]any) map[string]any {
+	t.Helper()
+	if rpcErr, ok := response["error"]; ok {
+		t.Fatalf("response error = %v", rpcErr)
+	}
+	result, ok := response["result"].(map[string]any)
+	if !ok {
+		t.Fatalf("response result = %v", response["result"])
+	}
+	return result
+}
+
+func errorCode(t *testing.T, response map[string]any) int {
+	t.Helper()
+	rpcErr, ok := response["error"].(map[string]any)
+	if !ok {
+		t.Fatalf("response has no error: %v", response)
+	}
+	code, ok := rpcErr["code"].(float64)
+	if !ok {
+		t.Fatalf("error code = %v", rpcErr["code"])
+	}
+	return int(code)
+}
+
+func initializeHarness(t *testing.T, h *harness) {
+	t.Helper()
+	initializeHarnessWith(t, h, map[string]any{})
+}
+
+func initializeHarnessWith(t *testing.T, h *harness, capabilities map[string]any) {
+	t.Helper()
+	response, _ := h.call(1, "initialize", map[string]any{
+		"protocolVersion": ProtocolVersion,
+		"info":            map[string]any{"name": "test-client", "version": "1.0.0"},
+		"capabilities":    capabilities,
+	})
+	resultOf(t, response)
+}
+
+func createSession(t *testing.T, h *harness, id int, cwd string, additional []string) string {
+	t.Helper()
+	response, _ := h.call(id, "session/new", map[string]any{
+		"cwd":                   cwd,
+		"additionalDirectories": additional,
+	})
+	result := resultOf(t, response)
+	// Setup notifications describe the new session; tests that need them call
+	// session/new directly.
+	h.pending = nil
+	sessionID, _ := result["sessionId"].(string)
+	if sessionID == "" {
+		t.Fatalf("session/new returned no sessionId: %v", result)
+	}
+	return sessionID
+}
+
+func findConfigOption(t *testing.T, options any, configID string) map[string]any {
+	t.Helper()
+	list, ok := options.([]any)
+	if !ok {
+		t.Fatalf("configOptions = %T", options)
+	}
+	for _, item := range list {
+		option, _ := item.(map[string]any)
+		if option["configId"] == configID {
+			return option
+		}
+	}
+	t.Fatalf("configOptions has no %q: %v", configID, options)
+	return nil
+}
+
+func TestInitializeAndCleanShutdown(t *testing.T) {
+	h := newHarness(t, func() llm.Model { return mockllm.New("hello") })
+	response, _ := h.call(1, "initialize", map[string]any{
+		"protocolVersion": ProtocolVersion,
+		"info":            map[string]any{"name": "test-client", "version": "1.0.0"},
+		"capabilities":    map[string]any{},
+	})
+	result := resultOf(t, response)
+	if version, _ := result["protocolVersion"].(float64); int(version) != ProtocolVersion {
+		t.Fatalf("protocolVersion = %v", result["protocolVersion"])
+	}
+	info, _ := result["info"].(map[string]any)
+	if info["name"] != AgentName || info["version"] != AgentVersion {
+		t.Fatalf("agent info = %v", info)
+	}
+	capabilities, _ := result["capabilities"].(map[string]any)
+	sessionCapabilities, _ := capabilities["session"].(map[string]any)
+	for _, key := range []string{"prompt", "mcp", "delete", "fork", "additionalDirectories"} {
+		if _, ok := sessionCapabilities[key]; !ok {
+			t.Fatalf("session capabilities missing %q: %v", key, sessionCapabilities)
+		}
+	}
+	prompt, _ := sessionCapabilities["prompt"].(map[string]any)
+	if _, ok := prompt["image"]; !ok {
+		t.Fatalf("prompt capabilities missing image: %v", prompt)
+	}
+	mcp, _ := sessionCapabilities["mcp"].(map[string]any)
+	for _, key := range []string{"stdio", "http"} {
+		if _, ok := mcp[key]; !ok {
+			t.Fatalf("mcp capabilities missing %q: %v", key, mcp)
+		}
+	}
+
+	response, _ = h.call(2, "initialize", map[string]any{"protocolVersion": 1})
+	if code := errorCode(t, response); code != codeUnsupportedVersion {
+		t.Fatalf("v1 initialize error code = %d", code)
+	}
+	if err := h.stop(); err != nil {
+		t.Fatalf("Serve after stdin EOF: %v", err)
+	}
+}
+
+func TestSessionNewConfigOptionsAndMutation(t *testing.T) {
+	h := newHarness(t, func() llm.Model { return mockllm.New("hello") })
+	initializeHarness(t, h)
+
+	cwdA := t.TempDir()
+	extraA := t.TempDir()
+	cwdB := t.TempDir()
+	idA := createSession(t, h, 2, cwdA, []string{extraA})
+	idB := createSession(t, h, 3, cwdB, nil)
+	if idA == idB {
+		t.Fatalf("session IDs are not unique")
+	}
+
+	detailA, err := h.service.GetThread(context.Background(), idA)
+	if err != nil {
+		t.Fatalf("GetThread A: %v", err)
+	}
+	if detailA.Thread.Cwd != cwdA || len(detailA.Thread.AdditionalDirs) != 1 ||
+		detailA.Thread.AdditionalDirs[0] != extraA {
+		t.Fatalf("session A roots = cwd %q, additional %v", detailA.Thread.Cwd, detailA.Thread.AdditionalDirs)
+	}
+	detailB, err := h.service.GetThread(context.Background(), idB)
+	if err != nil {
+		t.Fatalf("GetThread B: %v", err)
+	}
+	if detailB.Thread.Cwd != cwdB || len(detailB.Thread.AdditionalDirs) != 0 {
+		t.Fatalf("session B roots = cwd %q, additional %v", detailB.Thread.Cwd, detailB.Thread.AdditionalDirs)
+	}
+
+	// session/new responses carry the complete initial config list.
+	response, _ := h.call(4, "session/new", map[string]any{"cwd": cwdA})
+	result := resultOf(t, response)
+	options := result["configOptions"]
+	model := findConfigOption(t, options, "model")
+	if model["currentValue"] != "mock/mock-1" {
+		t.Fatalf("model currentValue = %v", model["currentValue"])
+	}
+	thought := findConfigOption(t, options, "thought_level")
+	if thought["currentValue"] != reasoningDefaultValue {
+		t.Fatalf("thought_level currentValue = %v", thought["currentValue"])
+	}
+	mode := findConfigOption(t, options, "collaboration_mode")
+	if mode["currentValue"] != string(app.CollaborationDefault) {
+		t.Fatalf("collaboration_mode currentValue = %v", mode["currentValue"])
+	}
+
+	response, _ = h.call(5, "session/set_config_option", map[string]any{
+		"sessionId": idA,
+		"configId":  "model",
+		"type":      "id",
+		"value":     "mock/mock-2",
+	})
+	result = resultOf(t, response)
+	if got := findConfigOption(t, result["configOptions"], "model")["currentValue"]; got != "mock/mock-2" {
+		t.Fatalf("model after set = %v", got)
+	}
+	response, _ = h.call(6, "session/set_config_option", map[string]any{
+		"sessionId": idA,
+		"configId":  "thought_level",
+		"type":      "id",
+		"value":     string(llm.ReasoningLevelHigh),
+	})
+	resultOf(t, response)
+	response, _ = h.call(7, "session/set_config_option", map[string]any{
+		"sessionId": idA,
+		"configId":  "collaboration_mode",
+		"type":      "id",
+		"value":     string(app.CollaborationPlan),
+	})
+	resultOf(t, response)
+
+	detailA, err = h.service.GetThread(context.Background(), idA)
+	if err != nil {
+		t.Fatalf("GetThread after set: %v", err)
+	}
+	if detailA.Thread.Model != "mock-2" || detailA.Thread.ReasoningLevel != llm.ReasoningLevelHigh ||
+		detailA.Thread.CollaborationMode != app.CollaborationPlan {
+		t.Fatalf("persisted config = %+v", detailA.Thread)
+	}
+
+	response, _ = h.call(8, "session/set_config_option", map[string]any{
+		"sessionId": idA,
+		"configId":  "thought_level",
+		"type":      "id",
+		"value":     "extreme",
+	})
+	if code := errorCode(t, response); code != codeInvalidParams {
+		t.Fatalf("invalid value error code = %d", code)
+	}
+	detailA, err = h.service.GetThread(context.Background(), idA)
+	if err != nil {
+		t.Fatalf("GetThread after invalid: %v", err)
+	}
+	if detailA.Thread.ReasoningLevel != llm.ReasoningLevelHigh {
+		t.Fatalf("invalid value mutated state: %+v", detailA.Thread)
+	}
+	response, _ = h.call(9, "session/set_config_option", map[string]any{
+		"sessionId": idA,
+		"configId":  "bogus",
+		"type":      "id",
+		"value":     "x",
+	})
+	if code := errorCode(t, response); code != codeInvalidParams {
+		t.Fatalf("unknown option error code = %d", code)
+	}
+	response, _ = h.call(11, "session/new", map[string]any{"cwd": "relative/path"})
+	if code := errorCode(t, response); code != codeInvalidParams {
+		t.Fatalf("relative cwd error code = %d", code)
+	}
+	response, _ = h.call(12, "session/new", map[string]any{
+		"cwd":                   cwdA,
+		"additionalDirectories": []string{"relative"},
+	})
+	if code := errorCode(t, response); code != codeInvalidParams {
+		t.Fatalf("relative additional directory error code = %d", code)
+	}
+}
+
+const testPNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+
+func TestPromptStreamsTextThoughtImageAndUsage(t *testing.T) {
+	h := newHarness(t, func() llm.Model {
+		return mockllm.New("hello from codjent").ApplyOptions(
+			mockllm.WithReasoning("thinking about it"),
+			mockllm.WithUsage(llm.Usage{
+				PromptTokens:     10,
+				CompletionTokens: 20,
+				TotalTokens:      30,
+				ReasoningTokens:  3,
+				CachedTokens:     4,
+			}),
+		)
+	})
+	initializeHarness(t, h)
+	sessionID := createSession(t, h, 2, t.TempDir(), nil)
+
+	response, _ := h.call(3, "session/prompt", map[string]any{
+		"sessionId": sessionID,
+		"prompt": []any{
+			map[string]any{"type": "text", "text": "describe this image"},
+			map[string]any{"type": "image", "mimeType": "image/png", "data": testPNG},
+		},
+	})
+	result := resultOf(t, response)
+	messageID, _ := result["messageId"].(string)
+	if messageID == "" {
+		t.Fatalf("prompt response has no messageId: %v", result)
+	}
+
+	var sawThought, sawText, sawUsage, sawIdle bool
+	usageUpdates := 0
+	for !sawIdle {
+		update := h.nextUpdate("")
+		switch update["sessionUpdate"] {
+		case "agent_thought_chunk":
+			sawThought = true
+		case "agent_message_chunk":
+			sawText = true
+		case "usage_update":
+			sawUsage = true
+			usageUpdates++
+			if _, ok := update["used"].(float64); !ok {
+				t.Fatalf("usage_update used = %v", update["used"])
+			}
+			if _, ok := update["size"].(float64); !ok {
+				t.Fatalf("usage_update size = %v", update["size"])
+			}
+		case "state_update":
+			if update["state"] == "idle" {
+				sawIdle = true
+				if update["stopReason"] != "end_turn" {
+					t.Fatalf("stopReason = %v", update["stopReason"])
+				}
+				usage, _ := update["usage"].(map[string]any)
+				if usage["inputTokens"] != float64(10) || usage["outputTokens"] != float64(20) ||
+					usage["totalTokens"] != float64(30) {
+					t.Fatalf("terminal usage = %v", usage)
+				}
+				if usage["thoughtTokens"] != float64(3) || usage["cachedReadTokens"] != float64(4) {
+					t.Fatalf("terminal optional usage = %v", usage)
+				}
+			}
+		}
+	}
+	if !sawThought || !sawText || !sawUsage {
+		t.Fatalf("stream coverage: thought=%t text=%t usage=%t", sawThought, sawText, sawUsage)
+	}
+	if usageUpdates != 1 {
+		t.Fatalf("usage_update count = %d, want one per-step update without a terminal duplicate", usageUpdates)
+	}
+
+	detail, err := h.service.GetThread(context.Background(), sessionID)
+	if err != nil {
+		t.Fatalf("GetThread: %v", err)
+	}
+	var foundImage bool
+	for _, message := range detail.Messages {
+		for _, part := range message.Payload.Content {
+			if _, ok := part.(*llm.FilePart); ok {
+				foundImage = true
+			}
+		}
+	}
+	if !foundImage {
+		t.Fatalf("persisted prompt has no image part")
+	}
+}
+
+func TestSessionRootsContainACPControlledTools(t *testing.T) {
+	cwd := t.TempDir()
+	extra := t.TempDir()
+	outside := t.TempDir()
+	notePath := filepath.Join(extra, "note.txt")
+	outsidePath := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(notePath, []byte("inside\n"), 0o600); err != nil {
+		t.Fatalf("write note: %v", err)
+	}
+	if err := os.WriteFile(outsidePath, []byte("outside\n"), 0o600); err != nil {
+		t.Fatalf("write outside: %v", err)
+	}
+
+	var calls atomic.Int32
+	h := newHarness(t, func() llm.Model {
+		return mockllm.New("unused").ApplyOptions(mockllm.WithCustomStreamHandler(
+			func(ctx context.Context, _ *llm.Request) (llm.Stream, error) {
+				if calls.Add(1) == 1 {
+					events := []llm.StreamEvent{
+						llm.MessageStart{ID: "tools", Model: "mock-1"},
+						llm.PartStart{Index: 0, Part: llm.NewToolCallPart(llm.ToolCall{
+							CallID: "call_glob",
+							Name:   "glob_files",
+							Input:  json.RawMessage(`{"pattern":"*.txt"}`),
+						})},
+						llm.PartStart{Index: 1, Part: llm.NewToolCallPart(llm.ToolCall{
+							CallID: "call_outside",
+							Name:   "read_file",
+							Input:  json.RawMessage(fmt.Sprintf(`{"path":%q}`, outsidePath)),
+						})},
+						llm.MessageEnd{
+							FinishReason: llm.FinishReasonTool,
+							Usage:        llm.Usage{PromptTokens: 5, CompletionTokens: 2, TotalTokens: 7},
+						},
+					}
+					return llm.NewSliceStream(ctx, events), nil
+				}
+				events := []llm.StreamEvent{
+					llm.MessageStart{ID: "answer", Model: "mock-1"},
+					llm.PartStart{Index: 0, Part: llm.NewTextPart("done")},
+					llm.MessageEnd{
+						FinishReason: llm.FinishReasonStop,
+						Usage:        llm.Usage{PromptTokens: 9, CompletionTokens: 1, TotalTokens: 10},
+					},
+				}
+				return llm.NewSliceStream(ctx, events), nil
+			},
+		))
+	})
+	initializeHarness(t, h)
+	sessionID := createSession(t, h, 2, cwd, []string{extra})
+
+	response, _ := h.call(3, "session/prompt", map[string]any{
+		"sessionId": sessionID,
+		"prompt":    []any{map[string]any{"type": "text", "text": "search my roots"}},
+	})
+	resultOf(t, response)
+
+	toolStatus := make(map[string]string)
+	toolText := make(map[string]string)
+	sawToolCall := false
+	for {
+		update := h.nextUpdate("")
+		switch update["sessionUpdate"] {
+		case "tool_call":
+			sawToolCall = true
+			if update["status"] != "pending" {
+				t.Fatalf("initial tool_call status = %v, want pending", update["status"])
+			}
+			continue
+		case "tool_call_update":
+			id, _ := update["toolCallId"].(string)
+			if status, ok := update["status"].(string); ok {
+				toolStatus[id] = status
+			}
+			if content, ok := update["content"].([]any); ok && len(content) > 0 {
+				item, _ := content[0].(map[string]any)
+				inner, _ := item["content"].(map[string]any)
+				toolText[id] += fmt.Sprint(inner["text"])
+			}
+			continue
+		}
+		if update["sessionUpdate"] != "state_update" || update["state"] != "idle" {
+			continue
+		}
+		if update["stopReason"] != "end_turn" {
+			t.Fatalf("stopReason = %v", update["stopReason"])
+		}
+		break
+	}
+	if !sawToolCall {
+		t.Fatal("no initial tool_call session update")
+	}
+
+	if toolStatus["call_glob"] != "completed" {
+		t.Fatalf("glob status = %q (%v)", toolStatus["call_glob"], toolStatus)
+	}
+	if !strings.Contains(toolText["call_glob"], notePath) || strings.Contains(toolText["call_glob"], outsidePath) {
+		t.Fatalf("glob content escaped its root set: %q", toolText["call_glob"])
+	}
+	if toolStatus["call_outside"] != "failed" {
+		t.Fatalf("outside read status = %q (%v)", toolStatus["call_outside"], toolStatus)
+	}
+	if !strings.Contains(toolText["call_outside"], "escapes") {
+		t.Fatalf("outside read error = %q", toolText["call_outside"])
+	}
+}
+
+type blockingStream struct {
+	ctx  context.Context
+	step int
+}
+
+func (s *blockingStream) Recv() (llm.StreamEvent, error) {
+	switch s.step {
+	case 0:
+		s.step++
+		return llm.MessageStart{ID: "blocking", Model: "mock-1"}, nil
+	case 1:
+		s.step++
+		return llm.PartStart{Index: 0, Part: llm.NewTextPart("")}, nil
+	case 2:
+		s.step++
+		return llm.PartDelta{Index: 0, Kind: llm.PartTypeText, Text: "partial output"}, nil
+	default:
+		<-s.ctx.Done()
+		return nil, s.ctx.Err()
+	}
+}
+
+func (s *blockingStream) Close() error { return nil }
+
+func TestCancelStopsTurnAndSessionStaysUsable(t *testing.T) {
+	var calls atomic.Int32
+	h := newHarness(t, func() llm.Model {
+		if calls.Add(1) == 1 {
+			return mockllm.New("unused").ApplyOptions(mockllm.WithCustomStreamHandler(
+				func(ctx context.Context, _ *llm.Request) (llm.Stream, error) {
+					return &blockingStream{ctx: ctx}, nil
+				},
+			))
+		}
+		return mockllm.New("follow up")
+	})
+	initializeHarness(t, h)
+	sessionID := createSession(t, h, 2, t.TempDir(), nil)
+
+	response, _ := h.call(3, "session/prompt", map[string]any{
+		"sessionId": sessionID,
+		"prompt":    []any{map[string]any{"type": "text", "text": "start a long turn"}},
+	})
+	resultOf(t, response)
+
+	update := h.nextUpdate("agent_message_chunk")
+	content, _ := update["content"].(map[string]any)
+	if !strings.Contains(fmt.Sprint(content["text"]), "partial") {
+		t.Fatalf("streamed text = %v", content["text"])
+	}
+
+	h.notify("session/cancel", map[string]any{"sessionId": sessionID})
+	update = h.nextUpdate("state_update")
+	if update["state"] != "idle" || update["stopReason"] != "cancelled" { //nolint:misspell // ACP defines the British spelling.
+		t.Fatalf("cancel update = %v", update)
+	}
+
+	detail, err := h.service.GetThread(context.Background(), sessionID)
+	if err != nil {
+		t.Fatalf("GetThread after cancel: %v", err)
+	}
+	var partial bool
+	for _, message := range detail.Messages {
+		if message.Role() == llm.RoleAssistant && strings.Contains(message.Text(), "partial output") {
+			partial = true
+			if message.Payload.Status != llm.MessageStatusIncomplete {
+				t.Fatalf("partial assistant status = %q", message.Payload.Status)
+			}
+		}
+	}
+	if !partial {
+		t.Fatalf("partial assistant text was not persisted: %+v", detail.Messages)
+	}
+
+	response, _ = h.call(4, "session/prompt", map[string]any{
+		"sessionId": sessionID,
+		"prompt":    []any{map[string]any{"type": "text", "text": "continue"}},
+	})
+	resultOf(t, response)
+	for {
+		update = h.nextUpdate("")
+		if update["sessionUpdate"] == "state_update" && update["state"] == "idle" {
+			if update["stopReason"] != "end_turn" {
+				t.Fatalf("follow-up stopReason = %v", update["stopReason"])
+			}
+			break
+		}
+	}
+}

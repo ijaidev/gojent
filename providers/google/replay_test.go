@@ -347,6 +347,77 @@ func TestToolResponseMap(t *testing.T) {
 			t.Errorf("response = %+v", response)
 		}
 	})
+
+	t.Run("duplicate JSON text omitted from output", func(t *testing.T) {
+		response, err := toolResponseMap(llm.ToolResult{
+			CallID:     "call-1",
+			Status:     llm.ToolStatusCompleted,
+			Content:    []llm.Part{llm.NewTextPart(`{"path":"go.mod","total_lines":3}`)},
+			Structured: json.RawMessage(`{"total_lines":3,"path":"go.mod"}`),
+		})
+		if err != nil {
+			t.Fatalf("toolResponseMap: %v", err)
+		}
+		if response["path"] != "go.mod" || response["total_lines"] != float64(3) {
+			t.Errorf("structured fields = %+v", response)
+		}
+		if response["output"] != "" {
+			t.Errorf("output = %v, want empty (no duplicate JSON)", response["output"])
+		}
+	})
+
+	t.Run("prose preserved when duplicate JSON text is omitted", func(t *testing.T) {
+		response, err := toolResponseMap(llm.ToolResult{
+			CallID: "call-1",
+			Status: llm.ToolStatusCompleted,
+			Content: []llm.Part{
+				llm.NewTextPart("Summary: read ok"),
+				llm.NewTextPart(`{"path":"go.mod"}`),
+			},
+			Structured: json.RawMessage(`{"path":"go.mod"}`),
+		})
+		if err != nil {
+			t.Fatalf("toolResponseMap: %v", err)
+		}
+		if response["path"] != "go.mod" || response["output"] != "Summary: read ok" {
+			t.Errorf("response = %+v", response)
+		}
+	})
+
+	t.Run("distinct 64-bit integer JSON text preserved", func(t *testing.T) {
+		response, err := toolResponseMap(llm.ToolResult{
+			CallID:     "call-1",
+			Status:     llm.ToolStatusCompleted,
+			Content:    []llm.Part{llm.NewTextPart(`{"id":9007199254740992}`)},
+			Structured: json.RawMessage(`{"id":9007199254740993}`),
+		})
+		if err != nil {
+			t.Fatalf("toolResponseMap: %v", err)
+		}
+		if response["output"] != `{"id":9007199254740992}` {
+			t.Errorf("output = %v, want distinct JSON text preserved", response["output"])
+		}
+	})
+
+	t.Run("identical lossy 64-bit integers retain exact text in output", func(t *testing.T) {
+		for _, raw := range []string{
+			`{"id":9007199254740993}`,
+			`{"id":1000000000000000128}`,
+		} {
+			response, err := toolResponseMap(llm.ToolResult{
+				CallID:     "call-1",
+				Status:     llm.ToolStatusCompleted,
+				Content:    []llm.Part{llm.NewTextPart(raw)},
+				Structured: json.RawMessage(raw),
+			})
+			if err != nil {
+				t.Fatalf("%s: toolResponseMap: %v", raw, err)
+			}
+			if response["output"] != raw {
+				t.Errorf("%s: output = %v, want exact text %q preserved", raw, response["output"], raw)
+			}
+		}
+	})
 }
 
 func TestWrapError_Taxonomy(t *testing.T) {

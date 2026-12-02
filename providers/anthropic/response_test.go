@@ -262,3 +262,69 @@ func TestToolResultStructuredOutputIsPreserved(t *testing.T) {
 		t.Fatalf("structured output missing: %v", texts)
 	}
 }
+
+func TestToolResultStructuredOutputDeduplicatesEquivalentJSON(t *testing.T) {
+	tests := []struct {
+		name       string
+		content    []llm.Part
+		structured json.RawMessage
+		want       []string
+	}{
+		{
+			name:       "exact duplicate JSON from typed tool",
+			content:    []llm.Part{llm.NewTextPart(`{"path":"go.mod","total_lines":3}`)},
+			structured: json.RawMessage(`{"path":"go.mod","total_lines":3}`),
+			want:       []string{`{"path":"go.mod","total_lines":3}`},
+		},
+		{
+			name:       "equivalent JSON with different key order and whitespace",
+			content:    []llm.Part{llm.NewTextPart("{\n  \"issues\": [1],\n  \"errors\": []\n}")},
+			structured: json.RawMessage(`{"errors":[],"issues":[1]}`),
+			want:       []string{"{\n  \"issues\": [1],\n  \"errors\": []\n}"},
+		},
+		{
+			name:       "distinct 64-bit integers are not conflated",
+			content:    []llm.Part{llm.NewTextPart(`{"id":9007199254740992}`)},
+			structured: json.RawMessage(`{"id":9007199254740993}`),
+			want:       []string{`{"id":9007199254740992}`, `{"id":9007199254740993}`},
+		},
+		{
+			name:       "structured only is preserved",
+			structured: json.RawMessage(`{"ok":true}`),
+			want:       []string{`{"ok":true}`},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			block, err := convertToolResultBlock(&llm.ToolResult{
+				CallID:     "call-1",
+				Name:       "read_file",
+				Kind:       llm.ToolKindFunction,
+				Status:     llm.ToolStatusCompleted,
+				Content:    tc.content,
+				Structured: tc.structured,
+			})
+			if err != nil {
+				t.Fatalf("convertToolResultBlock: %v", err)
+			}
+			if block.OfToolResult == nil {
+				t.Fatalf("block = %+v", block)
+			}
+			var got []string
+			for _, content := range block.OfToolResult.Content {
+				if content.OfText != nil {
+					got = append(got, content.OfText.Text)
+				}
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("text blocks = %v (len %d), want %v (len %d)", got, len(got), tc.want, len(tc.want))
+			}
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Errorf("text[%d] = %q, want %q", i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}

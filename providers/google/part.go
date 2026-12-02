@@ -1,9 +1,11 @@
 package google
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 
 	"github.com/ijaidev/gojent/core/llm"
@@ -282,11 +284,13 @@ func convertFilePartToFunctionResponse(part *llm.FilePart) (*genai.FunctionRespo
 // carries the result and "error" carries failure details.
 func toolResponseMap(result llm.ToolResult) (map[string]any, error) {
 	response := make(map[string]any)
+	structuredLossy := false
 	if len(result.Structured) > 0 {
 		var structured any
 		if err := json.Unmarshal(result.Structured, &structured); err != nil {
 			return nil, fmt.Errorf("google: decode structured tool result: %w", err)
 		}
+		structuredLossy = structuredHasLossyFloat64(result.Structured)
 		if object, ok := structured.(map[string]any); ok {
 			for key, value := range object {
 				response[key] = value
@@ -296,7 +300,16 @@ func toolResponseMap(result llm.ToolResult) (map[string]any, error) {
 		}
 	}
 
-	text := result.Text()
+	var text string
+	if structuredLossy {
+		// google.golang.org/genai converts FunctionResponse.Response through
+		// ordinary float64 JSON decoding, which rounds large/high-precision
+		// numbers. Keep the exact text in "output" whenever any number would
+		// change under that conversion.
+		text = result.Text()
+	} else {
+		text = nonDuplicateResultText(result)
+	}
 	if text != "" {
 		if _, exists := response["output"]; !exists {
 			response["output"] = text
@@ -308,11 +321,111 @@ func toolResponseMap(result llm.ToolResult) (map[string]any, error) {
 
 	switch result.Status {
 	case llm.ToolStatusError, llm.ToolStatusDenied, llm.ToolStatusIncomplete:
-		detail := text
+		detail := result.Text()
 		if detail == "" {
 			detail = string(result.Status)
 		}
 		response["error"] = detail
 	}
 	return response, nil
+}
+
+// nonDuplicateResultText joins the result's text parts, omitting any part that
+// already carries the same JSON value as result.Structured (ignoring whitespace
+// and object key order).
+func nonDuplicateResultText(result llm.ToolResult) string {
+	trimmedStructured := bytes.TrimSpace(result.Structured)
+	var (
+		parts            []string
+		parsedStructured any
+		structuredReady  bool
+		structuredValid  = len(trimmedStructured) > 0 && json.Valid(trimmedStructured)
+	)
+	for _, part := range result.Content {
+		textPart, ok := part.(*llm.TextPart)
+		if !ok || textPart.Text == "" {
+			continue
+		}
+		if structuredValid && textDuplicatesStructured(textPart.Text, trimmedStructured, &parsedStructured, &structuredReady) {
+			continue
+		}
+		parts = append(parts, textPart.Text)
+	}
+	return strings.Join(parts, "\n")
+}
+
+func textDuplicatesStructured(text string, trimmedStructured []byte, parsedStructured *any, structuredReady *bool) bool {
+	trimmedText := bytes.TrimSpace([]byte(text))
+	if len(trimmedText) == 0 {
+		return false
+	}
+	if bytes.Equal(trimmedText, trimmedStructured) {
+		return true
+	}
+	if !json.Valid(trimmedText) {
+		return false
+	}
+	if !*structuredReady {
+		decoded, err := decodeJSONValue(trimmedStructured)
+		if err != nil {
+			return false
+		}
+		*parsedStructured = decoded
+		*structuredReady = true
+	}
+	parsedText, err := decodeJSONValue(trimmedText)
+	if err != nil {
+		return false
+	}
+	return reflect.DeepEqual(parsedText, *parsedStructured)
+}
+
+func decodeJSONValue(raw []byte) (any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var value any
+	if err := dec.Decode(&value); err != nil {
+		return nil, err
+	}
+	return value, nil
+}
+
+// structuredHasLossyFloat64 reports whether raw contains any JSON number whose
+// float64 JSON serialization differs from its original text (for example,
+// integers above 2^53 or integers whose shortest-round-trip float64 encoding
+// drops trailing digits).
+func structuredHasLossyFloat64(raw json.RawMessage) bool {
+	decoded, err := decodeJSONValue(raw)
+	if err != nil {
+		return true
+	}
+	return valueHasLossyFloat64(decoded)
+}
+
+func valueHasLossyFloat64(value any) bool {
+	switch typed := value.(type) {
+	case json.Number:
+		f, err := typed.Float64()
+		if err != nil {
+			return true
+		}
+		encoded, err := json.Marshal(f)
+		if err != nil {
+			return true
+		}
+		return string(encoded) != typed.String()
+	case map[string]any:
+		for _, item := range typed {
+			if valueHasLossyFloat64(item) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range typed {
+			if valueHasLossyFloat64(item) {
+				return true
+			}
+		}
+	}
+	return false
 }

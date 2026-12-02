@@ -6,10 +6,12 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -80,6 +82,7 @@ func TestThreadLifecycle(t *testing.T) {
 	updated := time.Now().UTC()
 	thread.Title = "Renamed"
 	thread.AccessMode = app.AccessFull
+	thread.AdditionalDirs = []string{"/workspace/extra"}
 	thread.UpdatedAt = updated
 	if err := store.UpdateThread(ctx, thread); err != nil {
 		t.Fatalf("UpdateThread: %v", err)
@@ -90,6 +93,9 @@ func TestThreadLifecycle(t *testing.T) {
 	}
 	if got.Title != "Renamed" || got.AccessMode != app.AccessFull {
 		t.Fatalf("updated thread = %+v", got)
+	}
+	if len(got.AdditionalDirs) != 1 || got.AdditionalDirs[0] != "/workspace/extra" {
+		t.Fatalf("updated additional dirs = %+v", got.AdditionalDirs)
 	}
 
 	if err := store.DeleteThread(ctx, thread.ID); err != nil {
@@ -181,6 +187,73 @@ func TestMessageLifecycle(t *testing.T) {
 	}
 	if len(messages) != 0 {
 		t.Fatalf("messages after cascade delete = %+v", messages)
+	}
+}
+
+func TestReplaceMessagesAtomic(t *testing.T) {
+	store, _ := newTestStore(t)
+	ctx := context.Background()
+	thread := testThread()
+	if err := store.CreateThread(ctx, thread); err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+
+	old := &app.Message{
+		ID:        "msg_old",
+		ThreadID:  thread.ID,
+		Payload:   llm.UserMessage("old context"),
+		CreatedAt: time.Now().UTC(),
+	}
+	if err := store.AppendMessages(ctx, old); err != nil {
+		t.Fatalf("AppendMessages: %v", err)
+	}
+
+	summary := &app.Message{
+		ID:        "msg_summary",
+		ThreadID:  thread.ID,
+		Payload:   llm.UserMessage("compacted summary"),
+		CreatedAt: time.Now().UTC().Add(time.Second),
+	}
+	if err := store.ReplaceMessages(ctx, thread.ID, summary); err != nil {
+		t.Fatalf("ReplaceMessages: %v", err)
+	}
+	messages, err := store.ListMessages(ctx, thread.ID)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	if len(messages) != 1 || messages[0].ID != summary.ID || messages[0].Text() != "compacted summary" {
+		t.Fatalf("messages after replace = %+v", messages)
+	}
+
+	// An invalid replacement rolls back the delete, leaving the summary.
+	invalid := &app.Message{
+		ID:       "msg_invalid",
+		ThreadID: thread.ID,
+		Payload:  llm.Message{Role: llm.RoleUser},
+	}
+	if err := store.ReplaceMessages(ctx, thread.ID, invalid); !errors.Is(err, app.ErrInvalidInput) {
+		t.Fatalf("invalid ReplaceMessages error = %v", err)
+	}
+	messages, err = store.ListMessages(ctx, thread.ID)
+	if err != nil {
+		t.Fatalf("ListMessages after rollback: %v", err)
+	}
+	if len(messages) != 1 || messages[0].ID != summary.ID {
+		t.Fatalf("messages after rolled-back replace = %+v", messages)
+	}
+
+	if err := store.ReplaceMessages(ctx, thread.ID); !errors.Is(err, app.ErrInvalidInput) {
+		t.Fatalf("empty ReplaceMessages error = %v", err)
+	}
+	if err := store.ReplaceMessages(ctx, "missing", summary); !errors.Is(err, app.ErrThreadNotFound) {
+		t.Fatalf("missing ReplaceMessages error = %v", err)
+	}
+	updated, err := store.GetThread(ctx, thread.ID)
+	if err != nil {
+		t.Fatalf("GetThread: %v", err)
+	}
+	if !updated.UpdatedAt.After(thread.UpdatedAt) {
+		t.Fatalf("UpdatedAt = %v, want after %v", updated.UpdatedAt, thread.UpdatedAt)
 	}
 }
 
@@ -459,5 +532,397 @@ func TestNewRejectsLegacySchema(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), path) {
 		t.Fatalf("error = %v, want the database path", err)
+	}
+}
+
+func TestMigrationAddsPerThreadColumnsInPlace(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "codjent.db")
+	legacySchema := `
+CREATE TABLE threads (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    access_mode TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE messages (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    format_version INTEGER NOT NULL,
+    message TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE providers (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    format TEXT NOT NULL,
+    base_url TEXT NOT NULL DEFAULT '',
+    default_model TEXT NOT NULL DEFAULT '',
+    api_key TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);`
+
+	db, err := sql.Open("sqlite", dataSourceName(path, false))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := db.Exec(legacySchema); err != nil {
+		t.Fatalf("create legacy schema: %v", err)
+	}
+	now := time.Date(2026, 11, 1, 12, 0, 0, 123456789, time.UTC)
+	if _, err := db.Exec(`
+		INSERT INTO threads (id, title, provider, model, access_mode, created_at, updated_at)
+		VALUES ('th_legacy', 'Legacy thread', 'google', 'gemini-3.8-flash', 'ask', ?, ?)`,
+		formatTime(now), formatTime(now),
+	); err != nil {
+		t.Fatalf("insert legacy thread: %v", err)
+	}
+	payload, err := llm.MarshalMessage(llm.UserMessage("before acp"))
+	if err != nil {
+		t.Fatalf("marshal message: %v", err)
+	}
+	if _, err := db.Exec(`
+		INSERT INTO messages (id, thread_id, format_version, message, created_at)
+		VALUES ('msg_legacy', 'th_legacy', ?, ?, ?)`,
+		llm.FormatVersion, string(payload), formatTime(now),
+	); err != nil {
+		t.Fatalf("insert legacy message: %v", err)
+	}
+	if _, err := db.Exec(`
+		INSERT INTO providers (id, name, format, default_model, created_at, updated_at)
+		VALUES ('google', 'Google', 'google', 'gemini-3.8-flash', ?, ?)`,
+		formatTime(now), formatTime(now),
+	); err != nil {
+		t.Fatalf("insert legacy provider: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close raw database: %v", err)
+	}
+
+	store, err := New(context.Background(), path)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+
+	thread, err := store.GetThread(ctx, "th_legacy")
+	if err != nil {
+		t.Fatalf("GetThread: %v", err)
+	}
+	if thread.Title != "Legacy thread" || thread.Provider != "google" || thread.Model != "gemini-3.8-flash" ||
+		thread.AccessMode != app.AccessAsk {
+		t.Fatalf("legacy thread = %+v", thread)
+	}
+	if thread.Cwd != "" || thread.ReasoningLevel != "" || thread.CollaborationMode != app.CollaborationDefault {
+		t.Fatalf("legacy thread ACP defaults = cwd %q, reasoning %q, mode %q",
+			thread.Cwd, thread.ReasoningLevel, thread.CollaborationMode)
+	}
+	if len(thread.AdditionalDirs) != 0 {
+		t.Fatalf("legacy additional dirs = %+v", thread.AdditionalDirs)
+	}
+	messages, err := store.ListMessages(ctx, "th_legacy")
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	if len(messages) != 1 || messages[0].Text() != "before acp" {
+		t.Fatalf("legacy messages = %+v", messages)
+	}
+	providers, err := store.ListProviderConfigs(ctx)
+	if err != nil {
+		t.Fatalf("ListProviderConfigs: %v", err)
+	}
+	if len(providers) != 1 || providers[0].ID != "google" || providers[0].DefaultModel != "gemini-3.8-flash" {
+		t.Fatalf("legacy providers = %+v", providers)
+	}
+
+	newThread := testThread()
+	newThread.ID = "th_new"
+	newThread.Cwd = "/workspace/new"
+	newThread.ReasoningLevel = llm.ReasoningLevelHigh
+	newThread.CollaborationMode = app.CollaborationPlan
+	if err := store.CreateThread(ctx, newThread); err != nil {
+		t.Fatalf("CreateThread after migration: %v", err)
+	}
+	gotNew, err := store.GetThread(ctx, newThread.ID)
+	if err != nil {
+		t.Fatalf("GetThread after migration: %v", err)
+	}
+	if gotNew.Cwd != newThread.Cwd || gotNew.ReasoningLevel != newThread.ReasoningLevel ||
+		gotNew.CollaborationMode != newThread.CollaborationMode {
+		t.Fatalf("new thread metadata = %+v", gotNew)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := New(ctx, path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	if _, err := reopened.GetThread(ctx, "th_legacy"); err != nil {
+		t.Fatalf("GetThread after reopen: %v", err)
+	}
+	if _, err := reopened.GetThread(ctx, newThread.ID); err != nil {
+		t.Fatalf("GetThread new after reopen: %v", err)
+	}
+}
+
+func TestListThreadsFilteredPagination(t *testing.T) {
+	store, _ := newTestStore(t)
+	ctx := context.Background()
+	base := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	for i := 0; i < 5; i++ {
+		thread := testThread()
+		thread.ID = fmt.Sprintf("th_%d", i)
+		thread.Title = fmt.Sprintf("Thread %d", i)
+		if i%2 == 0 {
+			thread.Cwd = "/work/a"
+		} else {
+			thread.Cwd = "/work/b"
+		}
+		thread.CreatedAt = base.Add(time.Duration(i) * time.Minute)
+		thread.UpdatedAt = thread.CreatedAt
+		if err := store.CreateThread(ctx, thread); err != nil {
+			t.Fatalf("CreateThread %d: %v", i, err)
+		}
+	}
+
+	page, err := store.ListThreadsFiltered(ctx, app.ThreadFilter{Cwd: "/work/a", Limit: 2})
+	if err != nil {
+		t.Fatalf("ListThreadsFiltered page 1: %v", err)
+	}
+	if len(page.Threads) != 2 || page.Threads[0].ID != "th_4" || page.Threads[1].ID != "th_2" {
+		t.Fatalf("page 1 = %+v", page.Threads)
+	}
+	if page.Next == nil || !page.Next.UpdatedAt.Equal(base.Add(2*time.Minute)) || page.Next.ID != "th_2" {
+		t.Fatalf("page 1 next = %+v", page.Next)
+	}
+
+	page2, err := store.ListThreadsFiltered(ctx, app.ThreadFilter{Cwd: "/work/a", Limit: 2, After: page.Next})
+	if err != nil {
+		t.Fatalf("ListThreadsFiltered page 2: %v", err)
+	}
+	if len(page2.Threads) != 1 || page2.Threads[0].ID != "th_0" {
+		t.Fatalf("page 2 = %+v", page2.Threads)
+	}
+	if page2.Next != nil {
+		t.Fatalf("page 2 next = %+v, want nil", page2.Next)
+	}
+
+	all, err := store.ListThreadsFiltered(ctx, app.ThreadFilter{})
+	if err != nil {
+		t.Fatalf("ListThreadsFiltered all: %v", err)
+	}
+	if len(all.Threads) != 5 {
+		t.Fatalf("all threads = %d, want 5", len(all.Threads))
+	}
+	for i, want := range []string{"th_4", "th_3", "th_2", "th_1", "th_0"} {
+		if all.Threads[i].ID != want {
+			t.Fatalf("all threads[%d] = %q, want %q", i, all.Threads[i].ID, want)
+		}
+	}
+
+	if _, err := store.ListThreadsFiltered(ctx, app.ThreadFilter{
+		After: &app.ThreadCursor{ID: "th_4"},
+	}); !errors.Is(err, app.ErrInvalidInput) {
+		t.Fatalf("incomplete cursor error = %v, want ErrInvalidInput", err)
+	}
+}
+
+func TestCloneThreadCopiesMessages(t *testing.T) {
+	store, _ := newTestStore(t)
+	ctx := context.Background()
+	source := testThread()
+	source.Cwd = "/work/source"
+	source.ReasoningLevel = llm.ReasoningLevelMedium
+	source.CollaborationMode = app.CollaborationPlan
+	if err := store.CreateThread(ctx, source); err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+	now := time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
+	user := &app.Message{
+		ID:        "msg_user",
+		ThreadID:  source.ID,
+		Payload:   llm.UserMessage("fork me"),
+		CreatedAt: now,
+	}
+	assistant := &app.Message{
+		ID:        "msg_assistant",
+		ThreadID:  source.ID,
+		Payload:   llm.AssistantMessage("forked"),
+		CreatedAt: now.Add(time.Millisecond),
+	}
+	if err := store.AppendMessages(ctx, user, assistant); err != nil {
+		t.Fatalf("AppendMessages: %v", err)
+	}
+
+	clone := *source
+	clone.ID = "th_clone"
+	clone.Title = "Fork"
+	clone.CreatedAt = now.Add(time.Hour)
+	clone.UpdatedAt = clone.CreatedAt
+	if err := store.CloneThread(ctx, source.ID, &clone); err != nil {
+		t.Fatalf("CloneThread: %v", err)
+	}
+
+	got, err := store.GetThread(ctx, clone.ID)
+	if err != nil {
+		t.Fatalf("GetThread clone: %v", err)
+	}
+	if got.Title != "Fork" || got.Cwd != source.Cwd ||
+		got.ReasoningLevel != source.ReasoningLevel || got.CollaborationMode != source.CollaborationMode {
+		t.Fatalf("clone = %+v", got)
+	}
+
+	sourceMessages, err := store.ListMessages(ctx, source.ID)
+	if err != nil {
+		t.Fatalf("ListMessages source: %v", err)
+	}
+	cloneMessages, err := store.ListMessages(ctx, clone.ID)
+	if err != nil {
+		t.Fatalf("ListMessages clone: %v", err)
+	}
+	if len(cloneMessages) != len(sourceMessages) {
+		t.Fatalf("clone messages = %d, want %d", len(cloneMessages), len(sourceMessages))
+	}
+	for i := range sourceMessages {
+		if cloneMessages[i].ID == sourceMessages[i].ID {
+			t.Fatalf("message %d kept the source ID %q", i, sourceMessages[i].ID)
+		}
+		assertSamePayload(t, sourceMessages[i], cloneMessages[i])
+	}
+
+	extra := &app.Message{
+		ID:        "msg_clone_extra",
+		ThreadID:  clone.ID,
+		Payload:   llm.UserMessage("independent turn"),
+		CreatedAt: now.Add(2 * time.Hour),
+	}
+	if err := store.AppendMessages(ctx, extra); err != nil {
+		t.Fatalf("AppendMessages clone: %v", err)
+	}
+	sourceMessages, err = store.ListMessages(ctx, source.ID)
+	if err != nil {
+		t.Fatalf("ListMessages source after clone append: %v", err)
+	}
+	if len(sourceMessages) != 2 {
+		t.Fatalf("source messages after clone append = %d, want 2", len(sourceMessages))
+	}
+
+	missing := *source
+	missing.ID = "th_missing_clone"
+	if err := store.CloneThread(ctx, "missing", &missing); !errors.Is(err, app.ErrThreadNotFound) {
+		t.Fatalf("CloneThread missing source error = %v, want ErrThreadNotFound", err)
+	}
+}
+
+func TestListThreadsFilteredIncludesUnassignedLegacyRows(t *testing.T) {
+	store, _ := newTestStore(t)
+	ctx := context.Background()
+	base := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+
+	legacy := testThread()
+	legacy.ID = "th_legacy"
+	legacy.Cwd = ""
+	legacy.CreatedAt = base
+	legacy.UpdatedAt = base
+	if err := store.CreateThread(ctx, legacy); err != nil {
+		t.Fatalf("CreateThread legacy: %v", err)
+	}
+	modern := testThread()
+	modern.ID = "th_modern"
+	modern.Cwd = "/work/a"
+	modern.CreatedAt = base.Add(time.Minute)
+	modern.UpdatedAt = modern.CreatedAt
+	if err := store.CreateThread(ctx, modern); err != nil {
+		t.Fatalf("CreateThread modern: %v", err)
+	}
+
+	page, err := store.ListThreadsFiltered(ctx, app.ThreadFilter{Cwd: "/work/a"})
+	if err != nil {
+		t.Fatalf("ListThreadsFiltered assigned: %v", err)
+	}
+	if len(page.Threads) != 1 || page.Threads[0].ID != modern.ID {
+		t.Fatalf("assigned page = %+v, want only the modern thread", page.Threads)
+	}
+
+	page, err = store.ListThreadsFiltered(ctx, app.ThreadFilter{Cwd: "/work/a", IncludeUnassigned: true})
+	if err != nil {
+		t.Fatalf("ListThreadsFiltered unassigned: %v", err)
+	}
+	if len(page.Threads) != 2 || page.Threads[0].ID != modern.ID || page.Threads[1].ID != legacy.ID {
+		t.Fatalf("unassigned page = %+v, want modern then legacy", page.Threads)
+	}
+}
+
+func TestConcurrentOpenMigratesLegacySchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "codjent.db")
+	db, err := sql.Open("sqlite", dataSourceName(path, false))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := db.Exec(`
+		CREATE TABLE threads (
+			id TEXT PRIMARY KEY,
+			title TEXT NOT NULL,
+			provider TEXT NOT NULL,
+			model TEXT NOT NULL,
+			access_mode TEXT NOT NULL,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		)`); err != nil {
+		t.Fatalf("create legacy threads table: %v", err)
+	}
+	now := formatTime(time.Now().UTC())
+	if _, err := db.Exec(`
+		INSERT INTO threads (id, title, provider, model, access_mode, created_at, updated_at)
+		VALUES ('th_legacy', 'Legacy', 'google', 'gemini-3.8-flash', 'ask', ?, ?)`,
+		now, now,
+	); err != nil {
+		t.Fatalf("insert legacy thread: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close raw database: %v", err)
+	}
+
+	const workers = 8
+	errs := make(chan error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			store, err := New(context.Background(), path)
+			if err != nil {
+				errs <- err
+				return
+			}
+			errs <- store.Close()
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent New: %v", err)
+		}
+	}
+
+	store, err := New(context.Background(), path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+	thread, err := store.GetThread(context.Background(), "th_legacy")
+	if err != nil {
+		t.Fatalf("GetThread: %v", err)
+	}
+	if thread.Cwd != "" || thread.CollaborationMode != app.CollaborationDefault {
+		t.Fatalf("legacy thread after concurrent migration = %+v", thread)
 	}
 }

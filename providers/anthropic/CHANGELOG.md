@@ -1,0 +1,35 @@
+# Changelog
+
+All notable changes to the Gojent Anthropic provider module are documented
+here. The root `CHANGELOG.md` covers only the core module.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this module follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+Until v1, minor releases may include breaking changes; call them out explicitly.
+
+## [Unreleased]
+
+Changes land here until a release. When cutting a version, move the entries
+under a new `## [x.y.z] - YYYY-MM-DD` heading.
+
+## [0.1.1] - 2026-12-02
+
+### Fixed
+
+- Skip appending an extra `ToolResult.Structured` text block when
+  `ToolResult.Content` already carries the semantically equivalent JSON payload
+  (ignoring whitespace and object key order, while preserving 64-bit integer
+  precision), avoiding doubled tool-result payloads for typed Gojent tools and
+  MCP tools.
+
+## [0.1.0] - 2026-10-30
+
+### Added
+
+- Initial public release of the Anthropic Messages API adapter with streaming,
+  tool calls, thinking signature replay, hosted tool replay, static and dynamic
+  HTTP headers, and canonical `llm.Error` classification.
+
+[Unreleased]: https://github.com/ijaidev/gojent/compare/providers/anthropic/v0.1.1...HEAD
+[0.1.1]: https://github.com/ijaidev/gojent/releases/tag/providers/anthropic/v0.1.1
+[0.1.0]: https://github.com/ijaidev/gojent/releases/tag/providers/anthropic/v0.1.0

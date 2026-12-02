@@ -104,6 +104,50 @@ func TestThreadAndRunFlow(t *testing.T) {
 	}
 }
 
+func TestThreadHTTPRejectsACPOnlySettings(t *testing.T) {
+	model := mockllm.New("Hello from the test provider.")
+	server, svc := newTestServer(t, model, "mock-llm", app.AccessAsk)
+	client := server.Client()
+	outside := t.TempDir()
+
+	resp := doJSON(t, client, http.MethodPost, server.URL+"/api/threads", map[string]any{
+		"title":              "HTTP thread",
+		"cwd":                outside,
+		"reasoning_level":    "high",
+		"collaboration_mode": "plan",
+	}, nil)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("create with ACP settings status = %d, want 400", resp.StatusCode)
+	}
+
+	var created app.Thread
+	resp = doJSON(t, client, http.MethodPost, server.URL+"/api/threads", map[string]any{
+		"title": "HTTP thread",
+	}, &created)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create thread status = %d", resp.StatusCode)
+	}
+	if created.Cwd != svc.Workspace() {
+		t.Fatalf("created cwd = %q, want workspace %q", created.Cwd, svc.Workspace())
+	}
+
+	resp = doJSON(t, client, http.MethodPatch, server.URL+"/api/threads/"+created.ID, map[string]any{
+		"cwd": outside,
+	}, nil)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("update with cwd status = %d, want 400", resp.StatusCode)
+	}
+
+	var detail threadDetail
+	resp = doJSON(t, client, http.MethodGet, server.URL+"/api/threads/"+created.ID, nil, &detail)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("get thread status = %d", resp.StatusCode)
+	}
+	if detail.Thread.Cwd != svc.Workspace() {
+		t.Fatalf("persisted cwd = %q, want workspace %q", detail.Thread.Cwd, svc.Workspace())
+	}
+}
+
 func TestStartMessageWithImage(t *testing.T) {
 	model := mockllm.New("I can see the image.")
 	server, _ := newTestServer(t, model, "mock-llm", app.AccessAsk)

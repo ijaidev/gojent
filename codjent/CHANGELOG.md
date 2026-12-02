@@ -1,0 +1,95 @@
+# Changelog
+
+All notable changes to the Codjent sample application module are documented
+here. The root `CHANGELOG.md` covers only the core module.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this module follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+Until v1, minor releases may include breaking changes; call them out explicitly.
+
+## [Unreleased]
+
+Changes land here until a release. When cutting a version, move the entries
+under a new `## [x.y.z] - YYYY-MM-DD` heading.
+
+## [0.3.0] - 2026-12-02
+
+### Added
+
+- ACP v2 stdio server (`codjent acp`) supporting session lifecycle
+  (`session/new`, `session/list`, `session/resume` with transcript replay,
+  `session/fork`, `session/delete`, and `session/close`), per-session workspace
+  roots, `thought_level` and `collaboration_mode` config options, and slash
+  command discovery (`/compact`).
+- Mutating-tool permission gating over ACP (`session/request_permission`) with
+  pre- and post-execution file diffs and affected workspace locations.
+- Per-session MCP client injection over ACP with native MCP server and tool
+  identity reporting.
+- Plan collaboration mode enforcement, live task checklist updates, and
+  `ask_user` form elicitation over ACP.
+- ACP provider management (`providers/list`, `providers/set`,
+  `providers/delete`) with persisted disabled-provider state.
+- Live terminal output streaming for `execute_command` over ACP, continuing
+  until background or promoted processes exit.
+- Context compaction via `/compact` backed by atomic transcript replacement.
+- Per-thread workspace configuration, reasoning level, collaboration mode,
+  `glob_files`/`grep_files` search tools, and per-step token usage reporting.
+
+### Fixed
+
+- Allow ACP `session/new` to succeed before any model provider is configured so
+  clients can read `capabilities.providers` and surface in-UI provider setup,
+  deferring default provider/model resolution to turn start.
+- Accept Google API keys supplied via provider headers over ACP, keep live
+  terminal streams open until process exit, and avoid title-sync races during
+  session setup.
+- Scope Tailwind CSS scanning to `codjent/frontend/src` and rebuild the
+  embedded static frontend export with Node 24.
+
+## [0.2.0] - 2026-11-11
+
+### Added
+
+- Managed background process tools (`execute_command` with foreground
+  auto-promotion and explicit `background` mode, `process_status`,
+  `read_process_output`, `wait_process`, and `kill_process`).
+
+## [0.1.3] - 2026-11-01
+
+### Added
+
+- Redesigned new-thread workbench, provider editor, and refined frontend design
+  system and agent interactions.
+
+### Fixed
+
+- Tightened the composer layout and removed the artificial agent step cap.
+
+## [0.1.2] - 2026-10-31
+
+### Changed
+
+- Frontend workbench and CI verification updates (superseded by `0.1.3`).
+
+## [0.1.1] - 2026-10-30
+
+### Added
+
+- Embedded production frontend static export served directly by the `codjent`
+  binary.
+
+## [0.1.0] - 2026-10-30
+
+### Added
+
+- Initial public release of the Codjent sample coding agent with SQLite
+  persistence, runtime provider settings catalog, HTTP/SSE API, image
+  attachments, and workspace tools.
+
+[Unreleased]: https://github.com/ijaidev/gojent/compare/codjent/v0.3.0...HEAD
+[0.3.0]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.3.0
+[0.2.0]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.2.0
+[0.1.3]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.1.3
+[0.1.2]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.1.2
+[0.1.1]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.1.1
+[0.1.0]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.1.0

@@ -183,7 +183,7 @@ func convertChatToolResult(result *llm.ToolResult) (sdk.ChatCompletionMessagePar
 				"%w: content[%d] is %T", llm.ErrInvalidToolResult, index, part)
 		}
 	}
-	if len(result.Structured) > 0 {
+	if len(result.Structured) > 0 && !structuredDuplicatesText(result.Structured, blocks) {
 		blocks = append(blocks, string(result.Structured))
 	}
 	return sdk.ToolMessage(strings.Join(blocks, "\n"), result.CallID), nil

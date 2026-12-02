@@ -1,10 +1,12 @@
 package openai
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"mime"
+	"reflect"
 	"strings"
 
 	"github.com/ijaidev/gojent/core/llm"
@@ -412,10 +414,67 @@ func toolResultOutput(result *llm.ToolResult) (string, error) {
 			return "", fmt.Errorf("%w: content[%d] is %T", llm.ErrInvalidToolResult, index, part)
 		}
 	}
-	if len(result.Structured) > 0 {
+	if len(result.Structured) > 0 && !structuredDuplicatesText(result.Structured, blocks) {
 		blocks = append(blocks, string(result.Structured))
 	}
 	return strings.Join(blocks, "\n"), nil
+}
+
+// structuredDuplicatesText reports whether any text block already carries the
+// same JSON value as structured, ignoring whitespace and object key order.
+// Typed Gojent tools and MCP tools commonly populate both text Content and
+// Structured with the same payload; flattening both unconditionally would send
+// every tool result twice.
+func structuredDuplicatesText(structured json.RawMessage, texts []string) bool {
+	trimmedStructured := bytes.TrimSpace(structured)
+	if len(trimmedStructured) == 0 {
+		return false
+	}
+	var (
+		parsedStructured any
+		structuredReady  bool
+	)
+	for _, text := range texts {
+		trimmedText := bytes.TrimSpace([]byte(text))
+		if len(trimmedText) == 0 {
+			continue
+		}
+		if bytes.Equal(trimmedText, trimmedStructured) {
+			return true
+		}
+		if !json.Valid(trimmedText) {
+			continue
+		}
+		if !structuredReady {
+			if !json.Valid(trimmedStructured) {
+				return false
+			}
+			var err error
+			parsedStructured, err = decodeJSONValue(trimmedStructured)
+			if err != nil {
+				return false
+			}
+			structuredReady = true
+		}
+		parsedText, err := decodeJSONValue(trimmedText)
+		if err != nil {
+			continue
+		}
+		if reflect.DeepEqual(parsedText, parsedStructured) {
+			return true
+		}
+	}
+	return false
+}
+
+func decodeJSONValue(raw []byte) (any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var value any
+	if err := dec.Decode(&value); err != nil {
+		return nil, err
+	}
+	return value, nil
 }
 
 // canonicalArguments normalizes a Responses arguments string into canonical

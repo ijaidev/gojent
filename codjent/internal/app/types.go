@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ijaidev/gojent/core/llm"
+	"github.com/ijaidev/gojent/core/tool"
 )
 
 var (
@@ -28,6 +30,9 @@ var (
 	ErrClosed = errors.New("service is closed")
 	// ErrInvalidInput is returned for invalid request data.
 	ErrInvalidInput = errors.New("invalid input")
+	// ErrCompactionCanceled is returned when explicit context compaction is
+	// interrupted before its replacement history is persisted.
+	ErrCompactionCanceled = errors.New("compaction canceled")
 )
 
 const defaultThreadTitle = "New thread"
@@ -49,15 +54,77 @@ func (m AccessMode) Valid() bool {
 	return m == AccessAsk || m == AccessFull
 }
 
+// CollaborationMode controls how a thread collaborates: execute normally or
+// plan before touching the workspace.
+type CollaborationMode string
+
+const (
+	// CollaborationDefault executes tools normally.
+	CollaborationDefault CollaborationMode = "default"
+	// CollaborationPlan restricts mutating tools to planning.
+	CollaborationPlan CollaborationMode = "plan"
+	// DefaultCollaborationMode is the safe default.
+	DefaultCollaborationMode = CollaborationDefault
+)
+
+// Valid reports whether the mode is recognized.
+func (m CollaborationMode) Valid() bool {
+	return m == CollaborationDefault || m == CollaborationPlan
+}
+
+// validReasoningLevel reports whether a thread reasoning level is recognized.
+// The empty level means the agent default.
+func validReasoningLevel(level llm.ReasoningLevel) bool {
+	switch level {
+	case "", llm.ReasoningLevelNone, llm.ReasoningLevelMinimal,
+		llm.ReasoningLevelLow, llm.ReasoningLevelMedium, llm.ReasoningLevelHigh:
+		return true
+	default:
+		return false
+	}
+}
+
+// DefaultThreadPageLimit is the page size used when a caller omits a limit.
+const DefaultThreadPageLimit = 50
+
+// MaxThreadPageLimit caps a caller-requested page size.
+const MaxThreadPageLimit = 200
+
 // Thread is a persisted conversation and its model settings.
 type Thread struct {
-	ID         string     `json:"id"`
-	Title      string     `json:"title"`
-	Provider   string     `json:"provider"`
-	Model      string     `json:"model"`
-	AccessMode AccessMode `json:"access_mode"`
-	CreatedAt  time.Time  `json:"created_at"`
-	UpdatedAt  time.Time  `json:"updated_at"`
+	ID                string             `json:"id"`
+	Title             string             `json:"title"`
+	Provider          string             `json:"provider"`
+	Model             string             `json:"model"`
+	AccessMode        AccessMode         `json:"access_mode"`
+	Cwd               string             `json:"cwd"`
+	AdditionalDirs    []string           `json:"additional_dirs,omitempty"`
+	ReasoningLevel    llm.ReasoningLevel `json:"reasoning_level,omitempty"`
+	CollaborationMode CollaborationMode  `json:"collaboration_mode"`
+	CreatedAt         time.Time          `json:"created_at"`
+	UpdatedAt         time.Time          `json:"updated_at"`
+}
+
+// ThreadCursor marks a page boundary in a thread listing.
+type ThreadCursor struct {
+	UpdatedAt time.Time `json:"updated_at"`
+	ID        string    `json:"id"`
+}
+
+// ThreadFilter selects a page of threads. An empty Cwd matches every workspace.
+// IncludeUnassigned also matches threads whose cwd is empty because they
+// predate per-thread workspaces; the service resolves those to its workspace.
+type ThreadFilter struct {
+	Cwd               string
+	After             *ThreadCursor
+	Limit             int
+	IncludeUnassigned bool
+}
+
+// ThreadPage is one page of threads. Next is set only when another page exists.
+type ThreadPage struct {
+	Threads []*Thread     `json:"threads"`
+	Next    *ThreadCursor `json:"next,omitempty"`
 }
 
 // Message is one persisted conversation message: the canonical provider-neutral
@@ -352,25 +419,66 @@ func reasoningText(parts []llm.Part) string {
 
 // CreateThreadInput is the request body for creating a thread.
 type CreateThreadInput struct {
-	Title      string     `json:"title"`
-	Provider   string     `json:"provider"`
-	Model      string     `json:"model"`
-	AccessMode AccessMode `json:"access_mode"`
+	Title             string             `json:"title"`
+	Provider          string             `json:"provider"`
+	Model             string             `json:"model"`
+	AccessMode        AccessMode         `json:"access_mode"`
+	Cwd               string             `json:"cwd,omitempty"`
+	AdditionalDirs    []string           `json:"additional_dirs,omitempty"`
+	ReasoningLevel    llm.ReasoningLevel `json:"reasoning_level,omitempty"`
+	CollaborationMode CollaborationMode  `json:"collaboration_mode,omitempty"`
+	// AllowUnconfiguredProvider lets an ACP client open a session before any
+	// LLM provider is configured (for example during a startup probe so the
+	// client can expose provider setup UI). HTTP callers leave this false.
+	AllowUnconfiguredProvider bool `json:"-"`
 }
+
+// ToolApprovalRequest describes one tool call an approval policy must decide.
+type ToolApprovalRequest struct {
+	ToolCallID string `json:"tool_call_id"`
+	Name       string `json:"name"`
+	Arguments  string `json:"arguments"`
+}
+
+// ToolApprovalDecision is an approval policy's verdict for one tool call.
+type ToolApprovalDecision struct {
+	Allow bool   `json:"allow"`
+	Note  string `json:"note,omitempty"`
+}
+
+// ToolApprovalFunc gates tool calls for one run. A non-nil function replaces
+// the thread access mode for that run, so a transport can enforce its own
+// approval policy without changing Web UI ask mode.
+type ToolApprovalFunc func(ctx context.Context, req ToolApprovalRequest) (ToolApprovalDecision, error)
 
 // StartMessageInput is the request body for starting a user message. Content
 // may be empty when at least one attachment is present.
 type StartMessageInput struct {
 	Content     string            `json:"content"`
 	Attachments []AttachmentInput `json:"attachments,omitempty"`
+	// Approval overrides access-mode gating for this run when set.
+	Approval ToolApprovalFunc `json:"-"`
+	// Observer receives live process events for this run's execute_command
+	// calls when set.
+	Observer ProcessObserver `json:"-"`
+	// Tools are transport-provided tools, such as MCP server tools, available
+	// only to this run. They are added to the workspace tool set.
+	Tools []tool.Tool `json:"-"`
+	// Instructions append transport-provided system context, such as MCP
+	// server instructions, to the workspace instructions for this run.
+	Instructions []string `json:"-"`
 }
 
 // UpdateThreadInput is a partial thread update.
 type UpdateThreadInput struct {
-	Title      *string     `json:"title,omitempty"`
-	Provider   *string     `json:"provider,omitempty"`
-	Model      *string     `json:"model,omitempty"`
-	AccessMode *AccessMode `json:"access_mode,omitempty"`
+	Title             *string             `json:"title,omitempty"`
+	Provider          *string             `json:"provider,omitempty"`
+	Model             *string             `json:"model,omitempty"`
+	AccessMode        *AccessMode         `json:"access_mode,omitempty"`
+	Cwd               *string             `json:"cwd,omitempty"`
+	AdditionalDirs    *[]string           `json:"additional_dirs,omitempty"`
+	ReasoningLevel    *llm.ReasoningLevel `json:"reasoning_level,omitempty"`
+	CollaborationMode *CollaborationMode  `json:"collaboration_mode,omitempty"`
 }
 
 // ThreadDetail is a thread with its full transcript.

@@ -12,6 +12,7 @@ import (
 	"github.com/ijaidev/gojent/core/agent"
 	"github.com/ijaidev/gojent/core/llm"
 	"github.com/ijaidev/gojent/core/session"
+	"github.com/ijaidev/gojent/core/tool"
 )
 
 // RunStatus is the lifecycle state of an agent run.
@@ -46,20 +47,30 @@ type ApprovalDecision struct {
 type RunInfo struct {
 	ID              string           `json:"id"`
 	ThreadID        string           `json:"thread_id"`
+	MessageID       string           `json:"message_id,omitempty"`
 	Status          RunStatus        `json:"status"`
 	Error           string           `json:"error,omitempty"`
 	PendingApproval *PendingApproval `json:"pending_approval,omitempty"`
 	Usage           llm.Usage        `json:"usage"`
 	CreatedAt       time.Time        `json:"created_at"`
 	UpdatedAt       time.Time        `json:"updated_at"`
+	// ThreadTitle and ThreadUpdatedAt mirror the persisted thread when the run
+	// starts. They are transport-internal so ACP can announce an auto-generated
+	// title without a second store read, and are not part of the HTTP JSON.
+	ThreadTitle     string    `json:"-"`
+	ThreadUpdatedAt time.Time `json:"-"`
 }
 
 type run struct {
-	id       string
-	threadID string
-	thread   *Thread
-	history  []*Message
-	user     *Message
+	id           string
+	threadID     string
+	thread       *Thread
+	history      []*Message
+	user         *Message
+	approval     ToolApprovalFunc
+	observer     ProcessObserver
+	extraTools   []tool.Tool
+	instructions string
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -72,6 +83,10 @@ type run struct {
 	usage     llm.Usage
 	createdAt time.Time
 	updatedAt time.Time
+	// threadTitle and threadUpdatedAt are copied under mu so RunInfo never
+	// reads the shared thread pointer while StartMessageWith updates it.
+	threadTitle     string
+	threadUpdatedAt time.Time
 }
 
 type pendingApproval struct {
@@ -84,17 +99,19 @@ func newRun(ctx context.Context, thread *Thread, history []*Message, user *Messa
 	now := nowUTC()
 	id := newID("run")
 	return &run{
-		id:        id,
-		threadID:  thread.ID,
-		thread:    thread,
-		history:   history,
-		user:      user,
-		ctx:       cancelCtx,
-		cancel:    cancel,
-		bus:       newEventBus(id),
-		status:    RunStarting,
-		createdAt: now,
-		updatedAt: now,
+		id:              id,
+		threadID:        thread.ID,
+		thread:          thread,
+		history:         history,
+		user:            user,
+		ctx:             cancelCtx,
+		cancel:          cancel,
+		bus:             newEventBus(id),
+		status:          RunStarting,
+		createdAt:       now,
+		updatedAt:       now,
+		threadTitle:     thread.Title,
+		threadUpdatedAt: thread.UpdatedAt,
 	}
 }
 
@@ -103,12 +120,14 @@ func (r *run) info() *RunInfo {
 	defer r.mu.Unlock()
 
 	info := &RunInfo{
-		ID:        r.id,
-		ThreadID:  r.threadID,
-		Status:    r.status,
-		Usage:     r.usage,
-		CreatedAt: r.createdAt,
-		UpdatedAt: r.updatedAt,
+		ID:              r.id,
+		ThreadID:        r.threadID,
+		Status:          r.status,
+		Usage:           r.usage,
+		CreatedAt:       r.createdAt,
+		UpdatedAt:       r.updatedAt,
+		ThreadTitle:     r.threadTitle,
+		ThreadUpdatedAt: r.threadUpdatedAt,
 	}
 	if r.err != nil {
 		info.Error = r.err.Error()
@@ -116,6 +135,9 @@ func (r *run) info() *RunInfo {
 	if r.pending != nil {
 		pending := r.pending.request
 		info.PendingApproval = &pending
+	}
+	if r.user != nil {
+		info.MessageID = r.user.ID
 	}
 	return info
 }
@@ -281,15 +303,32 @@ func (s *Service) StartMessageWith(ctx context.Context, threadID string, input S
 		return nil, err
 	}
 
-	thread, err := s.store.GetThread(ctx, threadID)
-	if err != nil {
-		return nil, err
-	}
-
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return nil, ErrClosed
+	}
+	// Load under the lock so a concurrent UpdateThread cannot be overwritten
+	// by this run's title update with a stale snapshot.
+	thread, err := s.store.GetThread(ctx, threadID)
+	if err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	s.normalizeThread(thread)
+	if thread.Provider == "" || thread.Model == "" {
+		providerID, modelID, resolveErr := s.resolveSelection(thread.Provider, thread.Model)
+		if resolveErr != nil {
+			s.mu.Unlock()
+			return nil, resolveErr
+		}
+		thread.Provider = providerID
+		thread.Model = modelID
+		thread.UpdatedAt = nowUTC()
+		if err := s.store.UpdateThread(ctx, thread); err != nil {
+			s.mu.Unlock()
+			return nil, err
+		}
 	}
 	s.clearFinishedActiveLocked(threadID)
 	if s.activeByThread[threadID] != "" {
@@ -317,6 +356,10 @@ func (s *Service) StartMessageWith(ctx context.Context, threadID string, input S
 	}
 	user := userMessageWithParts(thread.ID, parts, nowUTC())
 	r := newRun(s.ctx, thread, history, user)
+	r.approval = input.Approval
+	r.observer = input.Observer
+	r.extraTools = append([]tool.Tool(nil), input.Tools...)
+	r.instructions = appendInstructions(s.instructionsFor(thread.Cwd), input.Instructions)
 	s.runs[r.id] = r
 	s.activeByThread[threadID] = r.id
 	s.wg.Add(1)
@@ -328,11 +371,22 @@ func (s *Service) StartMessageWith(ctx context.Context, threadID string, input S
 	}
 
 	if thread.Title == defaultThreadTitle {
-		thread.Title = truncateTitle(messageTitle(content, images))
-		thread.UpdatedAt = nowUTC()
+		title := truncateTitle(messageTitle(content, images))
+		updatedAt := nowUTC()
+		r.mu.Lock()
+		thread.Title = title
+		thread.UpdatedAt = updatedAt
+		r.mu.Unlock()
 		if err := s.store.UpdateThread(ctx, thread); err != nil {
 			// A title is cosmetic; the run should still proceed.
+			r.mu.Lock()
 			thread.Title = defaultThreadTitle
+			r.mu.Unlock()
+		} else {
+			r.mu.Lock()
+			r.threadTitle = title
+			r.threadUpdatedAt = updatedAt
+			r.mu.Unlock()
 		}
 	}
 
@@ -576,10 +630,10 @@ func (s *streamedText) delta(step, index int, text string, replace bool) string 
 	}
 	key := streamKey{step: step, index: index}
 	previous := s.parts[key]
-	if text == previous {
-		return ""
-	}
 	if replace {
+		if text == previous {
+			return ""
+		}
 		s.parts[key] = text
 		if strings.HasPrefix(text, previous) {
 			return text[len(previous):]
@@ -587,6 +641,9 @@ func (s *streamedText) delta(step, index int, text string, replace bool) string 
 		// A shorter, unrelated snapshot cannot be expressed as an append. Send
 		// it whole; providers only replace with longer cumulative snapshots.
 		return text
+	}
+	if text == "" {
+		return ""
 	}
 	s.parts[key] = previous + text
 	return text
@@ -615,12 +672,28 @@ func (s *Service) execute(r *run) {
 		return
 	}
 
+	tools, err := s.toolsFor(r.thread.Cwd, r.thread.AdditionalDirs)
+	if err != nil {
+		s.failRun(r, fmt.Errorf("create tools for %q: %w", r.thread.Cwd, err))
+		return
+	}
+	if len(r.extraTools) > 0 {
+		// The workspace tool set is cached, so never append into its backing
+		// array.
+		combined := make([]tool.Tool, 0, len(tools)+len(r.extraTools))
+		combined = append(combined, tools...)
+		combined = append(combined, r.extraTools...)
+		tools = combined
+	}
+	tools = s.processes.wrap(tools, r.observer)
+	contextWindow := model.Info().Limits.ContextWindow
+
 	a, err := agent.New(agent.Config{
 		Name:         "codjent",
 		Description:  "A coding agent that inspects and edits the workspace.",
-		Instructions: s.instructions,
+		Instructions: r.instructions,
 		Model:        model,
-		Tools:        s.tools,
+		Tools:        tools,
 		Policy: agent.Hooks{
 			OnBeforeTool: func(ctx context.Context, req *agent.ToolRequest) (agent.Decision, error) {
 				return s.beforeTool(r, ctx, req)
@@ -640,9 +713,10 @@ func (s *Service) execute(r *run) {
 
 	transcript := &transcriptSink{}
 	execution, err := a.StreamMessagesWith(r.ctx, input, agent.RunOptions{
-		Session: &session.Session{ID: r.thread.ID},
-		Budget:  agent.Budget{MaxSteps: s.maxSteps},
-		Sink:    transcript,
+		Session:   &session.Session{ID: r.thread.ID},
+		Budget:    agent.Budget{MaxSteps: s.maxSteps},
+		Sink:      transcript,
+		Reasoning: reasoningConfig(r.thread.ReasoningLevel),
 	})
 	if err != nil {
 		s.failRun(r, fmt.Errorf("start run: %w", err))
@@ -656,11 +730,11 @@ func (s *Service) execute(r *run) {
 		switch typed := event.(type) {
 		case agent.TextDelta:
 			if delta := text.delta(typed.Step, typed.Index, typed.Text, typed.Replace); delta != "" {
-				r.emit(EventTextDelta, TextDeltaEvent{Index: typed.Index, Text: delta})
+				r.emit(EventTextDelta, TextDeltaEvent{Step: typed.Step, Index: typed.Index, Text: delta})
 			}
 		case agent.ThinkingDelta:
 			if delta := thinking.delta(typed.Step, typed.Index, typed.Text, typed.Replace); delta != "" {
-				r.emit(EventThinkingDelta, ThinkingDeltaEvent{Index: typed.Index, Text: delta})
+				r.emit(EventThinkingDelta, ThinkingDeltaEvent{Step: typed.Step, Index: typed.Index, Text: delta})
 			}
 		case agent.ToolEnd:
 			// Denials are reported by beforeTool before the runner records
@@ -669,6 +743,15 @@ func (s *Service) execute(r *run) {
 				continue
 			}
 			emitToolResult(r, typed)
+		case agent.StepEnd:
+			if typed.Err == nil && (typed.Usage.TotalTokens > 0 ||
+				typed.Usage.PromptTokens > 0 || typed.Usage.CompletionTokens > 0) {
+				r.emit(EventUsage, UsageEvent{
+					Step:          typed.Step,
+					Usage:         typed.Usage,
+					ContextWindow: contextWindow,
+				})
+			}
 		case agent.RunEnd:
 			final = typed
 		}
@@ -727,6 +810,32 @@ func (s *Service) beforeTool(r *run, ctx context.Context, req *agent.ToolRequest
 		Name:      call.Name,
 		Arguments: arguments,
 	})
+
+	if r.approval != nil {
+		decision, err := r.approval(ctx, ToolApprovalRequest{
+			ToolCallID: call.ID,
+			Name:       call.Name,
+			Arguments:  arguments,
+		})
+		if err != nil {
+			return agent.Deny, fmt.Errorf("tool approval: %w", err)
+		}
+		if decision.Allow {
+			return agent.Allow, nil
+		}
+		message := fmt.Sprintf("tool %q denied", call.Name)
+		if decision.Note != "" {
+			message += ": " + decision.Note
+		}
+		r.emit(EventToolResult, ToolResultEvent{
+			Index:   call.Index,
+			ID:      call.ID,
+			Name:    call.Name,
+			Error:   message,
+			Skipped: true,
+		})
+		return agent.Deny, nil
+	}
 
 	if r.thread.AccessMode == AccessFull || !requiresApproval(call.Name) {
 		return agent.Allow, nil
@@ -807,7 +916,7 @@ func (s *Service) persistInterrupted(r *run, transcript *transcriptSink, runErr 
 
 func (s *Service) persistResponse(r *run, resp *agent.Response) ([]string, error) {
 	offset := len(r.history) + 1
-	if s.instructions != "" {
+	if r.instructions != "" {
 		offset++
 	}
 	if len(resp.Messages) < offset {
@@ -839,6 +948,15 @@ func (s *Service) persistResponse(r *run, resp *agent.Response) ([]string, error
 		ids[i] = message.ID
 	}
 	return ids, nil
+}
+
+// reasoningConfig maps a thread's persisted level onto run options. An empty
+// level means the agent and provider defaults apply.
+func reasoningConfig(level llm.ReasoningLevel) *llm.ReasoningConfig {
+	if level == "" {
+		return nil
+	}
+	return &llm.ReasoningConfig{Level: level}
 }
 
 func requiresApproval(toolName string) bool {

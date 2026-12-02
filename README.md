@@ -375,10 +375,21 @@ opaque handles, not raw PIDs. The manager must be closed to stop any processes
 that are still running. `StandardExecTools` remains the single foreground-only
 tool for callers that do not need the managed tool set.
 
-Filesystem tools are sandboxed to `BaseDir` when one is set. Command tools use
-`BaseDir` for relative working directories, but commands run with the host
-user's permissions; gate them with a policy or approver before giving them to a
-model.
+Filesystem tools are sandboxed to `BaseDir` plus any `AdditionalDirs` when
+configured. Relative paths resolve against `BaseDir`, and every access is
+checked after symlink resolution against all configured roots, so a symlinked
+path cannot escape them. `fs.NewGlobFilesTool` and `fs.NewGrepFilesTool` add
+bounded, standard-library-only file-name and content search;
+`StandardFilesystemTools` still returns the original four tools. Inspection
+tools (`read_file`, `list_files`, `glob_files`, `grep_files`) are annotated
+read-only and idempotent, while `write_file` and `edit_file` are destructive.
+Command tools use `BaseDir` for relative working directories, but commands run
+with the host user's permissions; gate them with a policy or approver before
+giving them to a model. `ManagerConfig.AdditionalDirs` adds more allowed roots
+(also without a `BaseDir`); working directories and symlinks must resolve
+inside one of them. Set `ManagerConfig.Observer` to receive start, copied
+stdout/stderr chunk, and exit events for each managed process without polling;
+observer panics are recovered and do not affect buffered reads or shutdown.
 
 ### MCP servers
 
@@ -489,7 +500,12 @@ named `<server>_<tool>` with ASCII normalization, and a name collision is an
 error before any model call. `AllowedTools` and `DeniedTools` match the
 server's declared tool names before normalization and are applied before
 collision detection; an empty allow list permits every tool, and a denied name
-wins over an allowed one.
+wins over an allowed one. `client.ToolOrigin(name)` recovers the exact
+configured server name and raw MCP tool name behind a name returned by
+`client.Tools()` without splitting the normalized string, so underscores and
+punctuation survive. It follows the live catalog across list-changed refreshes
+and reconnects, and reports not found for unknown or filtered names, ambiguous
+collisions, disconnected servers, and a closed client.
 
 `client.Instructions()` exposes the guidance each server returned during
 initialization. Gojent never adds it to an agent's system prompt, so the host

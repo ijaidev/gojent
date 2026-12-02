@@ -34,6 +34,10 @@ func main() {
 }
 
 func run() error {
+	if len(os.Args) > 1 && os.Args[1] == "acp" {
+		return runACP(os.Args[2:])
+	}
+
 	cfg, err := config.Parse(os.Args[1:], os.Stderr)
 	if errors.Is(err, flag.ErrHelp) {
 		return nil
@@ -47,35 +51,15 @@ func run() error {
 		return err
 	}
 
-	store, err := sqlite.New(context.Background(), cfg.DatabasePath())
+	service, providerCatalog, err := newService(context.Background(), cfg)
 	if err != nil {
 		return err
 	}
+	return runHTTP(cfg, frontendFS, frontendLabel, service, providerCatalog)
+}
 
-	providerCatalog, err := catalog.New(context.Background(), store)
-	if err != nil {
-		_ = store.Close()
-		return err
-	}
-	if err := seedGoogleProvider(context.Background(), providerCatalog, store, cfg); err != nil {
-		_ = store.Close()
-		return err
-	}
-
-	service, err := app.New(app.Config{
-		Store:             store,
-		Models:            providerCatalog,
-		Workspace:         cfg.Workspace,
-		DefaultProvider:   cfg.Provider,
-		DefaultModel:      cfg.Model,
-		DefaultAccessMode: cfg.AccessMode,
-		MaxSteps:          cfg.MaxSteps,
-	})
-	if err != nil {
-		_ = store.Close()
-		return err
-	}
-
+// runHTTP serves the existing HTTP API and browser UI until a signal arrives.
+func runHTTP(cfg config.Config, frontendFS fs.FS, frontendLabel string, service *app.Service, providerCatalog *catalog.Catalog) error {
 	server := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           httpapi.NewWithCatalog(service, providerCatalog, cfg.AllowedOrigins, frontendFS),
@@ -120,6 +104,37 @@ func run() error {
 		return err
 	}
 	return nil
+}
+
+// newService opens the store, provider catalog, and application service shared
+// by the HTTP server and the ACP stdio server.
+func newService(ctx context.Context, cfg config.Config) (*app.Service, *catalog.Catalog, error) {
+	store, err := sqlite.New(ctx, cfg.DatabasePath())
+	if err != nil {
+		return nil, nil, err
+	}
+
+	providerCatalog, err := catalog.New(ctx, store)
+	if err != nil {
+		return nil, nil, errors.Join(fmt.Errorf("load provider catalog: %w", err), store.Close())
+	}
+	if err := seedGoogleProvider(ctx, providerCatalog, store, cfg); err != nil {
+		return nil, nil, errors.Join(fmt.Errorf("seed provider catalog: %w", err), store.Close())
+	}
+
+	service, err := app.New(app.Config{
+		Store:             store,
+		Models:            providerCatalog,
+		Workspace:         cfg.Workspace,
+		DefaultProvider:   cfg.Provider,
+		DefaultModel:      cfg.Model,
+		DefaultAccessMode: cfg.AccessMode,
+		MaxSteps:          cfg.MaxSteps,
+	})
+	if err != nil {
+		return nil, nil, errors.Join(fmt.Errorf("create service: %w", err), store.Close())
+	}
+	return service, providerCatalog, nil
 }
 
 // resolveFrontend selects the UI source: an explicit directory, the embedded

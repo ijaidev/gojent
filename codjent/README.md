@@ -16,7 +16,8 @@ The frontend lives in [`frontend/`](frontend) and is designed to feel like
   OpenAI Responses, OpenAI Chat Completions, Anthropic Messages, and Google
   Gen AI, each with an optional custom base URL, its own model list, and static
   or per-run dynamic HTTP headers.
-- File read/write/edit/list tools sandboxed to one workspace.
+- File read/write/edit/list and glob/grep search tools sandboxed to the
+  session's workspace roots, plus managed exec tools with the same containment.
 - Image attachments in prompts: pick, drag/drop, or paste PNG, JPEG, and WebP
   files, preview them in a keyboard-navigable lightbox, and replay them with
   the thread.
@@ -25,14 +26,16 @@ The frontend lives in [`frontend/`](frontend) and is designed to feel like
   immediately. `execute_command` and `kill_process` require approval in `ask`
   mode; `process_status`, `read_process_output`, and `wait_process` are
   read-only. All exec tools run without prompts in `full` mode.
-- Per-thread provider, model, and access-mode settings.
+- Per-thread provider, model, access mode, workspace, reasoning level, and
+  collaboration mode.
+- ACP v2 stdio server for editor clients such as T3 Code (`codjent acp`).
 - Replayable run events and resumable SSE streams.
 - Canceled and failed runs persist the work produced before they stopped:
   partial assistant text and tool results stay in the transcript, and
   unfinished tool calls are closed with an interrupted result.
 
-Threads currently share one configured workspace. Per-thread worktrees are a
-future milestone.
+The HTTP UI creates threads in the configured workspace. ACP clients choose a
+working directory and optional additional roots per session.
 
 ## Run
 
@@ -82,6 +85,89 @@ go run ./codjent/cmd/codjent \
   --model <model-id> \
   --access-mode ask
 ```
+
+## ACP
+
+`codjent acp` serves ACP v2 as newline-delimited JSON-RPC 2.0 over stdin and
+stdout. Add it as a Local ACP command in T3 Code:
+
+```sh
+codjent acp --data-dir /path/to/codjent-data
+```
+
+It accepts the same configuration flags as the HTTP server and writes every
+diagnostic to stderr; stdout carries protocol frames only. The tracer supports
+`initialize`, `session/new` (including `cwd`, `additionalDirectories`,
+`mcpServers`, and per-session `configOptions`), `session/set_config_option`,
+`session/prompt` (text, PNG/JPEG/WebP images, resources, and resource links),
+and `session/cancel`. `session/new` connects client-supplied stdio and
+Streamable HTTP MCP servers, registers their tools for the session, adds their
+server instructions to the run's system context, and reports MCP identity
+metadata on tool calls. One unreachable MCP server does not prevent the session
+or the healthy servers from working, and every session client is closed when
+the ACP connection ends. MCP environment values and HTTP headers are never
+written to ACP updates, errors, logs, or transcripts.
+
+`session/new` and `session/resume` advertise `compact` and workspace skills as
+ACP commands, both in the setup response and as an `available_commands_update`.
+Skills are discovered from `<root>/.agents/skills/*/SKILL.md` under the session
+roots and advertised as `$<name>` entries; only frontmatter `name` and
+`description` are read. Malformed skills, files over the metadata size limit,
+and symlink targets escaping the roots are skipped, and scanning has bounded
+entry and byte budgets. The first prompt also emits `session_info_update` with
+the auto-generated title and timestamp. Failed optional MCP servers emit
+`notice` warnings for clients that advertise `capabilities.session.notices`;
+notice text names the server but never includes URLs, headers, or environment
+values.
+
+Every ACP session registers Gojent's `task_create`, `task_list`, and
+`task_update` tools and publishes the session's checklist with `plan_update`
+notifications whenever a task is created or updated. Switching
+`collaboration_mode` to `plan` appends planning instructions and blocks
+mutating filesystem, process, and non-read-only MCP tools while keeping read,
+search, task, and question tools available.
+
+When a client advertises `capabilities.elicitation.form`, the session also
+registers an `ask_user` tool that sends `elicitation/create` form requests and
+returns the submitted answers. MCP server elicitations are bridged to the same
+form flow; declined, cancelled, URL-mode, and unsupported requests fail the
+tool call cleanly without ending the turn.
+
+Persisted sessions are managed with `session/list` (newest first, optional
+`cwd` filter, cursor pagination), `session/resume` (reconnects `mcpServers` and
+replays stored transcript history when `replayFrom` is `start`),
+`session/fork` (clones a thread and its messages into an independent session),
+`session/delete` (removes the thread and its messages), and `session/close`
+(cancels active work and releases MCP clients and managed processes while
+keeping SQLite history for a later resume).
+
+It also advertises `capabilities.providers` and implements `providers/list`,
+`providers/set`, and `providers/disable` against the SQLite provider catalog.
+Provider headers are write-only: they are stored but never returned by
+`providers/list`, notifications, errors, or logs. Disabling keeps a provider
+discoverable with `current: null` while excluding it from new sessions; a
+provider used by an existing thread is reported as required and cannot be
+disabled.
+
+In ACP sessions every mutating tool (`write_file`, `edit_file`,
+`execute_command`, `kill_process`, and non-read-only external tools) asks
+`session/request_permission` with `allow_once`, `allow_always`, `reject_once`,
+and `reject_always`; the always choices are remembered for that session only.
+`tool_call` and `tool_call_update` updates report the ACP `kind`, descriptive
+titles, affected `locations`, and inline `diff` blocks for file writes and
+edits. `execute_command` also reports an agent-owned terminal: a
+`terminal_update` on start with the command and working directory, base64
+`terminal_output_chunk` updates for live stdout/stderr, a final
+`terminal_update` with `exitStatus`, and a `terminal` content block linking it
+to the tool call.
+
+Sending `/compact` (optionally followed by preservation instructions) summarizes
+the session transcript with the thread's configured model. The client receives
+`compaction_update` progress, streamed `compaction_summary_chunk` text, and a
+final `compaction_update` with the completed summary or an error. A successful
+compaction atomically replaces the stored transcript with one summary message;
+a failed or canceled compaction leaves the prior transcript untouched.
+Compaction only runs when explicitly requested.
 
 ## Frontend
 

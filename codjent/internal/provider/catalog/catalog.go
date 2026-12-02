@@ -34,6 +34,7 @@ type Store interface {
 	CreateProviderConfig(ctx context.Context, config *provider.Config) error
 	UpdateProviderConfig(ctx context.Context, config *provider.Config) error
 	DeleteProviderConfig(ctx context.Context, id string) error
+	CountThreadsByProvider(ctx context.Context, providerID string) (int, error)
 }
 
 // Catalog is a SQLite-backed provider.ModelSource.
@@ -74,7 +75,7 @@ func (c *Catalog) List() []provider.Info {
 	infos := make([]provider.Info, 0, len(c.configs))
 	for index := range c.configs {
 		config := &c.configs[index]
-		if len(config.Models) == 0 {
+		if config.Disabled || len(config.Models) == 0 {
 			continue
 		}
 		infos = append(infos, provider.Info{
@@ -124,6 +125,7 @@ func (c *Catalog) Create(ctx context.Context, input provider.ConfigInput) (provi
 		Models:       slices.Clone(input.Models),
 		Headers:      slices.Clone(input.Headers),
 		APIKey:       input.APIKey,
+		Disabled:     input.Disabled != nil && *input.Disabled,
 		CreatedAt:    now,
 		UpdatedAt:    now,
 	}
@@ -172,6 +174,7 @@ func (c *Catalog) Seed(ctx context.Context, id string, input provider.ConfigInpu
 		Models:       slices.Clone(input.Models),
 		Headers:      slices.Clone(input.Headers),
 		APIKey:       input.APIKey,
+		Disabled:     input.Disabled != nil && *input.Disabled,
 		CreatedAt:    now,
 		UpdatedAt:    now,
 	}
@@ -202,6 +205,69 @@ func (c *Catalog) Update(ctx context.Context, id string, input provider.ConfigIn
 	if err != nil {
 		return provider.Config{}, err
 	}
+	applyConfigInput(config, input)
+	config.UpdatedAt = time.Now().UTC()
+
+	if err := c.store.UpdateProviderConfig(ctx, config); err != nil {
+		return provider.Config{}, err
+	}
+	if err := c.reloadLocked(ctx); err != nil {
+		return provider.Config{}, err
+	}
+	return config.Public(), nil
+}
+
+// Upsert creates a provider with a fixed ID or replaces its configuration. ACP
+// provider slots use stable IDs so clients can configure a slot before its
+// catalog row exists. An empty API key keeps an existing stored secret.
+func (c *Catalog) Upsert(ctx context.Context, id string, input provider.ConfigInput) (provider.Config, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return provider.Config{}, fmt.Errorf("%w: ID is required", provider.ErrConfigNotFound)
+	}
+	if err := input.Normalize(); err != nil {
+		return provider.Config{}, err
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	now := time.Now().UTC()
+	config, err := c.store.GetProviderConfig(ctx, id)
+	switch {
+	case err == nil:
+		applyConfigInput(config, input)
+		config.UpdatedAt = now
+		if err := c.store.UpdateProviderConfig(ctx, config); err != nil {
+			return provider.Config{}, err
+		}
+	case errors.Is(err, provider.ErrConfigNotFound):
+		config = &provider.Config{
+			ID:           id,
+			Name:         input.Name,
+			Format:       input.Format,
+			BaseURL:      input.BaseURL,
+			DefaultModel: input.DefaultModel,
+			Models:       slices.Clone(input.Models),
+			Headers:      slices.Clone(input.Headers),
+			APIKey:       input.APIKey,
+			Disabled:     input.Disabled != nil && *input.Disabled,
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		}
+		if err := c.store.CreateProviderConfig(ctx, config); err != nil {
+			return provider.Config{}, err
+		}
+	default:
+		return provider.Config{}, err
+	}
+	if err := c.reloadLocked(ctx); err != nil {
+		return provider.Config{}, err
+	}
+	return config.Public(), nil
+}
+
+func applyConfigInput(config *provider.Config, input provider.ConfigInput) {
 	config.Name = input.Name
 	config.Format = input.Format
 	config.BaseURL = input.BaseURL
@@ -214,15 +280,9 @@ func (c *Catalog) Update(ctx context.Context, id string, input provider.ConfigIn
 	case input.APIKey != "":
 		config.APIKey = input.APIKey
 	}
-	config.UpdatedAt = time.Now().UTC()
-
-	if err := c.store.UpdateProviderConfig(ctx, config); err != nil {
-		return provider.Config{}, err
+	if input.Disabled != nil {
+		config.Disabled = *input.Disabled
 	}
-	if err := c.reloadLocked(ctx); err != nil {
-		return provider.Config{}, err
-	}
-	return config.Public(), nil
 }
 
 // Delete removes a provider configuration. Configurations referenced by a
@@ -241,6 +301,54 @@ func (c *Catalog) Delete(ctx context.Context, id string) error {
 		return err
 	}
 	return c.reloadLocked(ctx)
+}
+
+// SetDisabled enables or disables a provider configuration. Disabled
+// configurations stay in Configs so clients can list and re-enable them, but
+// List omits them so new sessions cannot select them.
+func (c *Catalog) SetDisabled(ctx context.Context, id string, disabled bool) (provider.Config, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return provider.Config{}, fmt.Errorf("%w: ID is required", provider.ErrConfigNotFound)
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	config, err := c.store.GetProviderConfig(ctx, id)
+	if err != nil {
+		return provider.Config{}, err
+	}
+	if config.Disabled == disabled {
+		if err := c.reloadLocked(ctx); err != nil {
+			return provider.Config{}, err
+		}
+		return config.Public(), nil
+	}
+	config.Disabled = disabled
+	config.UpdatedAt = time.Now().UTC()
+	if err := c.store.UpdateProviderConfig(ctx, config); err != nil {
+		return provider.Config{}, err
+	}
+	if err := c.reloadLocked(ctx); err != nil {
+		return provider.Config{}, err
+	}
+	return config.Public(), nil
+}
+
+// InUse reports whether any persisted thread is pinned to a provider
+// configuration. Such a configuration must not be disabled: its existing
+// threads would no longer be able to start runs.
+func (c *Catalog) InUse(ctx context.Context, id string) (bool, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return false, nil
+	}
+	count, err := c.store.CountThreadsByProvider(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	return count > 0, nil
 }
 
 func (c *Catalog) reloadLocked(ctx context.Context) error {
@@ -276,7 +384,7 @@ func (c *Catalog) resolve(providerID, modelID string) (provider.Config, string, 
 	}
 	if providerID == "" {
 		for index := range c.configs {
-			if len(c.configs[index].Models) > 0 {
+			if !c.configs[index].Disabled && len(c.configs[index].Models) > 0 {
 				providerID = c.configs[index].ID
 				break
 			}
@@ -293,6 +401,9 @@ func (c *Catalog) resolve(providerID, modelID string) (provider.Config, string, 
 		return provider.Config{}, "", fmt.Errorf("%w: %s", provider.ErrUnknownProvider, providerID)
 	}
 	config := c.configs[index]
+	if config.Disabled {
+		return provider.Config{}, "", fmt.Errorf("%w: %s", provider.ErrUnknownProvider, providerID)
+	}
 	if modelID == "" {
 		modelID = config.DefaultModel
 	}

@@ -7,7 +7,10 @@ on:
   push:
     tags:
       - "v[0-9]*"
+      - "codjent/v[0-9]*"
       - "mcp/v[0-9]*"
+      - "providers/*/v[0-9]*"
+      - "stores/*/v[0-9]*"
 
 jobs:
   release:

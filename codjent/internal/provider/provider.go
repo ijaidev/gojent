@@ -77,6 +77,7 @@ type Config struct {
 	// must never be returned to a client.
 	APIKey    string    `json:"-"`
 	APIKeySet bool      `json:"api_key_set"`
+	Disabled  bool      `json:"disabled,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
@@ -93,6 +94,10 @@ type ConfigInput struct {
 	Headers      []Header    `json:"headers"`
 	APIKey       string      `json:"api_key"`
 	ClearAPIKey  bool        `json:"clear_api_key"`
+	// Disabled is managed by ACP provider configuration. A nil value leaves the
+	// stored disabled state unchanged on update and starts enabled on create.
+	// It is not part of the HTTP settings payload.
+	Disabled *bool `json:"-"`
 }
 
 // Normalize trims and canonicalizes an input in place, then validates it. A
@@ -180,7 +185,7 @@ func normalizeBaseURL(raw string) (string, error) {
 	}
 	parsed, err := url.Parse(raw)
 	if err != nil {
-		return "", fmt.Errorf("%w: base URL: %w", ErrInvalidConfig, err)
+		return "", fmt.Errorf("%w: base URL is invalid", ErrInvalidConfig)
 	}
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return "", fmt.Errorf("%w: base URL must use http or https", ErrInvalidConfig)

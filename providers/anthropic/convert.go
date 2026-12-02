@@ -1,11 +1,13 @@
 package anthropic
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"mime"
+	"reflect"
 	"strings"
 
 	"github.com/anthropics/anthropic-sdk-go"
@@ -350,9 +352,11 @@ func convertToolResultBlock(result *llm.ToolResult) (anthropic.ContentBlockParam
 	}
 
 	content := make([]anthropic.ToolResultBlockParamContentUnion, 0, len(result.Content)+1)
+	texts := make([]string, 0, len(result.Content))
 	for index, part := range result.Content {
 		switch p := part.(type) {
 		case *llm.TextPart:
+			texts = append(texts, p.Text)
 			content = append(content, anthropic.ToolResultBlockParamContentUnion{
 				OfText: &anthropic.TextBlockParam{Text: p.Text},
 			})
@@ -369,8 +373,8 @@ func convertToolResultBlock(result *llm.ToolResult) (anthropic.ContentBlockParam
 	}
 
 	// The API has no structured-output field. Serialize it as an extra text
-	// block so the model can see it alongside the human-readable content.
-	if len(result.Structured) > 0 {
+	// block unless the text content already carries the same JSON value.
+	if len(result.Structured) > 0 && !structuredDuplicatesText(result.Structured, texts) {
 		content = append(content, anthropic.ToolResultBlockParamContentUnion{
 			OfText: &anthropic.TextBlockParam{Text: string(result.Structured)},
 		})
@@ -404,6 +408,60 @@ func isErrorStatus(status llm.ToolStatus) bool {
 	default:
 		return false
 	}
+}
+
+// structuredDuplicatesText reports whether any text block already carries the
+// same JSON value as structured, ignoring whitespace and object key order.
+func structuredDuplicatesText(structured json.RawMessage, texts []string) bool {
+	trimmedStructured := bytes.TrimSpace(structured)
+	if len(trimmedStructured) == 0 {
+		return false
+	}
+	var (
+		parsedStructured any
+		structuredReady  bool
+	)
+	for _, text := range texts {
+		trimmedText := bytes.TrimSpace([]byte(text))
+		if len(trimmedText) == 0 {
+			continue
+		}
+		if bytes.Equal(trimmedText, trimmedStructured) {
+			return true
+		}
+		if !json.Valid(trimmedText) {
+			continue
+		}
+		if !structuredReady {
+			if !json.Valid(trimmedStructured) {
+				return false
+			}
+			var err error
+			parsedStructured, err = decodeJSONValue(trimmedStructured)
+			if err != nil {
+				return false
+			}
+			structuredReady = true
+		}
+		parsedText, err := decodeJSONValue(trimmedText)
+		if err != nil {
+			continue
+		}
+		if reflect.DeepEqual(parsedText, parsedStructured) {
+			return true
+		}
+	}
+	return false
+}
+
+func decodeJSONValue(raw []byte) (any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var value any
+	if err := dec.Decode(&value); err != nil {
+		return nil, err
+	}
+	return value, nil
 }
 
 // toolInputValue decodes canonical tool input into the JSON object the API
