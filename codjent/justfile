@@ -10,35 +10,17 @@ vet:
 build:
     go build ./...
 
-# Run codjent's local backend with the embedded frontend
+# Run codjent's interactive provider manager TUI
 run:
     go run ./cmd/codjent
 
-# Run the backend for frontend development (use pnpm dev for the UI)
-dev:
-    go run ./cmd/codjent --no-frontend
+# Run codjent's ACP v2 stdio server
+acp:
+    go run ./cmd/codjent acp
 
-# Build the static frontend that is embedded in the binary
-frontend:
-    cd frontend && pnpm build
-
-# Build the frontend and verify the committed export is current
-frontend-check:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    cd frontend
-    NEXT_TELEMETRY_DISABLED=1 pnpm build
-    cd ..
-    if [ -n "$(git status --porcelain -- frontend/out)" ]; then
-        echo "[ERROR] codjent/frontend/out is stale. Run 'just frontend' and commit the export."
-        git status --short -- frontend/out
-        exit 1
-    fi
-    echo "Embedded frontend export is current."
-
-# Build the frontend and run codjent with the embedded UI
-web: frontend
-    go run ./cmd/codjent --workspace ..
+# Regenerate the embedded provider preset catalog from models.dev and OpenRouter
+presets:
+    go generate ./internal/provider/presets
 
 # Run static analysis for this module
 lint:

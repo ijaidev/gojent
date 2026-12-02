@@ -9,8 +9,15 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 ## [Unreleased]
 
-Changes land here until a release. When cutting a version, move the entries
-under a new `## [x.y.z] - YYYY-MM-DD` heading.
+### Added
+
+- Embedded provider preset and model catalog (`internal/provider/presets`) generated from `models.dev` and OpenRouter with algorithmically selected default coding models, on-demand cached refresh, and live model discovery for custom or local endpoints.
+- Interactive Bubble Tea terminal UI (`codjent`) dedicated to provider and model management (presets, custom providers, masked write-only API keys, searchable multi-select models, custom model IDs, static/dynamic headers, enable/disable, in-use delete protection, catalog refresh, and live discovery).
+- Cross-process SQLite catalog synchronization so running `codjent acp` sessions reflect provider and model changes saved from the TUI without restarting.
+
+### Removed
+
+- **Breaking:** Removed the Next.js web frontend (`codjent/frontend`), the HTTP/SSE server (`codjent/internal/httpapi`), HTTP/frontend CLI flags (`--addr`, `--allowed-origins`, `--frontend-dir`, `--no-frontend`), and ACP `providers/*` methods (`capabilities.providers`, `providers/list`, `providers/set`, `providers/disable`). ACP `configOptions` model listing and `session/set_config_option` model switching remain intact.
 
 ## [0.3.0] - 2026-12-02
 

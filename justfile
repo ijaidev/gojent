@@ -92,13 +92,9 @@ fmt-check:
     fi
     echo "Formatting check passed."
 
-# Verify codjent's embedded frontend export is current
-frontend-check:
-    just --justfile codjent/justfile frontend-check
-
 # Test repository shell scripts
 scripts-test:
     bash scripts/release-notes-test.sh
 
-# Run all checks (formatting, tidy, vet, build, lint, architecture, tests, scripts, and frontend)
-check: fmt-check tidy-check vet build lint arch-check test scripts-test frontend-check
+# Run all checks (formatting, tidy, vet, build, lint, architecture, tests, and scripts)
+check: fmt-check tidy-check vet build lint arch-check test scripts-test

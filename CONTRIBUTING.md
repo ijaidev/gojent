@@ -4,15 +4,15 @@ Gojent is a public Apache-2.0 project. The root module is a small, standard-libr
 
 ## Development setup
 
-- Go 1.25.5 or newer, `just` 1.58 or newer, and Node.js 24 with pnpm 11.0.8 for the codjent frontend.
+- Go 1.25.5 or newer and `just` 1.58 or newer.
 - Run `just workspace` once after cloning. `go.work` and `go.work.sum` are local files and are intentionally untracked.
 - Each module owns its `go.mod`, `go.sum`, and `justfile`. Add a new module to the `modules` list in the root `justfile` and give it the standard `test`, `vet`, `build`, `lint`, `tidy`, and `tidy-check` recipes.
 - The root `justfile` delegates to every module. Run one module's recipe with `just --justfile <dir>/justfile <recipe>`.
 
 ## Checks
 
-- `just check` is the full local gate: formatting, tidy, vet, build, lint, race-enabled tests, repository script tests, and the embedded-frontend check. CI runs the same recipes.
-- For a focused change, run the narrowest recipe that covers it, then the full gate before handoff. A docs-only change does not need the frontend build.
+- `just check` is the full local gate: formatting, tidy, vet, build, lint, architecture checks, race-enabled tests, and repository script tests. CI runs the same recipes.
+- For a focused change, run the narrowest recipe that covers it, then the full gate before handoff.
 - PostgreSQL integration and conformance tests are opt-in:
 
 ```sh
@@ -20,7 +20,6 @@ GOJENT_POSTGRES_DSN='postgres://postgres:postgres@localhost:5432/gojent_test?ssl
   just --justfile stores/postgres/justfile test-integration
 ```
 
-- Frontend checks run from `codjent/frontend`: `pnpm install --frozen-lockfile`, `pnpm lint`, `pnpm test`, `pnpm exec tsc --noEmit`, and `pnpm build`. After UI changes, run `just --justfile codjent/justfile frontend` and commit `frontend/out`.
 - Unit tests must stay deterministic and offline. Use `mockllm`, `httptest`, and `t.TempDir`; never call a real provider or require an API key.
 
 ## Dependencies
@@ -33,7 +32,7 @@ GOJENT_POSTGRES_DSN='postgres://postgres:postgres@localhost:5432/gojent_test?ssl
 ## Commits
 
 - Use conventional commits: `type(scope): lowercase imperative summary`.
-- Common scopes are `agent`, `llm`, `tool`, `session`, `tools`, `providers`, `stores`, `codjent`, `frontend`, `ci`, and `docs`.
+- Common scopes are `agent`, `llm`, `tool`, `session`, `tools`, `providers`, `stores`, `codjent`, `ci`, and `docs`.
 - Keep each commit focused. Separate refactors, formatting sweeps, and dependency upgrades from behavior changes unless the change cannot work without them.
 
 ## Pull requests
