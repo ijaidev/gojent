@@ -108,6 +108,19 @@ or the healthy servers from working, and every session client is closed when
 the ACP connection ends. MCP environment values and HTTP headers are never
 written to ACP updates, errors, logs, or transcripts.
 
+Every ACP session registers Gojent's `task_create`, `task_list`, and
+`task_update` tools and publishes the session's checklist with `plan_update`
+notifications whenever a task is created or updated. Switching
+`collaboration_mode` to `plan` appends planning instructions and blocks
+mutating filesystem, process, and non-read-only MCP tools while keeping read,
+search, task, and question tools available.
+
+When a client advertises `capabilities.elicitation.form`, the session also
+registers an `ask_user` tool that sends `elicitation/create` form requests and
+returns the submitted answers. MCP server elicitations are bridged to the same
+form flow; declined, cancelled, URL-mode, and unsupported requests fail the
+tool call cleanly without ending the turn.
+
 Persisted sessions are managed with `session/list` (newest first, optional
 `cwd` filter, cursor pagination), `session/resume` (reconnects `mcpServers` and
 replays stored transcript history when `replayFrom` is `start`),
@@ -134,7 +147,7 @@ edits. `execute_command` also reports an agent-owned terminal: a
 `terminal_update` on start with the command and working directory, base64
 `terminal_output_chunk` updates for live stdout/stderr, a final
 `terminal_update` with `exitStatus`, and a `terminal` content block linking it
-to the tool call. Plan-mode enforcement is a later milestone.
+to the tool call.
 
 ## Frontend
 

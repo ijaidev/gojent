@@ -55,9 +55,11 @@ func scriptedModel(steps ...[]llm.StreamEvent) func() llm.Model {
 }
 
 type promptTrace struct {
-	updates     []map[string]any
-	toolCalls   map[string][]map[string]any
-	permissions []map[string]any
+	updates      []map[string]any
+	toolCalls    map[string][]map[string]any
+	permissions  []map[string]any
+	elicitations []map[string]any
+	plans        []map[string]any
 }
 
 func (t *promptTrace) toolUpdates(id string) []map[string]any {
@@ -76,6 +78,14 @@ func (t *promptTrace) lastUpdate(id string) map[string]any {
 // permission request; return an option ID or "" for a canceled outcome.
 func (h *harness) drain(respond func(permission map[string]any) string) *promptTrace {
 	h.t.Helper()
+	return h.drainInteractive(respond, nil)
+}
+
+// drainInteractive is drain with a responder for elicitation/create. A nil
+// elicitation responder declines, and a nil permission responder is never
+// reached because callers must pass one.
+func (h *harness) drainInteractive(respond func(permission map[string]any) string, elicit func(elicitation map[string]any) map[string]any) *promptTrace {
+	h.t.Helper()
 	trace := &promptTrace{toolCalls: make(map[string][]map[string]any)}
 	for {
 		message := h.next()
@@ -84,6 +94,18 @@ func (h *harness) drain(respond func(permission map[string]any) string) *promptT
 			trace.permissions = append(trace.permissions, message)
 			optionID := respond(message)
 			h.respondPermission(message, optionID)
+			continue
+		case "elicitation/create":
+			trace.elicitations = append(trace.elicitations, message)
+			result := map[string]any{"action": "decline"}
+			if elicit != nil {
+				result = elicit(message)
+			}
+			h.write(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      message["id"],
+				"result":  result,
+			})
 			continue
 		case "session/update":
 		default:
@@ -96,6 +118,8 @@ func (h *harness) drain(respond func(permission map[string]any) string) *promptT
 		case "tool_call", "tool_call_update":
 			id, _ := update["toolCallId"].(string)
 			trace.toolCalls[id] = append(trace.toolCalls[id], update)
+		case "plan_update":
+			trace.plans = append(trace.plans, update)
 		case "state_update":
 			if update["state"] == "idle" {
 				return trace

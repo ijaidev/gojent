@@ -72,7 +72,8 @@ func toolNeedsPermission(name string) bool {
 	case "write_file", "edit_file", "execute_command", "kill_process":
 		return true
 	case "read_file", "list_files", "glob_files", "grep_files",
-		"process_status", "read_process_output", "wait_process":
+		"process_status", "read_process_output", "wait_process",
+		"task_create", "task_list", "task_update", "ask_user":
 		return false
 	}
 	switch toolKind(name) {
@@ -134,6 +135,20 @@ func toolTitle(name, rawArguments string) string {
 			return "Wait for process " + id
 		}
 		return "Wait for process"
+	case "task_create":
+		if title := argumentString(arguments, "title"); title != "" {
+			return "Create task " + truncateTitle(title)
+		}
+		return "Create task"
+	case "task_list":
+		return "List tasks"
+	case "task_update":
+		if id := argumentString(arguments, "id"); id != "" {
+			return "Update task " + id
+		}
+		return "Update task"
+	case "ask_user":
+		return "Ask the user"
 	default:
 		if name == "" {
 			return "Tool call"
