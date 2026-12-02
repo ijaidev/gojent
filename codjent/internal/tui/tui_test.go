@@ -987,3 +987,50 @@ func TestOpenCodePresetSeedsHeadersAndPersistsModelReasoningLevels(t *testing.T)
 		t.Fatalf("expected model picker to render reasoning level range:\n%s", model.View())
 	}
 }
+
+func TestModelPickerSelectAndClearAll(t *testing.T) {
+	model, _, _ := newTestModel(t, nil, nil)
+
+	// Open Google preset -> Models picker.
+	pressRunes(model, "a")
+	pressRunes(model, "google")
+	pressSpecial(model, tea.KeyEnter)
+	for range 6 {
+		if model.form.focus == fieldModels {
+			break
+		}
+		pressSpecial(model, tea.KeyTab)
+	}
+	pressSpecial(model, tea.KeyEnter)
+	if model.mode != viewModelPicker {
+		t.Fatalf("mode = %v, want viewModelPicker", model.mode)
+	}
+
+	total := len(model.modelPicker.options)
+	if total <= len(model.form.models) {
+		t.Fatalf("expected more total models (%d) than default selection (%d)", total, len(model.form.models))
+	}
+
+	// First Ctrl+T selects all models in the preset.
+	pressSpecial(model, tea.KeyCtrlT)
+	if len(model.form.models) != total {
+		t.Fatalf("selected after Ctrl+T = %d, want all %d", len(model.form.models), total)
+	}
+
+	// Second Ctrl+T clears all models.
+	pressSpecial(model, tea.KeyCtrlT)
+	if len(model.form.models) != 0 {
+		t.Fatalf("selected after second Ctrl+T = %d, want 0", len(model.form.models))
+	}
+
+	// With a search filter, Ctrl+T selects only matching models.
+	pressRunes(model, "gemini-4")
+	matching := len(model.filteredModelOptions())
+	if matching == 0 || matching == total {
+		t.Fatalf("unexpected filtered count %d out of %d", matching, total)
+	}
+	pressSpecial(model, tea.KeyCtrlT)
+	if len(model.form.models) != matching {
+		t.Fatalf("selected after filtered Ctrl+T = %d, want %d", len(model.form.models), matching)
+	}
+}

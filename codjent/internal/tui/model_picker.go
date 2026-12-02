@@ -312,6 +312,39 @@ func (m *Model) updateModelPicker(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 		return m, nil
+	case "ctrl+t":
+		if len(filtered) > 0 {
+			allSelected := true
+			for index := range filtered {
+				if !m.modelPicker.selected[filtered[index].id] {
+					allSelected = false
+					break
+				}
+			}
+			hasFilter := strings.TrimSpace(m.modelPicker.search.Value()) != ""
+			if allSelected {
+				for index := range filtered {
+					delete(m.modelPicker.selected, filtered[index].id)
+				}
+				m.syncModelPickerToForm()
+				if hasFilter {
+					m.setNotice(noticeOK, fmt.Sprintf("Deselected %d matching model(s).", len(filtered)))
+				} else {
+					m.setNotice(noticeOK, fmt.Sprintf("Cleared all %d model(s).", len(filtered)))
+				}
+			} else {
+				for index := range filtered {
+					m.modelPicker.selected[filtered[index].id] = true
+				}
+				m.syncModelPickerToForm()
+				if hasFilter {
+					m.setNotice(noticeOK, fmt.Sprintf("Selected all %d matching model(s).", len(filtered)))
+				} else {
+					m.setNotice(noticeOK, fmt.Sprintf("Selected all %d model(s).", len(filtered)))
+				}
+			}
+		}
+		return m, nil
 	case "ctrl+r":
 		if m.form.preset != nil {
 			m.modelPicker.selected = make(map[string]bool)
@@ -419,7 +452,7 @@ func (m *Model) viewModelPicker() string {
 	b.WriteString(m.styles.panel.Render(strings.TrimRight(content.String(), "\n")))
 	b.WriteString("\n")
 	b.WriteString(m.styles.help.Render(
-		"type to search · ↑/↓ move · Space toggle · Enter set default ★ · Ctrl+A custom ID · Ctrl+F live probe · Ctrl+R reset defaults · Esc done",
+		"type to search · ↑/↓ move · Space toggle · Ctrl+T select/clear all · Enter set default ★ · Ctrl+A custom ID · Ctrl+F live probe · Ctrl+R reset defaults · Esc done",
 	))
 	return b.String()
 }
