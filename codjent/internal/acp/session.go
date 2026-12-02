@@ -82,21 +82,26 @@ func (s *Server) resumeSession(ctx context.Context, raw json.RawMessage) (any, *
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
-	dirs, rpcErr := validateAdditionalDirectories(params.AdditionalDirectories)
-	if rpcErr != nil {
-		return nil, rpcErr
+	dirs := append([]string(nil), thread.AdditionalDirs...)
+	dirsProvided := params.AdditionalDirectories != nil
+	if dirsProvided {
+		validated, rpcErr := validateAdditionalDirectories(*params.AdditionalDirectories)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		dirs = validated
 	}
 
 	// A resume on this connection replaces the previous runtime state. An
 	// active run cannot be resynchronized safely, so keep it untouched.
-	if existing := s.lookupSession(params.SessionID); existing != nil {
-		if existing.active() != "" {
-			return nil, invalidParams("session has an active run")
-		}
-		s.detachSession(params.SessionID)
-		s.stopSession(ctx, existing)
+	existing := s.lookupSession(params.SessionID)
+	if existing != nil && existing.active() != "" {
+		return nil, invalidParams("session has an active run")
 	}
 
+	// Prepare everything that can fail before tearing down the working
+	// session, so an invalid request never leaves the client with an unknown
+	// session.
 	configs, rpcErr := parseMCPServers(params.MCPServers)
 	if rpcErr != nil {
 		return nil, rpcErr
@@ -113,7 +118,7 @@ func (s *Server) resumeSession(ctx context.Context, raw json.RawMessage) (any, *
 		return nil, invalidParams("mcpServers: invalid configuration")
 	}
 
-	if !stringSlicesEqual(thread.AdditionalDirs, dirs) {
+	if dirsProvided && !stringSlicesEqual(thread.AdditionalDirs, dirs) {
 		updated, err := s.service.UpdateThread(ctx, thread.ID, app.UpdateThreadInput{
 			AdditionalDirs: &dirs,
 		})
@@ -122,6 +127,11 @@ func (s *Server) resumeSession(ctx context.Context, raw json.RawMessage) (any, *
 			return nil, mapAppError(err, params.SessionID)
 		}
 		thread = updated
+	}
+
+	if existing != nil {
+		s.detachSession(params.SessionID)
+		s.stopSession(ctx, existing)
 	}
 
 	sess := newSession(thread, mcpSession)
@@ -161,9 +171,14 @@ func (s *Server) forkSession(ctx context.Context, raw json.RawMessage) (any, *rp
 		}
 		cwd = validated
 	}
-	dirs, rpcErr := validateAdditionalDirectories(params.AdditionalDirectories)
-	if rpcErr != nil {
-		return nil, rpcErr
+	dirs := append([]string(nil), source.Thread.AdditionalDirs...)
+	dirsProvided := params.AdditionalDirectories != nil
+	if dirsProvided {
+		validated, rpcErr := validateAdditionalDirectories(*params.AdditionalDirectories)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		dirs = validated
 	}
 
 	configs, rpcErr := parseMCPServers(params.MCPServers)
@@ -187,10 +202,13 @@ func (s *Server) forkSession(ctx context.Context, raw json.RawMessage) (any, *rp
 		_ = mcpSession.close()
 		return nil, mapAppError(err, params.SessionID)
 	}
-	updated, err := s.service.UpdateThread(ctx, clone.ID, app.UpdateThreadInput{
-		Cwd:            &cwd,
-		AdditionalDirs: &dirs,
-	})
+	update := app.UpdateThreadInput{Cwd: &cwd}
+	if dirsProvided {
+		// The clone already carries the source roots when the client omits
+		// additionalDirectories.
+		update.AdditionalDirs = &dirs
+	}
+	updated, err := s.service.UpdateThread(ctx, clone.ID, update)
 	if err != nil {
 		_ = mcpSession.close()
 		_ = s.service.DeleteThread(ctx, clone.ID)

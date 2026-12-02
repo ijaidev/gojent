@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -411,6 +412,112 @@ func TestSessionDeleteCancelsRunsAndRemovesPersistedHistory(t *testing.T) {
 	if code := errorCode(t, response); code != codeUnknownSession {
 		t.Fatalf("unknown delete error code = %d", code)
 	}
+}
+
+func TestSessionResumeAndForkPreserveOmittedRoots(t *testing.T) {
+	h := newHarness(t, func() llm.Model { return mockllm.New("hello") })
+	initializeHarness(t, h)
+	cwd := t.TempDir()
+	extra := t.TempDir()
+
+	response, _ := h.call(2, "session/new", map[string]any{
+		"cwd":                   cwd,
+		"additionalDirectories": []string{extra},
+	})
+	sourceID, _ := resultOf(t, response)["sessionId"].(string)
+
+	response, _ = h.call(3, "session/fork", map[string]any{
+		"sessionId": sourceID,
+		"cwd":       cwd,
+	})
+	forkID, _ := resultOf(t, response)["sessionId"].(string)
+	fork, err := h.service.GetThread(context.Background(), forkID)
+	if err != nil {
+		t.Fatalf("GetThread fork: %v", err)
+	}
+	if !slices.Equal(fork.Thread.AdditionalDirs, []string{extra}) {
+		t.Fatalf("fork omitted roots = %v, want [%q]", fork.Thread.AdditionalDirs, extra)
+	}
+
+	response, _ = h.call(4, "session/fork", map[string]any{
+		"sessionId":             sourceID,
+		"cwd":                   cwd,
+		"additionalDirectories": []any{},
+	})
+	clearedForkID, _ := resultOf(t, response)["sessionId"].(string)
+	clearedFork, err := h.service.GetThread(context.Background(), clearedForkID)
+	if err != nil {
+		t.Fatalf("GetThread cleared fork: %v", err)
+	}
+	if len(clearedFork.Thread.AdditionalDirs) != 0 {
+		t.Fatalf("fork explicit empty roots = %v", clearedFork.Thread.AdditionalDirs)
+	}
+
+	response, _ = h.call(5, "session/close", map[string]any{"sessionId": sourceID})
+	resultOf(t, response)
+	response, _ = h.call(6, "session/resume", map[string]any{
+		"sessionId": sourceID,
+		"cwd":       cwd,
+	})
+	resultOf(t, response)
+	resumed, err := h.service.GetThread(context.Background(), sourceID)
+	if err != nil {
+		t.Fatalf("GetThread resumed: %v", err)
+	}
+	if !slices.Equal(resumed.Thread.AdditionalDirs, []string{extra}) {
+		t.Fatalf("resume omitted roots = %v, want [%q]", resumed.Thread.AdditionalDirs, extra)
+	}
+
+	response, _ = h.call(7, "session/close", map[string]any{"sessionId": sourceID})
+	resultOf(t, response)
+	response, _ = h.call(8, "session/resume", map[string]any{
+		"sessionId":             sourceID,
+		"cwd":                   cwd,
+		"additionalDirectories": []any{},
+	})
+	resultOf(t, response)
+	cleared, err := h.service.GetThread(context.Background(), sourceID)
+	if err != nil {
+		t.Fatalf("GetThread cleared resume: %v", err)
+	}
+	if len(cleared.Thread.AdditionalDirs) != 0 {
+		t.Fatalf("resume explicit empty roots = %v", cleared.Thread.AdditionalDirs)
+	}
+}
+
+func TestSessionResumeFailureKeepsSessionUsable(t *testing.T) {
+	h := newHarness(t, func() llm.Model { return mockllm.New("still alive") })
+	initializeHarness(t, h)
+	cwd := t.TempDir()
+	sessionID := createSession(t, h, 2, cwd, nil)
+
+	response, _ := h.call(3, "session/resume", map[string]any{
+		"sessionId": sessionID,
+		"cwd":       cwd,
+		"mcpServers": []any{map[string]any{
+			"type":    "stdio",
+			"name":    "broken",
+			"command": "relative-command",
+		}},
+	})
+	if code := errorCode(t, response); code != codeInvalidParams {
+		t.Fatalf("invalid mcpServers error code = %d", code)
+	}
+
+	promptWithMessageID(t, h, 4, sessionID, "still there?")
+	h.drain(func(map[string]any) string { t.Fatal("unexpected permission request"); return "" })
+
+	response, _ = h.call(5, "session/resume", map[string]any{
+		"sessionId":             sessionID,
+		"cwd":                   cwd,
+		"additionalDirectories": []any{filepath.Join(cwd, "missing-root")},
+	})
+	if code := errorCode(t, response); code != codeInvalidParams {
+		t.Fatalf("invalid additionalDirectories error code = %d", code)
+	}
+
+	promptWithMessageID(t, h, 6, sessionID, "still there after roots failure?")
+	h.drain(func(map[string]any) string { t.Fatal("unexpected permission request"); return "" })
 }
 
 func TestSessionResumeRejectsUnknownAndUnsupportedCursors(t *testing.T) {

@@ -104,17 +104,22 @@ type listSessionsParams struct {
 }
 
 type resumeSessionParams struct {
-	SessionID             string            `json:"sessionId"`
-	Cwd                   string            `json:"cwd"`
-	AdditionalDirectories []string          `json:"additionalDirectories"`
+	SessionID string `json:"sessionId"`
+	Cwd       string `json:"cwd"`
+	// AdditionalDirectories is nil when the client omitted the field. In that
+	// case the persisted roots stay unchanged; an explicit empty array clears
+	// them.
+	AdditionalDirectories *[]string         `json:"additionalDirectories"`
 	MCPServers            []json.RawMessage `json:"mcpServers"`
 	ReplayFrom            *replayFrom       `json:"replayFrom"`
 }
 
 type forkSessionParams struct {
-	SessionID             string            `json:"sessionId"`
-	Cwd                   string            `json:"cwd"`
-	AdditionalDirectories []string          `json:"additionalDirectories"`
+	SessionID string `json:"sessionId"`
+	Cwd       string `json:"cwd"`
+	// AdditionalDirectories is nil when the client omitted the field, which
+	// keeps the source thread's roots on the clone.
+	AdditionalDirectories *[]string         `json:"additionalDirectories"`
 	MCPServers            []json.RawMessage `json:"mcpServers"`
 }
 
