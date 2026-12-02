@@ -51,6 +51,9 @@ type Server struct {
 	// formElicitation records the client's advertised form elicitation mode
 	// from initialize. It gates ask_user and the MCP elicitation bridge.
 	formElicitation atomic.Bool
+	// sessionNotices records whether the client advertised session notices.
+	// Notices stay omitted for clients that do not advertise them.
+	sessionNotices atomic.Bool
 }
 
 type session struct {
@@ -370,13 +373,15 @@ func (s *Server) newSession(ctx context.Context, raw json.RawMessage) (any, *rpc
 	}
 	s.registerSession(sess)
 	s.logMCPStatuses("session/new", statuses)
+	s.emitMCPNotices(sess.id, statuses)
 	if mcpSession != nil && mcpSession.toolsErr != nil {
 		s.logger.Printf("session/new: MCP tools unavailable: %v", mcpSession.toolsErr)
 	}
 
 	return map[string]any{
-		"sessionId":     thread.ID,
-		"configOptions": s.configOptions(thread),
+		"sessionId":         thread.ID,
+		"configOptions":     s.configOptions(thread),
+		"availableCommands": s.announceAvailableCommands(sess),
 	}, nil
 }
 
@@ -385,6 +390,30 @@ func (s *Server) newSession(ctx context.Context, raw json.RawMessage) (any, *rpc
 func (s *Server) discardNewSession(ctx context.Context, threadID string) {
 	if err := s.service.DeleteThread(context.WithoutCancel(ctx), threadID); err != nil {
 		s.logger.Printf("session/new: discard thread %s: %v", threadID, err)
+	}
+}
+
+// emitMCPNotices reports failed optional MCP servers to clients that
+// advertised session notices. Notice text names the server and never includes
+// endpoints, environment values, or headers.
+func (s *Server) emitMCPNotices(sessionID string, statuses []mcp.ServerStatus) {
+	if !s.sessionNotices.Load() {
+		return
+	}
+	for _, status := range statuses {
+		if status.Status == mcp.StatusConnected {
+			continue
+		}
+		description := "Codjent continued without this server's tools."
+		if status.Status == mcp.StatusAuthRequired {
+			description = "Authentication is required. Codjent continued without this server's tools."
+		}
+		s.notifySessionUpdate(sessionID, map[string]any{
+			"sessionUpdate": "notice",
+			"severity":      "warning",
+			"title":         mcpUnavailableTitle(status.Name),
+			"description":   description,
+		})
 	}
 }
 
@@ -684,6 +713,14 @@ func (s *Server) notify(method string, params any) {
 		"jsonrpc": "2.0",
 		"method":  method,
 		"params":  params,
+	})
+}
+
+// notifySessionUpdate sends one ACP session/update notification.
+func (s *Server) notifySessionUpdate(sessionID string, update map[string]any) {
+	s.notify("session/update", map[string]any{
+		"sessionId": sessionID,
+		"update":    update,
 	})
 }
 

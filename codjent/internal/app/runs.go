@@ -54,6 +54,11 @@ type RunInfo struct {
 	Usage           llm.Usage        `json:"usage"`
 	CreatedAt       time.Time        `json:"created_at"`
 	UpdatedAt       time.Time        `json:"updated_at"`
+	// ThreadTitle and ThreadUpdatedAt mirror the persisted thread when the run
+	// starts. They are transport-internal so ACP can announce an auto-generated
+	// title without a second store read, and are not part of the HTTP JSON.
+	ThreadTitle     string    `json:"-"`
+	ThreadUpdatedAt time.Time `json:"-"`
 }
 
 type run struct {
@@ -109,12 +114,14 @@ func (r *run) info() *RunInfo {
 	defer r.mu.Unlock()
 
 	info := &RunInfo{
-		ID:        r.id,
-		ThreadID:  r.threadID,
-		Status:    r.status,
-		Usage:     r.usage,
-		CreatedAt: r.createdAt,
-		UpdatedAt: r.updatedAt,
+		ID:              r.id,
+		ThreadID:        r.threadID,
+		Status:          r.status,
+		Usage:           r.usage,
+		CreatedAt:       r.createdAt,
+		UpdatedAt:       r.updatedAt,
+		ThreadTitle:     r.thread.Title,
+		ThreadUpdatedAt: r.thread.UpdatedAt,
 	}
 	if r.err != nil {
 		info.Error = r.err.Error()

@@ -334,6 +334,9 @@ func createSession(t *testing.T, h *harness, id int, cwd string, additional []st
 		"additionalDirectories": additional,
 	})
 	result := resultOf(t, response)
+	// Setup notifications describe the new session; tests that need them call
+	// session/new directly.
+	h.pending = nil
 	sessionID, _ := result["sessionId"].(string)
 	if sessionID == "" {
 		t.Fatalf("session/new returned no sessionId: %v", result)

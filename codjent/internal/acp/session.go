@@ -151,7 +151,11 @@ func (s *Server) resumeSession(ctx context.Context, raw json.RawMessage) (any, *
 		s.replayTranscript(sess, detail.Messages)
 	}
 	s.notifyIdleSnapshot(sess.id)
-	return map[string]any{"configOptions": s.configOptions(thread)}, nil
+	s.emitMCPNotices(sess.id, statuses)
+	return map[string]any{
+		"configOptions":     s.configOptions(thread),
+		"availableCommands": s.announceAvailableCommands(sess),
+	}, nil
 }
 
 // forkSession clones a persisted thread and its messages into a new session.

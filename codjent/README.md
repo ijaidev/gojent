@@ -108,6 +108,18 @@ or the healthy servers from working, and every session client is closed when
 the ACP connection ends. MCP environment values and HTTP headers are never
 written to ACP updates, errors, logs, or transcripts.
 
+`session/new` and `session/resume` advertise `compact` and workspace skills as
+ACP commands, both in the setup response and as an `available_commands_update`.
+Skills are discovered from `<root>/.agents/skills/*/SKILL.md` under the session
+roots and advertised as `$<name>` entries; only frontmatter `name` and
+`description` are read. Malformed skills, files over the metadata size limit,
+and symlink targets escaping the roots are skipped, and scanning has bounded
+entry and byte budgets. The first prompt also emits `session_info_update` with
+the auto-generated title and timestamp. Failed optional MCP servers emit
+`notice` warnings for clients that advertise `capabilities.session.notices`;
+notice text names the server but never includes URLs, headers, or environment
+values.
+
 Every ACP session registers Gojent's `task_create`, `task_list`, and
 `task_update` tools and publishes the session's checklist with `plan_update`
 notifications whenever a task is created or updated. Switching

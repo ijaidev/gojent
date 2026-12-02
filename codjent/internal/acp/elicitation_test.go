@@ -66,8 +66,8 @@ func TestFormElicitationCapabilityShapes(t *testing.T) {
 	}
 	for name, testCase := range cases {
 		t.Run(name, func(t *testing.T) {
-			if got := formElicitationEnabled(json.RawMessage(testCase.raw)); got != testCase.want {
-				t.Fatalf("formElicitationEnabled(%q) = %v, want %v", testCase.raw, got, testCase.want)
+			if got := capabilityObjectEnabled(json.RawMessage(testCase.raw)); got != testCase.want {
+				t.Fatalf("capabilityObjectEnabled(%q) = %v, want %v", testCase.raw, got, testCase.want)
 			}
 		})
 	}
