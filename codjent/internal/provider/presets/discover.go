@@ -273,33 +273,37 @@ func discoveryEndpoint(format provider.Format, rawBase string) (string, error) {
 		return "", errors.New("discover: base URL must not contain credentials, query, or fragment")
 	}
 
-	path := strings.TrimRight(parsed.Path, "/")
+	rawPath := strings.TrimRight(parsed.EscapedPath(), "/")
+	decodedPath := strings.TrimRight(parsed.Path, "/")
+	var suffix string
 	switch format {
 	case provider.FormatOpenAIResponses, provider.FormatOpenAICompletion:
-		if !strings.HasSuffix(path, "/models") {
-			path += "/models"
+		if !strings.HasSuffix(rawPath, "/models") {
+			suffix = "/models"
 		}
 	case provider.FormatAnthropic:
 		switch {
-		case strings.HasSuffix(path, "/models"):
-		case strings.HasSuffix(path, "/v1"):
-			path += "/models"
+		case strings.HasSuffix(rawPath, "/models"):
+		case strings.HasSuffix(rawPath, "/v1"):
+			suffix = "/models"
 		default:
-			path += "/v1/models"
+			suffix = "/v1/models"
 		}
 	case provider.FormatGoogle:
 		switch {
-		case strings.HasSuffix(path, "/models"):
-		case strings.HasSuffix(path, "/v1beta") || strings.HasSuffix(path, "/v1"):
-			path += "/models"
+		case strings.HasSuffix(rawPath, "/models"):
+		case strings.HasSuffix(rawPath, "/v1beta") || strings.HasSuffix(rawPath, "/v1"):
+			suffix = "/models"
 		default:
-			path += "/v1beta/models"
+			suffix = "/v1beta/models"
 		}
 	default:
 		return "", fmt.Errorf("discover: unsupported format %q", format)
 	}
-	parsed.Path = path
-	parsed.RawPath = ""
+	parsed.Path = decodedPath + suffix
+	if parsed.RawPath != "" {
+		parsed.RawPath = rawPath + suffix
+	}
 	return parsed.String(), nil
 }
 

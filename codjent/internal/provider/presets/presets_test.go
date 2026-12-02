@@ -601,6 +601,15 @@ func TestDiscoverModelsEndpointURLHandlingAndRedactedErrors(t *testing.T) {
 		t.Fatalf("unexpected resolved discovery paths: %v", gotPaths)
 	}
 
+	// Escaped path separators (%2F) must be preserved when appending /models.
+	escapedEndpoint, epErr := discoveryEndpoint(provider.FormatOpenAICompletion, "https://gateway.example/tenant/team%2Fblue/v1")
+	if epErr != nil {
+		t.Fatalf("discoveryEndpoint(escaped): %v", epErr)
+	}
+	if escapedEndpoint != "https://gateway.example/tenant/team%2Fblue/v1/models" {
+		t.Fatalf("escapedEndpoint = %q, want preserved %%2F separator", escapedEndpoint)
+	}
+
 	// Trailing ForceQuery ("https://api.example.com/v1?") must be rejected before any request.
 	beforeCalls := rt.calls
 	if _, err := DiscoverModels(context.Background(), DiscoveryRequest{
