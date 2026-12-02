@@ -142,17 +142,6 @@ func (s *Store) UpdateProviderConfig(ctx context.Context, config *provider.Confi
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if config.Disabled {
-		var count int
-		if err := tx.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM threads WHERE provider = ?`, config.ID).Scan(&count); err != nil {
-			return fmt.Errorf("sqlite: count provider threads: %w", err)
-		}
-		if count > 0 {
-			return fmt.Errorf("%w: %d thread(s) still use it", provider.ErrConfigInUse, count)
-		}
-	}
-
 	result, err := tx.ExecContext(ctx, `
 		UPDATE providers
 		SET name = ?, format = ?, base_url = ?, default_model = ?, api_key = ?, disabled = ?, updated_at = ?
@@ -189,24 +178,14 @@ func (s *Store) UpdateProviderConfig(ctx context.Context, config *provider.Confi
 	return nil
 }
 
-// DeleteProviderConfig implements catalog.Store. The thread-reference check and
-// delete share one transaction so a concurrent thread cannot start using a
-// provider while it is being removed.
+// DeleteProviderConfig implements catalog.Store. Historical threads referencing
+// the removed provider stay readable in the threads table.
 func (s *Store) DeleteProviderConfig(ctx context.Context, id string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("sqlite: begin delete provider: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-
-	var count int
-	if err := tx.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM threads WHERE provider = ?`, id).Scan(&count); err != nil {
-		return fmt.Errorf("sqlite: count provider threads: %w", err)
-	}
-	if count > 0 {
-		return fmt.Errorf("%w: %d thread(s) still use it", provider.ErrConfigInUse, count)
-	}
 
 	result, err := tx.ExecContext(ctx, `DELETE FROM providers WHERE id = ?`, id)
 	if err != nil {

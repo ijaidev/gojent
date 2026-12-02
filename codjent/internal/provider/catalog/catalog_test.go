@@ -271,18 +271,17 @@ func TestCatalogDeleteBlockedByThreads(t *testing.T) {
 		t.Fatalf("CreateThread: %v", err)
 	}
 
-	if err := cat.Delete(ctx, created.ID); !errors.Is(err, provider.ErrConfigInUse) {
-		t.Fatalf("Delete error = %v, want ErrConfigInUse", err)
-	}
-	if len(cat.Configs()) != 1 {
-		t.Fatal("provider was deleted while threads reference it")
-	}
-
-	if err := store.DeleteThread(ctx, thread.ID); err != nil {
-		t.Fatalf("DeleteThread: %v", err)
+	if _, err := cat.SetDisabled(ctx, created.ID, true); err != nil {
+		t.Fatalf("SetDisabled on referenced provider: %v", err)
 	}
 	if err := cat.Delete(ctx, created.ID); err != nil {
-		t.Fatalf("Delete after thread removal: %v", err)
+		t.Fatalf("Delete on referenced provider: %v", err)
+	}
+	if len(cat.Configs()) != 0 {
+		t.Fatalf("configs after delete = %+v, want empty", cat.Configs())
+	}
+	if _, err := store.GetThread(ctx, thread.ID); err != nil {
+		t.Fatalf("historical thread lost after provider delete: %v", err)
 	}
 }
 

@@ -63,13 +63,8 @@ func (m *Model) updateDashboard(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	case "d", "x":
 		if len(m.configs) > 0 {
-			cfg := m.configs[m.cursor]
-			if m.inUse[cfg.ID] {
-				m.setNotice(noticeErr, fmt.Sprintf("Cannot delete %q: referenced by existing threads.", cfg.Name))
-				return m, nil
-			}
 			m.confirmDelete = true
-			m.deleteTarget = cfg
+			m.deleteTarget = m.configs[m.cursor]
 			m.clearNotice()
 		}
 	case "r":
@@ -84,17 +79,18 @@ func (m *Model) updateDashboard(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m *Model) toggleSelectedDisabled() {
 	cfg := m.configs[m.cursor]
 	wantDisabled := !cfg.Disabled
-	if wantDisabled && m.inUse[cfg.ID] {
-		m.setNotice(noticeErr, fmt.Sprintf("Cannot disable %q: referenced by existing threads.", cfg.Name))
-		return
-	}
+	wasInUse := m.inUse[cfg.ID]
 	if _, err := m.catalog.SetDisabled(m.ctx, cfg.ID, wantDisabled); err != nil {
 		m.setNotice(noticeErr, fmt.Sprintf("Update failed: %v", err))
 		return
 	}
 	m.reloadConfigs()
 	if wantDisabled {
-		m.setNotice(noticeOK, fmt.Sprintf("Disabled provider %q (hidden from ACP).", cfg.Name))
+		if wasInUse {
+			m.setNotice(noticeOK, fmt.Sprintf("Disabled provider %q (hidden from ACP; existing threads will need another model if resumed).", cfg.Name))
+		} else {
+			m.setNotice(noticeOK, fmt.Sprintf("Disabled provider %q (hidden from ACP).", cfg.Name))
+		}
 	} else {
 		m.setNotice(noticeOK, fmt.Sprintf("Enabled provider %q (available in ACP).", cfg.Name))
 	}
@@ -117,7 +113,12 @@ func (m *Model) viewDashboard() string {
 	if m.confirmDelete {
 		prompt := m.styles.danger.Render(fmt.Sprintf("Delete provider %q?", m.deleteTarget.Name))
 		detail := m.styles.muted.Render("This permanently removes the provider configuration and stored API key.")
-		b.WriteString(m.styles.panel.Render(prompt + "\n" + detail + "\n\n[y] Confirm delete   [n/Esc] Cancel"))
+		body := prompt + "\n" + detail
+		if m.inUse[m.deleteTarget.ID] {
+			warn := m.styles.badgeWarn.Render("Warning: referenced by existing threads — history stays readable, and resumed threads will need another model.")
+			body += "\n" + warn
+		}
+		b.WriteString(m.styles.panel.Render(body + "\n\n[y] Confirm delete   [n/Esc] Cancel"))
 		return b.String()
 	}
 

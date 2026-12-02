@@ -118,7 +118,7 @@ func TestProviderConfigPreservesOrder(t *testing.T) {
 	}
 }
 
-func TestDeleteProviderConfigRejectsInUse(t *testing.T) {
+func TestDeleteProviderConfigAllowsInUseAndPreservesThreads(t *testing.T) {
 	store, _ := newTestStore(t)
 	ctx := context.Background()
 
@@ -134,18 +134,14 @@ func TestDeleteProviderConfigRejectsInUse(t *testing.T) {
 		t.Fatalf("CreateThread: %v", err)
 	}
 
-	if err := store.DeleteProviderConfig(ctx, config.ID); !errors.Is(err, provider.ErrConfigInUse) {
-		t.Fatalf("DeleteProviderConfig in use = %v, want ErrConfigInUse", err)
-	}
-	if _, err := store.GetProviderConfig(ctx, config.ID); err != nil {
-		t.Fatalf("provider was deleted while in use: %v", err)
-	}
-
-	if err := store.DeleteThread(ctx, thread.ID); err != nil {
-		t.Fatalf("DeleteThread: %v", err)
-	}
 	if err := store.DeleteProviderConfig(ctx, config.ID); err != nil {
-		t.Fatalf("DeleteProviderConfig after thread removal: %v", err)
+		t.Fatalf("DeleteProviderConfig in use: %v", err)
+	}
+	if _, err := store.GetProviderConfig(ctx, config.ID); !errors.Is(err, provider.ErrConfigNotFound) {
+		t.Fatalf("GetProviderConfig after delete = %v, want ErrConfigNotFound", err)
+	}
+	if _, err := store.GetThread(ctx, thread.ID); err != nil {
+		t.Fatalf("historical thread should remain readable after provider delete: %v", err)
 	}
 }
 

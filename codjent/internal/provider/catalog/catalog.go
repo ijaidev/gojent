@@ -354,9 +354,9 @@ func applyConfigInput(config *provider.Config, input provider.ConfigInput) {
 	}
 }
 
-// Delete removes a provider configuration. Configurations referenced by a
-// thread are kept so existing transcripts stay usable. The store enforces the
-// reference check atomically with the delete.
+// Delete removes a provider configuration. Historical threads referencing the
+// removed provider stay readable in the store and can be switched to another
+// configured model if resumed.
 func (c *Catalog) Delete(ctx context.Context, id string) error {
 	id = strings.TrimSpace(id)
 	if id == "" {
@@ -405,9 +405,8 @@ func (c *Catalog) SetDisabled(ctx context.Context, id string, disabled bool) (pr
 	return config.Public(), nil
 }
 
-// InUse reports whether any persisted thread is pinned to a provider
-// configuration. Such a configuration must not be disabled: its existing
-// threads would no longer be able to start runs.
+// InUse reports whether any persisted thread references a provider
+// configuration, so the UI can warn before deleting or disabling it.
 func (c *Catalog) InUse(ctx context.Context, id string) (bool, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {

@@ -340,20 +340,30 @@ func TestInUseProviderBlocksDeleteAndDisable(t *testing.T) {
 	}
 	model.reloadConfigs()
 
-	// Cursor is on Pinned Provider: both disable and delete are blocked.
+	// Cursor is on Pinned Provider: disable succeeds with warning notice, and
+	// delete prompts with an existing-threads warning before removing it.
 	pressRunes(model, "t")
-	if model.notice.kind != noticeErr || !strings.Contains(model.notice.text, "existing threads") {
-		t.Fatalf("expected in-use disable block, got %+v", model.notice)
+	if model.notice.kind != noticeOK || !strings.Contains(model.notice.text, "existing threads") {
+		t.Fatalf("expected in-use disable warning notice, got %+v", model.notice)
+	}
+	if !model.Configs()[0].Disabled {
+		t.Fatal("expected referenced provider to be disabled")
 	}
 	pressRunes(model, "d")
-	if model.confirmDelete || model.notice.kind != noticeErr {
-		t.Fatalf("expected in-use delete block, confirm=%v notice=%+v", model.confirmDelete, model.notice)
+	if !model.confirmDelete || model.deleteTarget.ID != inUseCfg.ID {
+		t.Fatalf("expected delete confirmation for %s, confirm=%v", inUseCfg.ID, model.confirmDelete)
+	}
+	if !strings.Contains(model.View(), "referenced by existing threads") {
+		t.Fatalf("expected existing-threads warning in delete prompt:\n%s", model.View())
+	}
+	pressRunes(model, "y")
+	if len(model.Configs()) != 1 || model.Configs()[0].ID != unusedCfg.ID {
+		t.Fatalf("remaining configs = %+v, want only unused provider", model.Configs())
 	}
 
-	// Move to Unused Provider: toggle disable works, then delete works with confirmation.
-	pressSpecial(model, tea.KeyDown)
+	// Remaining unused provider can also be disabled and deleted.
 	pressRunes(model, "t")
-	if !model.Configs()[1].Disabled {
+	if !model.Configs()[0].Disabled {
 		t.Fatal("expected unused provider to be disabled")
 	}
 	pressRunes(model, "d")
@@ -361,13 +371,8 @@ func TestInUseProviderBlocksDeleteAndDisable(t *testing.T) {
 		t.Fatalf("expected delete confirmation for %s", unusedCfg.ID)
 	}
 	pressRunes(model, "y")
-	if len(model.Configs()) != 1 || model.Configs()[0].ID != inUseCfg.ID {
-		t.Fatalf("remaining configs = %+v, want only pinned provider", model.Configs())
-	}
-
-	// Verify atomic SQLite enforcement even when the TUI's cached inUse map is stale.
-	if _, err := cat.SetDisabled(context.Background(), inUseCfg.ID, true); !errors.Is(err, provider.ErrConfigInUse) {
-		t.Fatalf("SetDisabled on referenced provider = %v, want ErrConfigInUse", err)
+	if len(model.Configs()) != 0 {
+		t.Fatalf("remaining configs = %+v, want empty", model.Configs())
 	}
 }
 
