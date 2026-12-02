@@ -511,6 +511,81 @@ func (s *Store) AppendMessages(ctx context.Context, messages ...*app.Message) er
 		return fmt.Errorf("sqlite: find thread: %w", err)
 	}
 
+	if err := insertMessages(ctx, tx, threadID, messages); err != nil {
+		return err
+	}
+
+	result, err := tx.ExecContext(ctx, `UPDATE threads SET updated_at = ? WHERE id = ?`, formatTime(time.Now().UTC()), threadID)
+	if err != nil {
+		return fmt.Errorf("sqlite: touch thread: %w", err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("sqlite: touch thread: %w", err)
+	}
+	if affected == 0 {
+		return app.ErrThreadNotFound
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("sqlite: commit append: %w", err)
+	}
+	return nil
+}
+
+// ReplaceMessages implements app.Store. Deleting and inserting in one
+// transaction means a crash or validation error never leaves a half-compacted
+// transcript.
+func (s *Store) ReplaceMessages(ctx context.Context, threadID string, messages ...*app.Message) error {
+	if threadID == "" {
+		return fmt.Errorf("%w: thread ID is required", app.ErrInvalidInput)
+	}
+	if len(messages) == 0 {
+		return fmt.Errorf("%w: replacement messages are required", app.ErrInvalidInput)
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("sqlite: begin replace: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var exists int
+	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM threads WHERE id = ?`, threadID).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return app.ErrThreadNotFound
+		}
+		return fmt.Errorf("sqlite: find thread: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE thread_id = ?`, threadID); err != nil {
+		return fmt.Errorf("sqlite: clear messages: %w", err)
+	}
+	if err := insertMessages(ctx, tx, threadID, messages); err != nil {
+		return err
+	}
+
+	result, err := tx.ExecContext(ctx, `UPDATE threads SET updated_at = ? WHERE id = ?`, formatTime(time.Now().UTC()), threadID)
+	if err != nil {
+		return fmt.Errorf("sqlite: touch thread: %w", err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("sqlite: touch thread: %w", err)
+	}
+	if affected == 0 {
+		return app.ErrThreadNotFound
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("sqlite: commit replace: %w", err)
+	}
+	return nil
+}
+
+// insertMessages validates and inserts one thread's messages inside an open
+// transaction.
+func insertMessages(ctx context.Context, tx *sql.Tx, threadID string, messages []*app.Message) error {
 	for _, message := range messages {
 		if message == nil || message.ID == "" {
 			return fmt.Errorf("%w: message and message ID are required", app.ErrInvalidInput)
@@ -538,22 +613,6 @@ func (s *Store) AppendMessages(ctx context.Context, messages ...*app.Message) er
 		); err != nil {
 			return fmt.Errorf("sqlite: append message: %w", err)
 		}
-	}
-
-	result, err := tx.ExecContext(ctx, `UPDATE threads SET updated_at = ? WHERE id = ?`, formatTime(time.Now().UTC()), threadID)
-	if err != nil {
-		return fmt.Errorf("sqlite: touch thread: %w", err)
-	}
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("sqlite: touch thread: %w", err)
-	}
-	if affected == 0 {
-		return app.ErrThreadNotFound
-	}
-
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("sqlite: commit append: %w", err)
 	}
 	return nil
 }

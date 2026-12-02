@@ -1409,6 +1409,31 @@ func (s *fakeStore) AppendMessages(_ context.Context, messages ...*Message) erro
 	return nil
 }
 
+func (s *fakeStore) ReplaceMessages(_ context.Context, threadID string, messages ...*Message) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	thread, ok := s.threads[threadID]
+	if !ok {
+		return ErrThreadNotFound
+	}
+	if len(messages) == 0 {
+		return fmt.Errorf("%w: replacement messages are required", ErrInvalidInput)
+	}
+	replacement := make([]*Message, 0, len(messages))
+	for _, message := range messages {
+		if message == nil || message.ID == "" || message.ThreadID != threadID {
+			return fmt.Errorf("%w: invalid replacement message", ErrInvalidInput)
+		}
+		if err := message.Payload.Validate(); err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidInput, err)
+		}
+		replacement = append(replacement, cloneMessage(message))
+	}
+	s.messages[threadID] = replacement
+	thread.UpdatedAt = time.Now().UTC()
+	return nil
+}
+
 func (s *fakeStore) ListMessages(_ context.Context, threadID string) ([]*Message, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

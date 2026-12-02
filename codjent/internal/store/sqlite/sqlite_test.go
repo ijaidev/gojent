@@ -190,6 +190,73 @@ func TestMessageLifecycle(t *testing.T) {
 	}
 }
 
+func TestReplaceMessagesAtomic(t *testing.T) {
+	store, _ := newTestStore(t)
+	ctx := context.Background()
+	thread := testThread()
+	if err := store.CreateThread(ctx, thread); err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+
+	old := &app.Message{
+		ID:        "msg_old",
+		ThreadID:  thread.ID,
+		Payload:   llm.UserMessage("old context"),
+		CreatedAt: time.Now().UTC(),
+	}
+	if err := store.AppendMessages(ctx, old); err != nil {
+		t.Fatalf("AppendMessages: %v", err)
+	}
+
+	summary := &app.Message{
+		ID:        "msg_summary",
+		ThreadID:  thread.ID,
+		Payload:   llm.UserMessage("compacted summary"),
+		CreatedAt: time.Now().UTC().Add(time.Second),
+	}
+	if err := store.ReplaceMessages(ctx, thread.ID, summary); err != nil {
+		t.Fatalf("ReplaceMessages: %v", err)
+	}
+	messages, err := store.ListMessages(ctx, thread.ID)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	if len(messages) != 1 || messages[0].ID != summary.ID || messages[0].Text() != "compacted summary" {
+		t.Fatalf("messages after replace = %+v", messages)
+	}
+
+	// An invalid replacement rolls back the delete, leaving the summary.
+	invalid := &app.Message{
+		ID:       "msg_invalid",
+		ThreadID: thread.ID,
+		Payload:  llm.Message{Role: llm.RoleUser},
+	}
+	if err := store.ReplaceMessages(ctx, thread.ID, invalid); !errors.Is(err, app.ErrInvalidInput) {
+		t.Fatalf("invalid ReplaceMessages error = %v", err)
+	}
+	messages, err = store.ListMessages(ctx, thread.ID)
+	if err != nil {
+		t.Fatalf("ListMessages after rollback: %v", err)
+	}
+	if len(messages) != 1 || messages[0].ID != summary.ID {
+		t.Fatalf("messages after rolled-back replace = %+v", messages)
+	}
+
+	if err := store.ReplaceMessages(ctx, thread.ID); !errors.Is(err, app.ErrInvalidInput) {
+		t.Fatalf("empty ReplaceMessages error = %v", err)
+	}
+	if err := store.ReplaceMessages(ctx, "missing", summary); !errors.Is(err, app.ErrThreadNotFound) {
+		t.Fatalf("missing ReplaceMessages error = %v", err)
+	}
+	updated, err := store.GetThread(ctx, thread.ID)
+	if err != nil {
+		t.Fatalf("GetThread: %v", err)
+	}
+	if !updated.UpdatedAt.After(thread.UpdatedAt) {
+		t.Fatalf("UpdatedAt = %v, want after %v", updated.UpdatedAt, thread.UpdatedAt)
+	}
+}
+
 func TestMessageReplayStateRoundTrip(t *testing.T) {
 	store, _ := newTestStore(t)
 	ctx := context.Background()
