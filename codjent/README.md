@@ -13,17 +13,19 @@ models.
 - Interactive Bubble Tea terminal UI (`codjent`) for provider and model
   management:
   - Embedded preset and model catalog generated from `models.dev` and OpenRouter
-    with algorithmically pre-selected default coding models (OpenAI Responses,
-    OpenAI Chat Completions, Anthropic, Google Gemini, OpenRouter, DeepSeek,
-    Groq, xAI, Mistral, Ollama, and LM Studio).
+    with version-aware canonical model preselection and per-model reasoning
+    levels (OpenAI Responses, OpenAI Chat Completions, Anthropic, Google Gemini,
+    OpenRouter, OpenCode, OpenCode Go, DeepSeek, Groq, xAI, Mistral, Ollama, and
+    LM Studio).
   - On-demand cached catalog refresh (`r`) with safe fallback to the previous
     valid cache or embedded snapshot.
   - Live `/models` discovery (`Ctrl+F`) for custom or local endpoints with
     manual model ID entry (`Ctrl+A`).
-  - Searchable multi-select model picker, default model selection, masked
-    write-only API keys, static and dynamic (`{{session.id}}`,
-    `{{session.resource_id}}`) custom headers, enable/disable toggles, and
-    in-use delete protection.
+  - Searchable multi-select model picker (`Ctrl+T` select/clear all), default
+    model selection, readable slugified provider IDs, masked write-only API keys
+    and secret headers, static and dynamic (`{{session.id}}`,
+    `{{session.resource_id}}`) custom headers (prebuilt for OpenCode presets),
+    and enable/disable/delete controls with historical-thread warnings.
 - ACP v2 stdio server (`codjent acp`) with live cross-process SQLite catalog
   synchronization so provider edits made in the TUI appear immediately on
   subsequent ACP sessions without restarting.

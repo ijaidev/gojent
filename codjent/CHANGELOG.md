@@ -11,9 +11,14 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 ### Added
 
-- Embedded provider preset and model catalog (`internal/provider/presets`) generated from `models.dev` and OpenRouter with algorithmically selected default coding models, on-demand cached refresh, and live model discovery for custom or local endpoints.
-- Interactive Bubble Tea terminal UI (`codjent`) dedicated to provider and model management (presets, custom providers, masked write-only API keys, searchable multi-select models, custom model IDs, static/dynamic headers, enable/disable, in-use delete protection, catalog refresh, and live discovery).
+- Embedded provider preset and model catalog (`internal/provider/presets`, `CatalogVersion = 2`) generated from `models.dev` and OpenRouter—including OpenCode and OpenCode Go presets with prebuilt session/client/user-agent headers—with version-aware canonical model ranking, per-model reasoning levels (`reasoning_options` / `reasoning.supported_efforts`), on-demand cached refresh, and paginated live model discovery for custom or local endpoints.
+- Interactive Bubble Tea terminal UI (`codjent`) dedicated to provider and model management: presets, custom providers, masked write-only API keys and persisted secret headers, searchable multi-select model picker with `Ctrl+T` select/clear all, custom model IDs (`Ctrl+A`), static/dynamic headers, enable/disable toggles, in-use delete warnings, catalog refresh (`r`), and live discovery (`Ctrl+F`).
+- Persisted per-model reasoning levels (`provider_models.reasoning_levels`) and dynamic per-model ACP `thought_level` `configOptions` (automatically resetting to `default` when switching to a model that does not support the previous level), plus readable slugified provider IDs (`opencode`, `opencode-go`, `openai-responses`, with numeric suffixes on collision).
 - Cross-process SQLite catalog synchronization so running `codjent acp` sessions reflect provider and model changes saved from the TUI without restarting.
+
+### Changed
+
+- Allow deleting and disabling providers referenced by historical threads (showing a warning confirmation in the TUI) while keeping historical thread transcripts readable in SQLite.
 
 ### Removed
 
