@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 
 	"github.com/ijaidev/gojent/core/llm"
@@ -285,10 +286,11 @@ func convertFilePartToFunctionResponse(part *llm.FilePart) (*genai.FunctionRespo
 func toolResponseMap(result llm.ToolResult) (map[string]any, error) {
 	response := make(map[string]any)
 	if len(result.Structured) > 0 {
-		var structured any
-		if err := json.Unmarshal(result.Structured, &structured); err != nil {
+		structured, err := decodeJSONValue(result.Structured)
+		if err != nil {
 			return nil, fmt.Errorf("google: decode structured tool result: %w", err)
 		}
+		structured = normalizeResponseNumbers(structured)
 		if object, ok := structured.(map[string]any); ok {
 			for key, value := range object {
 				response[key] = value
@@ -377,4 +379,36 @@ func decodeJSONValue(raw []byte) (any, error) {
 		return nil, err
 	}
 	return value, nil
+}
+
+// normalizeResponseNumbers converts exact JSON numbers to float64 for callers
+// expecting standard encoding/json types, while preserving json.Number for
+// values such as >2^53 integers that would lose precision as float64.
+func normalizeResponseNumbers(value any) any {
+	switch typed := value.(type) {
+	case json.Number:
+		if i, err := typed.Int64(); err == nil {
+			f := float64(i)
+			if int64(f) == i && strconv.FormatInt(i, 10) == typed.String() {
+				return f
+			}
+			return typed
+		}
+		if f, err := typed.Float64(); err == nil && strconv.FormatFloat(f, 'g', -1, 64) == typed.String() {
+			return f
+		}
+		return typed
+	case map[string]any:
+		for key, item := range typed {
+			typed[key] = normalizeResponseNumbers(item)
+		}
+		return typed
+	case []any:
+		for i, item := range typed {
+			typed[i] = normalizeResponseNumbers(item)
+		}
+		return typed
+	default:
+		return value
+	}
 }

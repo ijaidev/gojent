@@ -184,7 +184,9 @@ func newHarnessForService(t *testing.T, service *app.Service, options ...Option)
 	}()
 
 	t.Cleanup(func() {
-		_ = h.stop()
+		if err := h.stop(); err != nil {
+			t.Errorf("harness.stop: %v", err)
+		}
 		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer closeCancel()
 		if err := service.Close(closeCtx); err != nil {

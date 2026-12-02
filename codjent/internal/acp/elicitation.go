@@ -1,9 +1,12 @@
 package acp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/ijaidev/gojent/core/tool"
@@ -66,11 +69,8 @@ func newAskUserTool(s *Server, sess *session) (tool.Tool, error) {
 				}
 				return askUserResult{Action: elicitationCancel, Error: "the client could not answer the question"}, nil //nolint:nilerr // declined questions are reported to the model
 			}
-			var response struct {
-				Action  string         `json:"action"`
-				Content map[string]any `json:"content"`
-			}
-			if err := json.Unmarshal(result, &response); err != nil {
+			response, err := decodeElicitationResponse(result)
+			if err != nil {
 				return askUserResult{Action: elicitationCancel, Error: "the client returned an invalid answer"}, nil //nolint:nilerr // a malformed answer is a tool result, not a run failure
 			}
 			switch response.Action {
@@ -194,11 +194,8 @@ func (s *Server) mcpElicitationHandler(sessionID string) mcp.ElicitationHandler 
 			}
 			return mcp.ElicitationResponse{Action: mcp.ElicitationDecline}, nil //nolint:nilerr // an unanswered request declines the MCP input
 		}
-		var response struct {
-			Action  string         `json:"action"`
-			Content map[string]any `json:"content"`
-		}
-		if err := json.Unmarshal(result, &response); err != nil {
+		response, err := decodeElicitationResponse(result)
+		if err != nil {
 			return mcp.ElicitationResponse{Action: mcp.ElicitationDecline}, nil //nolint:nilerr // a malformed answer declines the MCP input
 		}
 		switch response.Action {
@@ -214,6 +211,28 @@ func (s *Server) mcpElicitationHandler(sessionID string) mcp.ElicitationHandler 
 			return mcp.ElicitationResponse{Action: mcp.ElicitationCancel}, nil
 		}
 	}
+}
+
+type elicitationResponse struct {
+	Action  string         `json:"action"`
+	Content map[string]any `json:"content"`
+}
+
+// decodeElicitationResponse parses a client elicitation result while keeping
+// exact JSON numeric representations (via json.Number) and rejecting trailing
+// tokens.
+func decodeElicitationResponse(raw json.RawMessage) (elicitationResponse, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var response elicitationResponse
+	if err := dec.Decode(&response); err != nil {
+		return elicitationResponse{}, err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return elicitationResponse{}, errors.New("trailing data in elicitation response")
+	}
+	return response, nil
 }
 
 // setClientCapabilities records the capabilities that gate optional ACP

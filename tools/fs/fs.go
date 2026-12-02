@@ -197,8 +197,14 @@ func evalSymlinksAllowMissing(path string) (string, error) {
 		info, err := os.Lstat(next)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
-				// Nothing below a missing component can exist, so re-attach the
-				// rest without further probing.
+				// Nothing below a missing component can exist. A subsequent ".."
+				// cannot traverse back out of a nonexistent directory on POSIX
+				// and must not collapse the missing component via filepath.Join.
+				for _, part := range remaining {
+					if part == ".." {
+						return "", fmt.Errorf("%w: %q", fs.ErrNotExist, path)
+					}
+				}
 				return filepath.Join(append([]string{next}, remaining...)...), nil
 			}
 			return "", err
@@ -458,17 +464,21 @@ func NewListFilesTool(cfg ...Config) (tool.Tool, error) {
 
 			var entries []FileEntry
 			if in.Recursive {
-				err = filepath.WalkDir(target, func(p string, d fs.DirEntry, walkErr error) error {
+				walkTarget := target
+				if resolved, resolveErr := filepath.EvalSymlinks(target); resolveErr == nil {
+					walkTarget = resolved
+				}
+				err = filepath.WalkDir(walkTarget, func(p string, d fs.DirEntry, walkErr error) error {
 					if walkErr != nil {
 						return walkErr
 					}
-					if p == target {
+					if p == walkTarget {
 						return nil
 					}
 					if len(entries) >= maxFiles {
 						return fs.SkipAll
 					}
-					rel, relErr := filepath.Rel(target, p)
+					rel, relErr := filepath.Rel(walkTarget, p)
 					if relErr != nil {
 						rel = p
 					}

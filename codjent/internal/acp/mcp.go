@@ -104,6 +104,10 @@ func stdioServerConfig(index int, name string, params mcpServerParams) (mcp.Serv
 			return mcp.ServerConfig{}, invalidParams(
 				"mcpServers[%d].env[%d]: name is required", index, envIndex)
 		}
+		if strings.Contains(envName, "=") {
+			return mcp.ServerConfig{}, invalidParams(
+				"mcpServers[%d].env[%d]: name must not contain '='", index, envIndex)
+		}
 		if _, duplicate := envNames[envName]; duplicate {
 			return mcp.ServerConfig{}, invalidParams(
 				"mcpServers[%d].env[%d]: duplicate name %q", index, envIndex, envName)
@@ -164,6 +168,7 @@ type sessionMCP struct {
 	mu           sync.RWMutex
 	tools        []tool.Tool
 	readOnly     map[string]bool
+	origins      map[string]mcpIdentity
 	instructions []string
 }
 
@@ -188,6 +193,7 @@ func connectSessionMCP(ctx context.Context, configs []mcp.ServerConfig, elicitat
 	session := &sessionMCP{
 		client:   client,
 		readOnly: make(map[string]bool),
+		origins:  make(map[string]mcpIdentity),
 	}
 	if tools, toolsErr := client.Tools(); toolsErr != nil {
 		// Keep the client and its instructions available; a catalog collision
@@ -198,6 +204,9 @@ func connectSessionMCP(ctx context.Context, configs []mcp.ServerConfig, elicitat
 		for _, candidate := range tools {
 			spec := candidate.Spec()
 			session.readOnly[spec.Name] = spec.Annotations.ReadOnly
+			if serverName, rawName, ok := client.ToolOrigin(spec.Name); ok {
+				session.origins[spec.Name] = mcpIdentity{server: serverName, tool: rawName}
+			}
 		}
 	}
 	for _, instructions := range client.Instructions() {
@@ -238,7 +247,16 @@ func (m *sessionMCP) instructionList() []string {
 }
 
 func (m *sessionMCP) toolOrigin(name string) (serverName, rawName string, ok bool) {
-	if m == nil || m.client == nil {
+	if m == nil {
+		return "", "", false
+	}
+	m.mu.RLock()
+	origin, found := m.origins[name]
+	m.mu.RUnlock()
+	if found {
+		return origin.server, origin.tool, true
+	}
+	if m.client == nil {
 		return "", "", false
 	}
 	return m.client.ToolOrigin(name)

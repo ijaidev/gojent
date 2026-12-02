@@ -372,8 +372,7 @@ func (sess *session) readContainedText(path string) (string, bool) {
 // locationPath turns a tool path argument into an absolute path inside the
 // session roots, or reports that it escapes them.
 func (sess *session) locationPath(path string) (string, bool) {
-	path = strings.TrimSpace(path)
-	if path == "" {
+	if path == "" || strings.TrimSpace(path) == "" {
 		return "", false
 	}
 	if !filepath.IsAbs(path) {

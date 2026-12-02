@@ -216,7 +216,20 @@ const reasoningDefaultValue = "default"
 // and session/set_config_option always return the whole list.
 func (s *Server) configOptions(thread *app.Thread) []configOption {
 	modelOptions := make([]configOptionValue, 0)
+	defaultModelValue := ""
 	for _, providerInfo := range s.service.Providers() {
+		if defaultModelValue == "" && len(providerInfo.Models) > 0 {
+			selected := providerInfo.Models[0].ID
+			if providerInfo.DefaultModel != "" {
+				for _, model := range providerInfo.Models {
+					if model.ID == providerInfo.DefaultModel {
+						selected = model.ID
+						break
+					}
+				}
+			}
+			defaultModelValue = providerInfo.ID + "/" + selected
+		}
 		for _, model := range providerInfo.Models {
 			modelOptions = append(modelOptions, configOptionValue{
 				Value:       providerInfo.ID + "/" + model.ID,
@@ -245,7 +258,7 @@ func (s *Server) configOptions(thread *app.Thread) []configOption {
 		if thread.Provider != "" && thread.Model != "" {
 			modelValue = thread.Provider + "/" + thread.Model
 		} else {
-			modelValue = modelOptions[0].Value
+			modelValue = defaultModelValue
 		}
 		options = append(options, configOption{
 			ConfigID:     "model",

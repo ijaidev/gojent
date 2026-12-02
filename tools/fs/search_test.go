@@ -570,3 +570,67 @@ func TestFSTools_UnreadableRootStillSearches(t *testing.T) {
 		t.Errorf("accessible-root matches = %v, want [extra.txt]", matches.Matches)
 	}
 }
+
+func TestFSTools_ReviewRegressions(t *testing.T) {
+	t.Run("dangling symlink with missing parent traversal is rejected", func(t *testing.T) {
+		root := t.TempDir()
+		outside := t.TempDir()
+		writeTestFile(t, filepath.Join(outside, "secret.txt"), "top-secret")
+		if err := os.Symlink(outside, filepath.Join(root, "escape")); err != nil {
+			t.Fatalf("symlink escape: %v", err)
+		}
+		if err := os.Symlink("missing/../escape/secret.txt", filepath.Join(root, "trick")); err != nil {
+			t.Fatalf("symlink trick: %v", err)
+		}
+
+		grepTool := newGrepTool(t, fs.Config{BaseDir: root})
+		raw, _ := json.Marshal(fs.GrepFilesInput{Query: "top-secret", Path: "trick"})
+		if _, err := grepTool.Execute(context.Background(), tool.Call{ID: "1", Name: "grep_files", Arguments: raw}); err == nil {
+			t.Fatal("expected error resolving dangling missing/../escape symlink")
+		}
+	})
+
+	t.Run("recursive list_files follows approved symlink to additional root", func(t *testing.T) {
+		base := t.TempDir()
+		extra := t.TempDir()
+		writeTestFile(t, filepath.Join(extra, "sub", "item.txt"), "hello")
+		if err := os.Symlink(extra, filepath.Join(base, "extra-link")); err != nil {
+			t.Fatalf("symlink extra: %v", err)
+		}
+
+		listTool, err := fs.NewListFilesTool(fs.Config{BaseDir: base, AdditionalDirs: []string{extra}})
+		if err != nil {
+			t.Fatalf("NewListFilesTool: %v", err)
+		}
+		raw, _ := json.Marshal(fs.ListFilesInput{Path: "extra-link", Recursive: true})
+		result, err := listTool.Execute(context.Background(), tool.Call{ID: "2", Name: "list_files", Arguments: raw})
+		if err != nil {
+			t.Fatalf("list_files recursive: %v", err)
+		}
+		out := result.Data.(fs.ListFilesOutput)
+		if out.Total == 0 {
+			t.Fatalf("recursive list_files via approved symlink returned 0 entries")
+		}
+	})
+
+	t.Run("descending unicode glob range is rejected", func(t *testing.T) {
+		root := t.TempDir()
+		globTool := newGlobTool(t, fs.Config{BaseDir: root})
+		raw, _ := json.Marshal(fs.GlobFilesInput{Pattern: "[ê-é].txt"})
+		if _, err := globTool.Execute(context.Background(), tool.Call{ID: "3", Name: "glob_files", Arguments: raw}); !errors.Is(err, tool.ErrInvalidInput) {
+			t.Fatalf("err = %v, want tool.ErrInvalidInput", err)
+		}
+	})
+
+	t.Run("grep explicit file honors pre-canceled context", func(t *testing.T) {
+		root := t.TempDir()
+		writeTestFile(t, filepath.Join(root, "empty.txt"), "")
+		grepTool := newGrepTool(t, fs.Config{BaseDir: root})
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		raw, _ := json.Marshal(fs.GrepFilesInput{Query: "x", Path: "empty.txt"})
+		if _, err := grepTool.Execute(ctx, tool.Call{ID: "4", Name: "grep_files", Arguments: raw}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+	})
+}

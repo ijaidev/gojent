@@ -37,7 +37,11 @@ func TestToolOriginReturnsExactServerAndToolNames(t *testing.T) {
 			addTextTool(server, test.tool, "Test tool.", echoHandler)
 
 			client := newClient(inMemoryDial(map[string]*sdk.Server{test.server: server}))
-			t.Cleanup(func() { _ = client.Close() })
+			t.Cleanup(func() {
+				if err := client.Close(); err != nil {
+					t.Errorf("client.Close: %v", err)
+				}
+			})
 			connectServer(t, client, test.server)
 
 			tools, err := client.Tools()
@@ -229,7 +233,11 @@ func TestToolOriginSafeDuringCatalogRefresh(t *testing.T) {
 		inMemoryDial(map[string]*sdk.Server{"test": server}),
 		WithCatalogChangeHandler(func(change CatalogChange) { changes <- change }),
 	)
-	t.Cleanup(func() { _ = client.Close() })
+	t.Cleanup(func() {
+		if err := client.Close(); err != nil {
+			t.Errorf("client.Close: %v", err)
+		}
+	})
 	connectServer(t, client, "test")
 
 	var readers sync.WaitGroup
@@ -241,7 +249,9 @@ func TestToolOriginSafeDuringCatalogRefresh(t *testing.T) {
 			<-start
 			for range 100 {
 				client.ToolOrigin("test_echo")
-				_, _ = client.Tools()
+				if _, err := client.Tools(); err != nil {
+					t.Errorf("client.Tools: %v", err)
+				}
 			}
 		}()
 	}

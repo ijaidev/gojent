@@ -320,6 +320,9 @@ func (c *Catalog) SetDisabled(ctx context.Context, id string, disabled bool) (pr
 		return provider.Config{}, err
 	}
 	if config.Disabled == disabled {
+		if err := c.reloadLocked(ctx); err != nil {
+			return provider.Config{}, err
+		}
 		return config.Public(), nil
 	}
 	config.Disabled = disabled
@@ -381,7 +384,7 @@ func (c *Catalog) resolve(providerID, modelID string) (provider.Config, string, 
 	}
 	if providerID == "" {
 		for index := range c.configs {
-			if len(c.configs[index].Models) > 0 {
+			if !c.configs[index].Disabled && len(c.configs[index].Models) > 0 {
 				providerID = c.configs[index].ID
 				break
 			}
@@ -398,6 +401,9 @@ func (c *Catalog) resolve(providerID, modelID string) (provider.Config, string, 
 		return provider.Config{}, "", fmt.Errorf("%w: %s", provider.ErrUnknownProvider, providerID)
 	}
 	config := c.configs[index]
+	if config.Disabled {
+		return provider.Config{}, "", fmt.Errorf("%w: %s", provider.ErrUnknownProvider, providerID)
+	}
 	if modelID == "" {
 		modelID = config.DefaultModel
 	}

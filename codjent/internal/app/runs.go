@@ -630,10 +630,10 @@ func (s *streamedText) delta(step, index int, text string, replace bool) string 
 	}
 	key := streamKey{step: step, index: index}
 	previous := s.parts[key]
-	if text == previous {
-		return ""
-	}
 	if replace {
+		if text == previous {
+			return ""
+		}
 		s.parts[key] = text
 		if strings.HasPrefix(text, previous) {
 			return text[len(previous):]
@@ -641,6 +641,9 @@ func (s *streamedText) delta(step, index int, text string, replace bool) string 
 		// A shorter, unrelated snapshot cannot be expressed as an append. Send
 		// it whole; providers only replace with longer cumulative snapshots.
 		return text
+	}
+	if text == "" {
+		return ""
 	}
 	s.parts[key] = previous + text
 	return text

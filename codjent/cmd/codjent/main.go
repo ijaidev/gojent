@@ -116,12 +116,10 @@ func newService(ctx context.Context, cfg config.Config) (*app.Service, *catalog.
 
 	providerCatalog, err := catalog.New(ctx, store)
 	if err != nil {
-		_ = store.Close()
-		return nil, nil, err
+		return nil, nil, errors.Join(fmt.Errorf("load provider catalog: %w", err), store.Close())
 	}
 	if err := seedGoogleProvider(ctx, providerCatalog, store, cfg); err != nil {
-		_ = store.Close()
-		return nil, nil, err
+		return nil, nil, errors.Join(fmt.Errorf("seed provider catalog: %w", err), store.Close())
 	}
 
 	service, err := app.New(app.Config{
@@ -134,8 +132,7 @@ func newService(ctx context.Context, cfg config.Config) (*app.Service, *catalog.
 		MaxSteps:          cfg.MaxSteps,
 	})
 	if err != nil {
-		_ = store.Close()
-		return nil, nil, err
+		return nil, nil, errors.Join(fmt.Errorf("create service: %w", err), store.Close())
 	}
 	return service, providerCatalog, nil
 }

@@ -134,7 +134,10 @@ func (c *Compaction) Run(progress func(string)) (result *CompactionResult, err e
 		return nil, fmt.Errorf("create model: %w", err)
 	}
 
-	request := compactionRequest(c.history, c.instructions, model.Info())
+	request, err := compactionRequest(c.history, c.instructions, model.Info())
+	if err != nil {
+		return nil, err
+	}
 	if err := request.Validate(); err != nil {
 		return nil, fmt.Errorf("compaction request: %w", err)
 	}
@@ -183,15 +186,15 @@ func (c *Compaction) Release() {
 }
 
 // streamCompactionSummary consumes a model stream and returns its text.
-func streamCompactionSummary(ctx context.Context, model llm.Model, request *llm.Request, progress func(string)) (string, error) {
+func streamCompactionSummary(ctx context.Context, model llm.Model, request *llm.Request, progress func(string)) (summary string, err error) {
 	streamer, ok := model.(llm.Streamer)
 	if !ok {
 		response, err := model.Generate(ctx, request)
 		if err != nil {
 			return "", err
 		}
-		if response == nil {
-			return "", errors.New("compaction: model returned no response")
+		if err := validateCompactionResponse(response); err != nil {
+			return "", err
 		}
 		summary := response.Message.Text()
 		if summary != "" && progress != nil {
@@ -204,27 +207,41 @@ func streamCompactionSummary(ctx context.Context, model llm.Model, request *llm.
 	if err != nil {
 		return "", err
 	}
-	defer func() { _ = stream.Close() }()
+	defer func() {
+		if closeErr := stream.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("close compaction stream: %w", closeErr)
+		}
+	}()
 
 	assembler := llm.NewAssembler(llm.RoleAssistant)
 	var emitted streamedText
 	for {
-		event, err := stream.Recv()
-		if errors.Is(err, io.EOF) {
+		event, recvErr := stream.Recv()
+		if errors.Is(recvErr, io.EOF) {
 			break
 		}
-		if err != nil {
-			return "", err
+		if recvErr != nil {
+			return "", recvErr
 		}
-		if err := assembler.Apply(event); err != nil {
-			return "", fmt.Errorf("compaction stream: %w", err)
+		if applyErr := assembler.Apply(event); applyErr != nil {
+			return "", fmt.Errorf("compaction stream: %w", applyErr)
 		}
-		delta, ok := event.(llm.PartDelta)
-		if !ok || delta.Kind != llm.PartTypeText {
-			continue
-		}
-		if chunk := emitted.delta(0, delta.Index, delta.Text, delta.Replace); chunk != "" && progress != nil {
-			progress(chunk)
+		switch ev := event.(type) {
+		case llm.PartStart:
+			textPart, ok := ev.Part.(*llm.TextPart)
+			if !ok || textPart.Text == "" {
+				continue
+			}
+			if chunk := emitted.delta(0, ev.Index, textPart.Text, true); chunk != "" && progress != nil {
+				progress(chunk)
+			}
+		case llm.PartDelta:
+			if ev.Kind != llm.PartTypeText {
+				continue
+			}
+			if chunk := emitted.delta(0, ev.Index, ev.Text, ev.Replace); chunk != "" && progress != nil {
+				progress(chunk)
+			}
 		}
 	}
 
@@ -232,13 +249,37 @@ func streamCompactionSummary(ctx context.Context, model llm.Model, request *llm.
 	if err != nil {
 		return "", fmt.Errorf("compaction stream: %w", err)
 	}
+	if err := validateCompactionResponse(response); err != nil {
+		return "", err
+	}
 	return response.Message.Text(), nil
+}
+
+func validateCompactionResponse(response *llm.Response) error {
+	if response == nil {
+		return errors.New("compaction: model returned no response")
+	}
+	switch response.Message.Status {
+	case "", llm.MessageStatusCompleted:
+	default:
+		return fmt.Errorf("compaction: incomplete model response (%s)", response.Message.Status)
+	}
+	switch response.FinishReason {
+	case "", llm.FinishReasonStop:
+	default:
+		return fmt.Errorf("compaction: model stopped before finishing (%s)", response.FinishReason)
+	}
+	return nil
 }
 
 // compactionRequest builds a single-user-message summarization request. The
 // transcript is flattened text so provider replay never sees stale tool calls
 // or results.
-func compactionRequest(history []*Message, instructions string, info llm.Info) *llm.Request {
+func compactionRequest(history []*Message, instructions string, info llm.Info) (*llm.Request, error) {
+	limit := compactionTranscriptLimit(info, len(instructions))
+	if limit <= 0 {
+		return nil, fmt.Errorf("%w: compaction instructions leave no room for conversation transcript", ErrInvalidInput)
+	}
 	var prompt strings.Builder
 	prompt.WriteString(compactionInstructions)
 	if instructions != "" {
@@ -246,8 +287,8 @@ func compactionRequest(history []*Message, instructions string, info llm.Info) *
 		prompt.WriteString(instructions)
 	}
 	prompt.WriteString("\n\nConversation transcript:\n\n")
-	prompt.WriteString(compactionTranscript(history, compactionTranscriptLimit(info, len(instructions))))
-	return &llm.Request{Messages: []llm.Message{llm.UserMessage(prompt.String())}}
+	prompt.WriteString(compactionTranscript(history, limit))
+	return &llm.Request{Messages: []llm.Message{llm.UserMessage(prompt.String())}}, nil
 }
 
 // compactionTranscriptLimit estimates how many transcript characters fit in

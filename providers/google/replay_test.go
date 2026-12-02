@@ -398,6 +398,28 @@ func TestToolResponseMap(t *testing.T) {
 			t.Errorf("output = %v, want distinct JSON text preserved", response["output"])
 		}
 	})
+
+	t.Run("identical 64-bit integer preserves precision when deduplicating", func(t *testing.T) {
+		response, err := toolResponseMap(llm.ToolResult{
+			CallID:     "call-1",
+			Status:     llm.ToolStatusCompleted,
+			Content:    []llm.Part{llm.NewTextPart(`{"id":9007199254740993}`)},
+			Structured: json.RawMessage(`{"id":9007199254740993}`),
+		})
+		if err != nil {
+			t.Fatalf("toolResponseMap: %v", err)
+		}
+		if response["output"] != "" {
+			t.Errorf("output = %v, want empty (no duplicate JSON)", response["output"])
+		}
+		encoded, err := json.Marshal(response)
+		if err != nil {
+			t.Fatalf("marshal response: %v", err)
+		}
+		if !bytes.Contains(encoded, []byte(`"id":9007199254740993`)) {
+			t.Fatalf("encoded response = %s, want exact 64-bit integer preserved", encoded)
+		}
+	})
 }
 
 func TestWrapError_Taxonomy(t *testing.T) {

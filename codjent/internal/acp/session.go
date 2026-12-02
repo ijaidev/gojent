@@ -207,7 +207,7 @@ func (s *Server) forkSession(ctx context.Context, raw json.RawMessage) (any, *rp
 	mcpSession, statuses, mcpErr := connectSessionMCP(ctx, configs, s.mcpElicitationHandler(clone.ID))
 	if mcpErr != nil {
 		_ = mcpSession.close()
-		_ = s.service.DeleteThread(ctx, clone.ID)
+		s.rollbackForkedThread(ctx, clone.ID)
 		s.logger.Printf("session/fork: mcp configuration: %v", mcpErr)
 		return nil, invalidParams("mcpServers: invalid configuration")
 	}
@@ -220,14 +220,14 @@ func (s *Server) forkSession(ctx context.Context, raw json.RawMessage) (any, *rp
 	updated, err := s.service.UpdateThread(ctx, clone.ID, update)
 	if err != nil {
 		_ = mcpSession.close()
-		_ = s.service.DeleteThread(ctx, clone.ID)
+		s.rollbackForkedThread(ctx, clone.ID)
 		return nil, mapAppError(err, clone.ID)
 	}
 
 	sess := newSession(updated, mcpSession)
 	if err := s.prepareSession(sess); err != nil {
 		_ = mcpSession.close()
-		_ = s.service.DeleteThread(ctx, updated.ID)
+		s.rollbackForkedThread(ctx, updated.ID)
 		return nil, internalError(err)
 	}
 	s.registerSession(sess)
@@ -240,6 +240,14 @@ func (s *Server) forkSession(ctx context.Context, raw json.RawMessage) (any, *rp
 		"sessionId":     updated.ID,
 		"configOptions": s.configOptions(updated),
 	}, nil
+}
+
+func (s *Server) rollbackForkedThread(ctx context.Context, threadID string) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := s.service.DeleteThread(cleanupCtx, threadID); err != nil {
+		s.logger.Printf("session/fork: rollback thread %s: %v", threadID, err)
+	}
 }
 
 // deleteSession releases any active runtime state, then removes the persisted

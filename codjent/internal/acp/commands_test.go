@@ -397,7 +397,10 @@ func TestWorkspaceSkillScanSkipsOversizedFile(t *testing.T) {
 }
 
 func TestContainedPathRejectsEscapingSymlink(t *testing.T) {
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve root: %v", err)
+	}
 	outside := t.TempDir()
 	target := filepath.Join(outside, "skill.md")
 	if err := os.WriteFile(target, []byte("outside"), 0o600); err != nil {
@@ -416,7 +419,7 @@ func TestContainedPathRejectsEscapingSymlink(t *testing.T) {
 		t.Fatalf("write inside file: %v", err)
 	}
 	resolved, ok := containedPath([]string{root}, inside)
-	if !ok || !strings.HasPrefix(resolved, root) {
-		t.Fatalf("containedPath rejected an inside file: %q %v", resolved, ok)
+	if !ok || resolved != inside {
+		t.Fatalf("containedPath = (%q, %v), want (%q, true)", resolved, ok, inside)
 	}
 }

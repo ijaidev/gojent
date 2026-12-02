@@ -149,3 +149,28 @@ func TestCompactionCanceledDuringModelCreation(t *testing.T) {
 	}
 	comp.Release()
 }
+
+func TestCompactionRejectsZeroBudgetAndIncompleteResponse(t *testing.T) {
+	info := llm.Info{Limits: llm.Limits{ContextWindow: 8_000, MaxOutput: 2_000}}
+	if _, err := compactionRequest(nil, strings.Repeat("a", 20_000), info); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("compactionRequest zero budget error = %v, want ErrInvalidInput", err)
+	}
+
+	if err := validateCompactionResponse(&llm.Response{
+		Message:      llm.AssistantMessage("partial"),
+		FinishReason: llm.FinishReasonLength,
+	}); err == nil {
+		t.Fatal("validateCompactionResponse accepted FinishReasonLength")
+	}
+
+	var emitted streamedText
+	if got := emitted.delta(0, 0, "ha", false); got != "ha" {
+		t.Fatalf("first delta = %q, want ha", got)
+	}
+	if got := emitted.delta(0, 0, "ha", false); got != "ha" {
+		t.Fatalf("second identical incremental delta = %q, want ha", got)
+	}
+	if got := emitted.delta(0, 0, "haha", true); got != "" {
+		t.Fatalf("duplicate cumulative replace = %q, want empty", got)
+	}
+}

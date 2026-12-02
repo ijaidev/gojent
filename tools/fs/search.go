@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	pathpkg "path"
@@ -12,6 +13,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/ijaidev/gojent/core/tool"
 )
@@ -68,7 +70,7 @@ func newSearchScope(cfg Config, start string) (searchScope, error) {
 		}
 	}
 
-	if strings.TrimSpace(start) != "" {
+	if start != "" {
 		target, err := resolvePath(cfg, start)
 		if err != nil {
 			return searchScope{}, err
@@ -155,6 +157,9 @@ func (s searchScope) resultPath(file string) string {
 // Returning stop from fn ends the walk without an error.
 func (s searchScope) walkFiles(ctx context.Context, fn func(file, rel string, d fs.DirEntry) (stop bool, err error)) error {
 	for _, file := range s.files {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		info, err := os.Stat(file)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
@@ -319,14 +324,16 @@ func validateGlobClass(segment string, start int) (int, error) {
 	return i, nil
 }
 
-func globClassChar(segment string, i int) (value byte, next int, err error) {
+func globClassChar(segment string, i int) (value rune, next int, err error) {
 	if segment[i] == '\\' {
 		if i+1 >= len(segment) {
 			return 0, 0, errors.New("trailing escape")
 		}
-		return segment[i+1], i + 2, nil
+		r, size := utf8.DecodeRuneInString(segment[i+1:])
+		return r, i + 1 + size, nil
 	}
-	return segment[i], i + 1, nil
+	r, size := utf8.DecodeRuneInString(segment[i:])
+	return r, i + size, nil
 }
 
 // Match reports whether the file matches the compiled glob. rel is the
@@ -526,12 +533,15 @@ func grepFiles(ctx context.Context, cfg Config, in GrepFilesInput) (GrepFilesOut
 		if info.Size() > maxGrepFileBytes {
 			return false, nil
 		}
-		data, err := os.ReadFile(file)
+		data, oversized, err := readBoundedGrepFile(file)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
 				return false, nil
 			}
 			return false, fmt.Errorf("read %q: %w", rel, err)
+		}
+		if oversized {
+			return false, nil
 		}
 		if bytes.IndexByte(data, 0) >= 0 {
 			return false, nil
@@ -565,6 +575,23 @@ func grepFiles(ctx context.Context, cfg Config, in GrepFilesInput) (GrepFilesOut
 		return matches[i].Line < matches[j].Line
 	})
 	return GrepFilesOutput{Matches: matches, Total: len(matches), Truncated: truncated}, nil
+}
+
+func readBoundedGrepFile(file string) (data []byte, oversized bool, err error) {
+	f, err := os.Open(file)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = f.Close() }()
+
+	data, err = io.ReadAll(io.LimitReader(f, maxGrepFileBytes+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if len(data) > maxGrepFileBytes {
+		return nil, true, nil
+	}
+	return data, false, nil
 }
 
 // lineMatcher matches a single line against a literal query or a compiled

@@ -185,7 +185,7 @@ func normalizeBaseURL(raw string) (string, error) {
 	}
 	parsed, err := url.Parse(raw)
 	if err != nil {
-		return "", fmt.Errorf("%w: base URL: %w", ErrInvalidConfig, err)
+		return "", fmt.Errorf("%w: base URL is invalid", ErrInvalidConfig)
 	}
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return "", fmt.Errorf("%w: base URL must use http or https", ErrInvalidConfig)
