@@ -25,6 +25,14 @@ func (s *Server) prompt(ctx context.Context, raw json.RawMessage) (any, *rpcErro
 		return nil, invalidParams("prompt must not be empty")
 	}
 
+	key := ""
+	if params.IdempotencyKey != nil {
+		key = *params.IdempotencyKey
+		if key == "" || len(key) > 255 {
+			return nil, invalidParams("idempotencyKey must be 1 to 255 characters")
+		}
+	}
+
 	content, attachments, rpcErr := parsePrompt(params.Prompt)
 	if rpcErr != nil {
 		return nil, rpcErr
@@ -33,15 +41,25 @@ func (s *Server) prompt(ctx context.Context, raw json.RawMessage) (any, *rpcErro
 		if len(attachments) > 0 {
 			return nil, invalidParams("/compact accepts text instructions only")
 		}
-		return s.compact(ctx, sess, instructions)
-	}
-
-	key := ""
-	if params.IdempotencyKey != nil {
-		key = *params.IdempotencyKey
-		if key == "" || len(key) > 255 {
-			return nil, invalidParams("idempotencyKey must be 1 to 255 characters")
+		if key != "" {
+			if messageID, ok := sess.lookupIdempotent(key); ok {
+				return map[string]any{"messageId": messageID}, nil
+			}
 		}
+		result, rpcErr := s.compact(ctx, sess, instructions)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		if key != "" {
+			if payload, ok := result.(map[string]any); ok {
+				if messageID, _ := payload["messageId"].(string); messageID != "" {
+					sess.rememberIdempotent(key, messageID)
+				}
+			}
+		}
+		return result, nil
+	}
+	if key != "" {
 		if messageID, ok := sess.lookupIdempotent(key); ok {
 			return map[string]any{"messageId": messageID}, nil
 		}

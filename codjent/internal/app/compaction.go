@@ -23,7 +23,8 @@ Keep decisions, the current task state, important files and commands, unresolved
 )
 
 // Compaction is one explicit, in-flight transcript compaction. StartCompaction
-// reserves the thread; Run performs the model call and atomic replacement.
+// reserves the thread; Run performs the model call and atomic replacement;
+// Release clears the reservation after terminal updates are emitted.
 type Compaction struct {
 	// ID identifies this compaction in progress updates.
 	ID string
@@ -47,8 +48,17 @@ type CompactionResult struct {
 }
 
 // StartCompaction validates a thread and reserves it for explicit `/compact`
-// work. The caller must call Run exactly once to release the reservation.
+// work. The caller must call Run exactly once, then Release after emitting the
+// terminal updates.
 func (s *Service) StartCompaction(ctx context.Context, threadID, instructions string) (*Compaction, error) {
+	instructions = strings.TrimSpace(instructions)
+	if len(instructions) > maxMessageContentBytes {
+		return nil, fmt.Errorf(
+			"%w: compaction instructions exceed the %d KiB limit",
+			ErrInvalidInput,
+			maxMessageContentBytes>>10,
+		)
+	}
 	id := newID("cmp")
 
 	s.mu.Lock()
@@ -91,7 +101,7 @@ func (s *Service) StartCompaction(ctx context.Context, threadID, instructions st
 		threadID:     threadID,
 		thread:       thread,
 		history:      history,
-		instructions: strings.TrimSpace(instructions),
+		instructions: instructions,
 		ctx:          compactionCtx,
 		cancel:       cancel,
 		stopService:  stopService,
@@ -106,9 +116,9 @@ func (c *Compaction) Cancel() {
 
 // Run summarizes the captured transcript and, only on success, atomically
 // replaces the stored history with one summary message. progress receives
-// summary text deltas in order. Run must be called exactly once.
+// summary text deltas in order. Run must be called exactly once, and Release
+// must be called after the terminal updates are emitted.
 func (c *Compaction) Run(progress func(string)) (result *CompactionResult, err error) {
-	defer c.finish()
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			result = nil
@@ -118,6 +128,9 @@ func (c *Compaction) Run(progress func(string)) (result *CompactionResult, err e
 
 	model, err := c.service.models.NewModel(c.ctx, c.thread.Provider, c.thread.Model)
 	if err != nil {
+		if c.ctx.Err() != nil {
+			return nil, ErrCompactionCanceled
+		}
 		return nil, fmt.Errorf("create model: %w", err)
 	}
 
@@ -156,7 +169,9 @@ func (c *Compaction) Run(progress func(string)) (result *CompactionResult, err e
 	return &CompactionResult{ID: c.ID, Summary: summary}, nil
 }
 
-func (c *Compaction) finish() {
+// Release clears the thread reservation and unblocks service shutdown. Call
+// it exactly once after emitting the terminal compaction and idle updates.
+func (c *Compaction) Release() {
 	c.stopService()
 	c.cancel()
 	c.service.mu.Lock()
@@ -231,19 +246,39 @@ func compactionRequest(history []*Message, instructions string, info llm.Info) *
 		prompt.WriteString(instructions)
 	}
 	prompt.WriteString("\n\nConversation transcript:\n\n")
-	prompt.WriteString(compactionTranscript(history, compactionTranscriptLimit(info)))
+	prompt.WriteString(compactionTranscript(history, compactionTranscriptLimit(info, len(instructions))))
 	return &llm.Request{Messages: []llm.Message{llm.UserMessage(prompt.String())}}
 }
 
 // compactionTranscriptLimit estimates how many transcript characters fit in
-// one model request, leaving room for instructions and the summary response.
-func compactionTranscriptLimit(info llm.Info) int {
+// one model request. It reserves a quarter of the context window for the
+// summary, subtracts the instructions and prompt overhead, and shrinks with
+// small context windows instead of clamping the transcript up.
+func compactionTranscriptLimit(info llm.Info, instructionBytes int) int {
+	overhead := len(compactionInstructions) + instructionBytes + 256
 	if info.Limits.ContextWindow <= 0 {
-		return 256_000
+		limit := 256_000 - overhead
+		if limit < 0 {
+			return 0
+		}
+		return limit
 	}
-	limit := info.Limits.ContextWindow * 2
-	if limit < 16_000 {
-		limit = 16_000
+	contextTokens := info.Limits.ContextWindow
+	outputTokens := info.Limits.MaxOutput
+	if outputTokens <= 0 {
+		outputTokens = contextTokens / 4
+	}
+	if outputTokens < contextTokens/4 {
+		outputTokens = contextTokens / 4
+	}
+	if outputTokens > contextTokens/2 {
+		outputTokens = contextTokens / 2
+	}
+	inputChars := (contextTokens - outputTokens) * 3
+
+	limit := inputChars - overhead
+	if limit < 0 {
+		limit = 0
 	}
 	if limit > 600_000 {
 		limit = 600_000
@@ -327,12 +362,16 @@ func truncateCompactionPart(text string) string {
 // truncateCompactionTail keeps the most recent transcript, which matters most
 // for continuing work, when the full history would exceed the request budget.
 func truncateCompactionTail(text string, limit int) string {
-	if limit <= 0 {
-		return text
+	if limit < 0 {
+		limit = 0
 	}
 	runes := []rune(text)
 	if len(runes) <= limit {
 		return text
 	}
-	return "[Earlier transcript omitted during compaction.]\n" + string(runes[len(runes)-limit:])
+	const marker = "[Earlier transcript omitted during compaction.]"
+	if limit == 0 {
+		return marker
+	}
+	return marker + "\n" + string(runes[len(runes)-limit:])
 }

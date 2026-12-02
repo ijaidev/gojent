@@ -52,14 +52,20 @@ func (s *Server) compact(ctx context.Context, sess *session, instructions string
 			sess.endCompaction(done)
 			close(done)
 		}()
+		// Release only after the terminal updates below, so a pipelined prompt
+		// cannot start before this compaction reports idle.
+		defer compaction.Release()
 
 		result, runErr := compaction.Run(func(chunk string) {
 			s.notifyCompactionChunk(sess.id, compaction.ID, chunk)
 		})
 		switch {
-		case runErr == nil:
+		case runErr == nil && result != nil:
 			s.notifyCompaction(sess.id, compaction.ID, "completed", result.Summary, "")
 			s.notifyIdle(sess.id, "end_turn", "", nil)
+		case runErr == nil:
+			s.notifyCompaction(sess.id, compaction.ID, "failed", "", "compaction returned no result")
+			s.notifyIdle(sess.id, "error", "compaction returned no result", nil)
 		case errors.Is(runErr, app.ErrCompactionCanceled):
 			s.notifyCompaction(sess.id, compaction.ID, compactionStatusCancelled, "", "compaction interrupted")
 			s.notifyIdle(sess.id, compactionStatusCancelled, "", nil)

@@ -490,15 +490,15 @@ func (s *Server) cancelSession(raw json.RawMessage) (any, *rpcError) {
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
-	runID := sess.active()
-	if runID == "" {
-		sess.cancelCompaction()
-		return map[string]any{}, nil
+	if runID := sess.active(); runID != "" {
+		if err := s.service.CancelRun(runID); err != nil &&
+			!errors.Is(err, app.ErrRunNotFound) && !errors.Is(err, app.ErrRunFinished) {
+			return nil, internalError(err)
+		}
 	}
-	if err := s.service.CancelRun(runID); err != nil &&
-		!errors.Is(err, app.ErrRunNotFound) && !errors.Is(err, app.ErrRunFinished) {
-		return nil, internalError(err)
-	}
+	// A finished run can still hold activeRun while its terminals stream, and
+	// compaction may be the actual foreground work to cancel.
+	sess.cancelCompaction()
 	return map[string]any{}, nil
 }
 
@@ -597,6 +597,12 @@ func (sess *session) compactionFinished() <-chan struct{} {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
 	return sess.compactionDone
+}
+
+func (sess *session) compacting() bool {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return sess.compactionDone != nil
 }
 
 // waitIdle blocks until no run is active. It reports false when ctx ends first.

@@ -2,6 +2,7 @@ package acp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -14,6 +15,26 @@ import (
 	"github.com/ijaidev/gojent/core/llm"
 	"github.com/ijaidev/gojent/providers/mockllm"
 )
+
+// blockingCompactionModel answers the first model call and blocks later calls
+// until their context is canceled.
+func blockingCompactionModel(t *testing.T, firstText string) (model llm.Model, started <-chan struct{}) {
+	t.Helper()
+	startedCh := make(chan struct{})
+	var startedOnce sync.Once
+	var calls atomic.Int32
+	model = mockllm.New("unused").ApplyOptions(mockllm.WithCustomStreamHandler(
+		func(ctx context.Context, _ *llm.Request) (llm.Stream, error) {
+			if calls.Add(1) == 1 {
+				return llm.NewSliceStream(ctx, textStep(firstText)), nil
+			}
+			startedOnce.Do(func() { close(startedCh) })
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	))
+	return model, startedCh
+}
 
 func allowedPrompt(t *testing.T, h *harness, id int, sessionID, text string) {
 	t.Helper()
@@ -269,19 +290,7 @@ func TestCompactModelFailureLeavesTranscriptIntact(t *testing.T) {
 }
 
 func TestCompactCancelLeavesTranscriptIntact(t *testing.T) {
-	var calls atomic.Int32
-	started := make(chan struct{})
-	var startedOnce sync.Once
-	model := mockllm.New("unused").ApplyOptions(mockllm.WithCustomStreamHandler(
-		func(ctx context.Context, _ *llm.Request) (llm.Stream, error) {
-			if calls.Add(1) == 1 {
-				return llm.NewSliceStream(ctx, textStep("first answer")), nil
-			}
-			startedOnce.Do(func() { close(started) })
-			<-ctx.Done()
-			return nil, ctx.Err()
-		},
-	))
+	model, started := blockingCompactionModel(t, "first answer")
 	h := newHarness(t, func() llm.Model { return model })
 	initializeHarness(t, h)
 	sessionID := createSession(t, h, 2, t.TempDir(), nil)
@@ -325,6 +334,105 @@ func TestCompactCancelLeavesTranscriptIntact(t *testing.T) {
 	after := messageFingerprints(threadMessages(t, h, sessionID))
 	if !slices.Equal(before, after) {
 		t.Fatalf("transcript changed on cancel:\nbefore %v\nafter  %v", before, after)
+	}
+}
+
+func TestResumeRejectsActiveCompaction(t *testing.T) {
+	model, started := blockingCompactionModel(t, "first answer")
+	h := newHarness(t, func() llm.Model { return model })
+	initializeHarness(t, h)
+	cwd := t.TempDir()
+	sessionID := createSession(t, h, 2, cwd, nil)
+
+	completePrompt(t, h, 3, sessionID, "keep this turn")
+	response, _ := h.call(4, "session/prompt", map[string]any{
+		"sessionId": sessionID,
+		"prompt":    []any{map[string]any{"type": "text", "text": "/compact"}},
+	})
+	resultOf(t, response)
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("compaction never reached the model")
+	}
+
+	response, _ = h.call(5, "session/resume", map[string]any{
+		"sessionId":  sessionID,
+		"cwd":        cwd,
+		"replayFrom": map[string]any{"type": "start"},
+	})
+	if code := errorCode(t, response); code != codeInvalidParams {
+		t.Fatalf("session/resume error code = %d, want %d", code, codeInvalidParams)
+	}
+
+	h.notify("session/cancel", map[string]any{"sessionId": sessionID})
+	trace := h.drain(func(map[string]any) string { t.Fatal("unexpected permission request"); return "" })
+	findCompactionUpdate(t, trace, compactionStatusCancelled)
+}
+
+func TestCompactIdempotencyKeyReturnsCachedCompaction(t *testing.T) {
+	model := mockllm.New("first answer", "compacted summary")
+	h := newHarness(t, func() llm.Model { return model })
+	initializeHarness(t, h)
+	sessionID := createSession(t, h, 2, t.TempDir(), nil)
+
+	completePrompt(t, h, 3, sessionID, "keep this turn")
+	params := map[string]any{
+		"sessionId":      sessionID,
+		"prompt":         []any{map[string]any{"type": "text", "text": "/compact"}},
+		"idempotencyKey": "compact-1",
+	}
+	response, _ := h.call(4, "session/prompt", params)
+	firstID, _ := resultOf(t, response)["messageId"].(string)
+	if firstID == "" {
+		t.Fatal("first /compact returned no messageId")
+	}
+	h.drain(func(map[string]any) string { t.Fatal("unexpected permission request"); return "" })
+	calls := model.CallCount()
+	if calls != 2 {
+		t.Fatalf("model calls after /compact = %d, want 2", calls)
+	}
+
+	response, notifications := h.call(5, "session/prompt", params)
+	secondID, _ := resultOf(t, response)["messageId"].(string)
+	if secondID != firstID {
+		t.Fatalf("duplicate /compact messageId = %q, want %q", secondID, firstID)
+	}
+	if len(notifications) != 0 {
+		t.Fatalf("duplicate /compact emitted updates: %+v", notifications)
+	}
+	if got := model.CallCount(); got != calls {
+		t.Fatalf("duplicate /compact model calls = %d, want %d", got, calls)
+	}
+	if messages := threadMessages(t, h, sessionID); len(messages) != 1 {
+		t.Fatalf("messages after duplicate /compact = %d, want 1", len(messages))
+	}
+}
+
+func TestCancelSessionCancelsCompactionWhenRunAlreadyFinished(t *testing.T) {
+	h := newHarness(t, func() llm.Model { return mockllm.New("unused") })
+	thread, err := h.service.CreateThread(context.Background(), app.CreateThreadInput{Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+
+	sess := newSession(thread, nil)
+	sess.setActive("run-finished")
+	cancelCh := make(chan struct{})
+	sess.beginCompaction(func() { close(cancelCh) }, make(chan struct{}))
+	server := &Server{service: h.service, sessions: map[string]*session{thread.ID: sess}}
+
+	params, err := json.Marshal(map[string]any{"sessionId": thread.ID})
+	if err != nil {
+		t.Fatalf("marshal cancel params: %v", err)
+	}
+	if _, rpcErr := server.cancelSession(params); rpcErr != nil {
+		t.Fatalf("cancelSession: %v", rpcErr)
+	}
+	select {
+	case <-cancelCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("session/cancel did not cancel compaction while a finished run was active")
 	}
 }
 

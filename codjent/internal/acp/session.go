@@ -73,6 +73,14 @@ func (s *Server) resumeSession(ctx context.Context, raw json.RawMessage) (any, *
 		replay = true
 	}
 
+	// A resume on this connection replaces the previous runtime state. An
+	// active run or compaction cannot be resynchronized safely: reject before
+	// reading history so a committed replacement cannot be replayed stale.
+	existing := s.lookupSession(params.SessionID)
+	if existing != nil && (existing.active() != "" || existing.compacting()) {
+		return nil, invalidParams("session has an active run")
+	}
+
 	detail, err := s.service.GetThread(ctx, params.SessionID)
 	if err != nil {
 		return nil, mapAppError(err, params.SessionID)
@@ -90,13 +98,6 @@ func (s *Server) resumeSession(ctx context.Context, raw json.RawMessage) (any, *
 			return nil, rpcErr
 		}
 		dirs = validated
-	}
-
-	// A resume on this connection replaces the previous runtime state. An
-	// active run cannot be resynchronized safely, so keep it untouched.
-	existing := s.lookupSession(params.SessionID)
-	if existing != nil && existing.active() != "" {
-		return nil, invalidParams("session has an active run")
 	}
 
 	// Prepare everything that can fail before tearing down the working
