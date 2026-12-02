@@ -215,7 +215,6 @@ const reasoningDefaultValue = "default"
 // configOptions builds the complete option list for a thread. Setup responses
 // and session/set_config_option always return the whole list.
 func (s *Server) configOptions(thread *app.Thread) []configOption {
-	modelValue := thread.Provider + "/" + thread.Model
 	modelOptions := make([]configOptionValue, 0)
 	for _, providerInfo := range s.service.Providers() {
 		for _, model := range providerInfo.Models {
@@ -240,8 +239,15 @@ func (s *Server) configOptions(thread *app.Thread) []configOption {
 		{Value: string(llm.ReasoningLevelHigh), Name: "High"},
 	}
 
-	return []configOption{
-		{
+	options := make([]configOption, 0, 3)
+	if len(modelOptions) > 0 {
+		modelValue := ""
+		if thread.Provider != "" && thread.Model != "" {
+			modelValue = thread.Provider + "/" + thread.Model
+		} else {
+			modelValue = modelOptions[0].Value
+		}
+		options = append(options, configOption{
 			ConfigID:     "model",
 			Name:         "Model",
 			Description:  "Provider and model used for new turns",
@@ -249,8 +255,10 @@ func (s *Server) configOptions(thread *app.Thread) []configOption {
 			Type:         "select",
 			CurrentValue: modelValue,
 			Options:      modelOptions,
-		},
-		{
+		})
+	}
+	options = append(options,
+		configOption{
 			ConfigID:     "thought_level",
 			Name:         "Reasoning effort",
 			Description:  "How much internal reasoning the model may spend",
@@ -259,7 +267,7 @@ func (s *Server) configOptions(thread *app.Thread) []configOption {
 			CurrentValue: reasoningValue,
 			Options:      reasoningOptions,
 		},
-		{
+		configOption{
 			ConfigID:     "collaboration_mode",
 			Name:         "Collaboration mode",
 			Description:  "Execute normally or plan before touching the workspace",
@@ -271,7 +279,8 @@ func (s *Server) configOptions(thread *app.Thread) []configOption {
 				{Value: string(app.CollaborationPlan), Name: "Plan", Description: "Read and plan without mutating the workspace"},
 			},
 		},
-	}
+	)
+	return options
 }
 
 func validateCwd(raw string) (string, *rpcError) {

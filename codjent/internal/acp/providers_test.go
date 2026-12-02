@@ -392,3 +392,75 @@ func TestProviderMethodsAbsentWithoutCatalog(t *testing.T) {
 		t.Fatalf("providers/list without catalog error code = %d", code)
 	}
 }
+
+func TestNewSessionSucceedsBeforeProvidersConfigured(t *testing.T) {
+	h, _, store := newCatalogHarness(t)
+	initializeHarness(t, h)
+
+	// A fresh install with zero providers still opens a probe session so T3
+	// Code reads capabilities.providers and surfaces in-UI provider setup.
+	cwd := t.TempDir()
+	session := sessionResult(t, h, 2, cwd)
+	sessionID, _ := session["sessionId"].(string)
+	if sessionID == "" {
+		t.Fatalf("sessionId = %v", session)
+	}
+	options, _ := session["configOptions"].([]any)
+	for _, item := range options {
+		option, _ := item.(map[string]any)
+		if option["configId"] == "model" {
+			t.Fatalf("unconfigured session unexpectedly exposed model option: %v", option)
+		}
+	}
+	findConfigOption(t, session["configOptions"], "thought_level")
+	findConfigOption(t, session["configOptions"], "collaboration_mode")
+
+	// Non-model config options remain updatable before providers exist.
+	response, _ := h.call(3, "session/set_config_option", map[string]any{
+		"sessionId": sessionID,
+		"configId":  "thought_level",
+		"type":      "id",
+		"value":     "high",
+	})
+	updated := resultOf(t, response)
+	thoughtOption := findConfigOption(t, updated["configOptions"], "thought_level")
+	if thoughtOption["currentValue"] != "high" {
+		t.Fatalf("thought_level = %v, want high", thoughtOption["currentValue"])
+	}
+
+	// Prompting before configuring a provider fails cleanly without persisting
+	// an orphan user message.
+	response, _ = h.call(4, "session/prompt", map[string]any{
+		"sessionId": sessionID,
+		"prompt":    []map[string]any{{"type": "text", "text": "hello"}},
+	})
+	if code := errorCode(t, response); code != codeInvalidParams {
+		t.Fatalf("prompt without provider error code = %d, want %d", code, codeInvalidParams)
+	}
+	messages, err := store.ListMessages(context.Background(), sessionID)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	if len(messages) != 0 {
+		t.Fatalf("messages persisted after failed prompt = %d, want 0", len(messages))
+	}
+
+	// Configuring a provider via providers/set immediately exposes models in
+	// subsequent sessions and allows cleaning up the disposable probe session.
+	response, _ = h.call(5, "providers/set", map[string]any{
+		"providerId": "openai-responses",
+		"apiType":    "openai",
+		"baseUrl":    "https://gateway.example.com/v1",
+		"headers":    map[string]string{"Authorization": "Bearer test-token"},
+	})
+	resultOf(t, response)
+
+	nextSession := sessionResult(t, h, 6, cwd)
+	modelOption := findConfigOption(t, nextSession["configOptions"], "model")
+	if modelOption["currentValue"] != "openai-responses/gpt-5" {
+		t.Fatalf("current model = %v, want openai-responses/gpt-5", modelOption["currentValue"])
+	}
+
+	response, _ = h.call(7, "session/delete", map[string]any{"sessionId": sessionID})
+	resultOf(t, response)
+}

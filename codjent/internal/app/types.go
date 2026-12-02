@@ -427,6 +427,10 @@ type CreateThreadInput struct {
 	AdditionalDirs    []string           `json:"additional_dirs,omitempty"`
 	ReasoningLevel    llm.ReasoningLevel `json:"reasoning_level,omitempty"`
 	CollaborationMode CollaborationMode  `json:"collaboration_mode,omitempty"`
+	// AllowUnconfiguredProvider lets an ACP client open a session before any
+	// LLM provider is configured (for example during a startup probe so the
+	// client can expose provider setup UI). HTTP callers leave this false.
+	AllowUnconfiguredProvider bool `json:"-"`
 }
 
 // ToolApprovalRequest describes one tool call an approval policy must decide.

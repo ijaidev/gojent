@@ -316,6 +316,20 @@ func (s *Service) StartMessageWith(ctx context.Context, threadID string, input S
 		return nil, err
 	}
 	s.normalizeThread(thread)
+	if thread.Provider == "" || thread.Model == "" {
+		providerID, modelID, resolveErr := s.resolveSelection(thread.Provider, thread.Model)
+		if resolveErr != nil {
+			s.mu.Unlock()
+			return nil, resolveErr
+		}
+		thread.Provider = providerID
+		thread.Model = modelID
+		thread.UpdatedAt = nowUTC()
+		if err := s.store.UpdateThread(ctx, thread); err != nil {
+			s.mu.Unlock()
+			return nil, err
+		}
+	}
 	s.clearFinishedActiveLocked(threadID)
 	if s.activeByThread[threadID] != "" {
 		s.mu.Unlock()

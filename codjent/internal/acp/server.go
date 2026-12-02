@@ -357,8 +357,9 @@ func (s *Server) newSession(ctx context.Context, raw json.RawMessage) (any, *rpc
 	}
 
 	thread, err := s.service.CreateThread(ctx, app.CreateThreadInput{
-		Cwd:            cwd,
-		AdditionalDirs: additionalDirs,
+		Cwd:                       cwd,
+		AdditionalDirs:            additionalDirs,
+		AllowUnconfiguredProvider: true,
 	})
 	if err != nil {
 		return nil, mapAppError(err, "")

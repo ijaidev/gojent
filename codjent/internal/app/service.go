@@ -193,12 +193,17 @@ func (s *Service) CreateThread(ctx context.Context, input CreateThreadInput) (*T
 	if title == "" {
 		title = defaultThreadTitle
 	}
-	providerID, modelID, err := s.resolveSelection(
-		strings.TrimSpace(input.Provider),
-		strings.TrimSpace(input.Model),
-	)
-	if err != nil {
-		return nil, err
+	rawProvider := strings.TrimSpace(input.Provider)
+	rawModel := strings.TrimSpace(input.Model)
+	var providerID, modelID string
+	if input.AllowUnconfiguredProvider && rawProvider == "" && rawModel == "" && len(s.models.List()) == 0 {
+		// Defer provider resolution until a provider is configured and a turn runs.
+	} else {
+		var err error
+		providerID, modelID, err = s.resolveSelection(rawProvider, rawModel)
+		if err != nil {
+			return nil, err
+		}
 	}
 	accessMode := input.AccessMode
 	if accessMode == "" {
@@ -387,12 +392,16 @@ func (s *Service) UpdateThread(ctx context.Context, id string, input UpdateThrea
 	if !thread.AccessMode.Valid() {
 		return nil, fmt.Errorf("%w: access mode %q", ErrInvalidInput, thread.AccessMode)
 	}
-	providerID, modelID, err := s.resolveSelection(thread.Provider, thread.Model)
-	if err != nil {
-		return nil, err
+	if input.Provider == nil && input.Model == nil && thread.Provider == "" && thread.Model == "" && len(s.models.List()) == 0 {
+		// Keep an unconfigured ACP session editable while no providers exist.
+	} else {
+		providerID, modelID, err := s.resolveSelection(thread.Provider, thread.Model)
+		if err != nil {
+			return nil, err
+		}
+		thread.Provider = providerID
+		thread.Model = modelID
 	}
-	thread.Provider = providerID
-	thread.Model = modelID
 
 	thread.UpdatedAt = nowUTC()
 	if err := s.store.UpdateThread(ctx, thread); err != nil {
@@ -691,6 +700,9 @@ func (s *Service) resolveSelection(providerID, modelID string) (selectedProvider
 	}
 	info, ok := findProvider(infos, providerID)
 	if !ok {
+		if providerID == "" && len(infos) == 0 {
+			return "", "", fmt.Errorf("%w: no model provider configured; configure a provider in Settings", provider.ErrUnknownProvider)
+		}
 		return "", "", fmt.Errorf("%w: %s", provider.ErrUnknownProvider, providerID)
 	}
 	if modelID == "" {
