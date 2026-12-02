@@ -170,11 +170,15 @@ type sessionMCP struct {
 // connectSessionMCP connects every configured server and builds the session's
 // tool snapshot. A failed server is reported in statuses and never prevents the
 // healthy servers from being usable.
-func connectSessionMCP(ctx context.Context, configs []mcp.ServerConfig) (*sessionMCP, []mcp.ServerStatus, error) {
+func connectSessionMCP(ctx context.Context, configs []mcp.ServerConfig, elicitation mcp.ElicitationHandler) (*sessionMCP, []mcp.ServerStatus, error) {
 	if len(configs) == 0 {
 		return nil, nil, nil
 	}
-	client := mcp.New()
+	options := make([]mcp.Option, 0, 1)
+	if elicitation != nil {
+		options = append(options, mcp.WithElicitationHandler(elicitation))
+	}
+	client := mcp.New(options...)
 	statuses, err := client.Connect(ctx, configs)
 	if err != nil {
 		_ = client.Close()

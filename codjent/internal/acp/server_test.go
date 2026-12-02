@@ -314,10 +314,15 @@ func errorCode(t *testing.T, response map[string]any) int {
 
 func initializeHarness(t *testing.T, h *harness) {
 	t.Helper()
+	initializeHarnessWith(t, h, map[string]any{})
+}
+
+func initializeHarnessWith(t *testing.T, h *harness, capabilities map[string]any) {
+	t.Helper()
 	response, _ := h.call(1, "initialize", map[string]any{
 		"protocolVersion": ProtocolVersion,
 		"info":            map[string]any{"name": "test-client", "version": "1.0.0"},
-		"capabilities":    map[string]any{},
+		"capabilities":    capabilities,
 	})
 	resultOf(t, response)
 }

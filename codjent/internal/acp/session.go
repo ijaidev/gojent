@@ -111,7 +111,7 @@ func (s *Server) resumeSession(ctx context.Context, raw json.RawMessage) (any, *
 			configs[index].Dir = cwd
 		}
 	}
-	mcpSession, statuses, mcpErr := connectSessionMCP(ctx, configs)
+	mcpSession, statuses, mcpErr := connectSessionMCP(ctx, configs, s.mcpElicitationHandler(thread.ID))
 	if mcpErr != nil {
 		_ = mcpSession.close()
 		s.logger.Printf("session/resume: mcp configuration: %v", mcpErr)
@@ -129,12 +129,17 @@ func (s *Server) resumeSession(ctx context.Context, raw json.RawMessage) (any, *
 		thread = updated
 	}
 
+	sess := newSession(thread, mcpSession)
+	if err := s.prepareSession(sess); err != nil {
+		_ = mcpSession.close()
+		return nil, internalError(err)
+	}
+
 	if existing != nil {
 		s.detachSession(params.SessionID)
 		s.stopSession(ctx, existing)
 	}
 
-	sess := newSession(thread, mcpSession)
 	s.registerSession(sess)
 	s.logMCPStatuses("session/resume", statuses)
 	if mcpSession != nil && mcpSession.toolsErr != nil {
@@ -190,17 +195,16 @@ func (s *Server) forkSession(ctx context.Context, raw json.RawMessage) (any, *rp
 			configs[index].Dir = cwd
 		}
 	}
-	mcpSession, statuses, mcpErr := connectSessionMCP(ctx, configs)
-	if mcpErr != nil {
-		_ = mcpSession.close()
-		s.logger.Printf("session/fork: mcp configuration: %v", mcpErr)
-		return nil, invalidParams("mcpServers: invalid configuration")
-	}
-
 	clone, err := s.service.ForkThread(ctx, source.Thread.ID)
 	if err != nil {
-		_ = mcpSession.close()
 		return nil, mapAppError(err, params.SessionID)
+	}
+	mcpSession, statuses, mcpErr := connectSessionMCP(ctx, configs, s.mcpElicitationHandler(clone.ID))
+	if mcpErr != nil {
+		_ = mcpSession.close()
+		_ = s.service.DeleteThread(ctx, clone.ID)
+		s.logger.Printf("session/fork: mcp configuration: %v", mcpErr)
+		return nil, invalidParams("mcpServers: invalid configuration")
 	}
 	update := app.UpdateThreadInput{Cwd: &cwd}
 	if dirsProvided {
@@ -216,6 +220,11 @@ func (s *Server) forkSession(ctx context.Context, raw json.RawMessage) (any, *rp
 	}
 
 	sess := newSession(updated, mcpSession)
+	if err := s.prepareSession(sess); err != nil {
+		_ = mcpSession.close()
+		_ = s.service.DeleteThread(ctx, updated.ID)
+		return nil, internalError(err)
+	}
 	s.registerSession(sess)
 	s.logMCPStatuses("session/fork", statuses)
 	if mcpSession != nil && mcpSession.toolsErr != nil {

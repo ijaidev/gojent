@@ -50,12 +50,14 @@ func permissionOptions() []permissionOption {
 // runPermissions carries the metadata captured for tool calls in one prompt.
 // The run goroutine records calls while the stream goroutine takes completions.
 type runPermissions struct {
+	planMode bool
+
 	mu      sync.Mutex
 	records map[string]*toolCallRecord
 }
 
-func newRunPermissions() *runPermissions {
-	return &runPermissions{records: make(map[string]*toolCallRecord)}
+func newRunPermissions(planMode bool) *runPermissions {
+	return &runPermissions{planMode: planMode, records: make(map[string]*toolCallRecord)}
 }
 
 func (p *runPermissions) record(id string, record *toolCallRecord) {
@@ -101,6 +103,12 @@ func (s *Server) approveTool(ctx context.Context, sess *session, permissions *ru
 	}
 	permissions.record(req.ToolCallID, record)
 
+	if permissions.planMode && sess.toolMutates(req.Name) {
+		return app.ToolApprovalDecision{
+			Allow: false,
+			Note:  "Plan mode is active; mutating tools are blocked until the user switches to Default mode",
+		}, nil
+	}
 	if !sess.toolNeedsPermission(req.Name) {
 		return app.ToolApprovalDecision{Allow: true}, nil
 	}
