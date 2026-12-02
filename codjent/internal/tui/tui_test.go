@@ -1,0 +1,365 @@
+package tui
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/ijaidev/gojent/codjent/internal/app"
+	"github.com/ijaidev/gojent/codjent/internal/provider"
+	"github.com/ijaidev/gojent/codjent/internal/provider/catalog"
+	"github.com/ijaidev/gojent/codjent/internal/provider/presets"
+	"github.com/ijaidev/gojent/codjent/internal/store/sqlite"
+)
+
+type fakePresetManager struct {
+	cat        presets.Catalog
+	source     presets.Source
+	refreshCat presets.Catalog
+	refreshErr error
+}
+
+func (f *fakePresetManager) Load() (presets.Catalog, presets.Source, error) {
+	return f.cat.Clone(), f.source, nil
+}
+
+func (f *fakePresetManager) Refresh(_ context.Context) (presets.Catalog, error) {
+	if f.refreshErr != nil {
+		return presets.Catalog{}, f.refreshErr
+	}
+	f.cat = f.refreshCat.Clone()
+	f.source = presets.SourceCached
+	return f.cat.Clone(), nil
+}
+
+func newTestModel(t *testing.T, presetMgr PresetManager, discover DiscoverFunc) (*Model, *catalog.Catalog, *sqlite.Store) {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "codjent.db")
+	store, err := sqlite.New(context.Background(), dbPath)
+	if err != nil {
+		t.Fatalf("sqlite.New: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	cat, err := catalog.New(context.Background(), store)
+	if err != nil {
+		t.Fatalf("catalog.New: %v", err)
+	}
+	if presetMgr == nil {
+		presetMgr = presets.NewManager(filepath.Join(t.TempDir(), "preset-catalog.json"))
+	}
+	model, err := NewModel(context.Background(), Options{
+		Catalog:  cat,
+		Presets:  presetMgr,
+		Discover: discover,
+	})
+	if err != nil {
+		t.Fatalf("NewModel: %v", err)
+	}
+	return model, cat, store
+}
+
+func pressKey(m *Model, key tea.KeyMsg) tea.Cmd {
+	next, cmd := m.Update(key)
+	*m = *next.(*Model)
+	return cmd
+}
+
+func pressRunes(m *Model, text string) {
+	for _, r := range text {
+		pressKey(m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+}
+
+func pressSpecial(m *Model, keyType tea.KeyType) tea.Cmd {
+	return pressKey(m, tea.KeyMsg{Type: keyType})
+}
+
+func runCmd(m *Model, cmd tea.Cmd) {
+	if cmd == nil {
+		return
+	}
+	msg := cmd()
+	if batch, ok := msg.(tea.BatchMsg); ok {
+		for _, sub := range batch {
+			if sub == nil {
+				continue
+			}
+			inner := sub()
+			if inner != nil {
+				next, _ := m.Update(inner)
+				*m = *next.(*Model)
+			}
+		}
+		return
+	}
+	if msg != nil {
+		next, _ := m.Update(msg)
+		*m = *next.(*Model)
+	}
+}
+
+func TestOfflineLaunchPresetsAndOpenRouterFlowWithMaskedSecret(t *testing.T) {
+	model, _, store := newTestModel(t, nil, nil)
+
+	if model.PresetSource() != presets.SourceEmbedded {
+		t.Fatalf("initial source = %q, want %q", model.PresetSource(), presets.SourceEmbedded)
+	}
+	if !strings.Contains(model.View(), "No providers configured yet") {
+		t.Fatalf("unexpected empty dashboard view:\n%s", model.View())
+	}
+
+	// Open preset picker and filter to OpenRouter.
+	pressRunes(model, "a")
+	if model.mode != viewPresetPicker {
+		t.Fatalf("mode = %v, want preset picker", model.mode)
+	}
+	pressRunes(model, "openrouter")
+	pressSpecial(model, tea.KeyEnter)
+	if model.mode != viewProviderForm {
+		t.Fatalf("mode = %v, want provider form", model.mode)
+	}
+	if len(model.form.models) == 0 {
+		t.Fatal("expected algorithmic pre-selected default models for OpenRouter preset")
+	}
+
+	// Type API key (focused by default on cloud presets); plaintext must stay masked.
+	secret := "sk-or-super-secret-value-123"
+	pressRunes(model, secret)
+	if strings.Contains(model.View(), secret) {
+		t.Fatal("plaintext API key leaked in form view")
+	}
+
+	// Open model picker, add a custom model ID, and return.
+	pressSpecial(model, tea.KeyTab) // -> Models field
+	pressSpecial(model, tea.KeyEnter)
+	if model.mode != viewModelPicker {
+		t.Fatalf("mode = %v, want model picker", model.mode)
+	}
+	pressSpecial(model, tea.KeyCtrlA)
+	pressRunes(model, "custom/my-coding-model")
+	pressSpecial(model, tea.KeyEnter)
+	pressSpecial(model, tea.KeyEsc)
+	if model.mode != viewProviderForm {
+		t.Fatalf("mode = %v, want provider form after model picker", model.mode)
+	}
+
+	// Add a dynamic header and return.
+	pressSpecial(model, tea.KeyTab) // -> Headers field
+	pressSpecial(model, tea.KeyEnter)
+	if model.mode != viewHeaders {
+		t.Fatalf("mode = %v, want headers editor", model.mode)
+	}
+	pressRunes(model, "a")
+	pressRunes(model, "X-Session-Id")
+	pressSpecial(model, tea.KeyEnter)
+	pressRunes(model, "{{session.id}}")
+	pressSpecial(model, tea.KeyEnter)
+	pressKey(model, tea.KeyMsg{Type: tea.KeySpace}) // toggle dynamic = true
+	pressSpecial(model, tea.KeyEnter)
+	pressSpecial(model, tea.KeyEsc)
+
+	// Save provider.
+	pressSpecial(model, tea.KeyCtrlS)
+	if model.mode != viewDashboard {
+		t.Fatalf("mode = %v, notice = %q, want dashboard after save", model.mode, model.notice.text)
+	}
+	if strings.Contains(model.View(), secret) {
+		t.Fatal("plaintext API key leaked in dashboard view")
+	}
+
+	configs := model.Configs()
+	if len(configs) != 1 {
+		t.Fatalf("configs len = %d, want 1", len(configs))
+	}
+	if !configs[0].APIKeySet || configs[0].APIKey != "" {
+		t.Fatalf("public config key state invalid: apiKeySet=%v apiKey=%q", configs[0].APIKeySet, configs[0].APIKey)
+	}
+	hasCustom := false
+	for _, m := range configs[0].Models {
+		if m.ID == "custom/my-coding-model" {
+			hasCustom = true
+			break
+		}
+	}
+	if !hasCustom {
+		t.Fatalf("saved models missing custom model: %+v", configs[0].Models)
+	}
+	if len(configs[0].Headers) != 1 || !configs[0].Headers[0].Dynamic {
+		t.Fatalf("saved headers = %+v, want 1 dynamic header", configs[0].Headers)
+	}
+
+	// Reopen for edit without re-entering API key: secret stays masked and preserved in SQLite.
+	pressSpecial(model, tea.KeyEnter)
+	if model.mode != viewProviderForm {
+		t.Fatalf("mode = %v, want edit form", model.mode)
+	}
+	if strings.Contains(model.View(), secret) {
+		t.Fatal("plaintext API key leaked when reopening edit form")
+	}
+	pressRunes(model, " Team")
+	pressSpecial(model, tea.KeyCtrlS)
+	if model.mode != viewDashboard {
+		t.Fatalf("edit save failed: %q", model.notice.text)
+	}
+
+	stored, err := store.GetProviderConfig(context.Background(), configs[0].ID)
+	if err != nil {
+		t.Fatalf("GetProviderConfig: %v", err)
+	}
+	if stored.APIKey != secret {
+		t.Fatalf("stored API key was not preserved on edit")
+	}
+	if stored.Name != "OpenRouter Team" {
+		t.Fatalf("updated name = %q, want OpenRouter Team", stored.Name)
+	}
+}
+
+func TestCatalogRefreshSuccessAndFailurePreservation(t *testing.T) {
+	embedded, err := presets.Embedded()
+	if err != nil {
+		t.Fatalf("Embedded: %v", err)
+	}
+	updated := embedded.Clone()
+	updated.GeneratedAt = "2026-03-01T00:00:00Z"
+
+	fake := &fakePresetManager{
+		cat:        embedded,
+		source:     presets.SourceEmbedded,
+		refreshCat: updated,
+	}
+	model, _, _ := newTestModel(t, fake, nil)
+
+	// Successful refresh updates catalog & source.
+	cmd := pressKey(model, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	runCmd(model, cmd)
+	if model.PresetSource() != presets.SourceCached {
+		t.Fatalf("source after refresh = %q, want %q", model.PresetSource(), presets.SourceCached)
+	}
+	if model.presetCatalog.GeneratedAt != "2026-03-01T00:00:00Z" {
+		t.Fatalf("GeneratedAt = %q", model.presetCatalog.GeneratedAt)
+	}
+
+	// Failed refresh reports error and keeps previous cached catalog.
+	fake.refreshErr = errors.New("upstream unavailable")
+	cmd = pressKey(model, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	runCmd(model, cmd)
+	if model.notice.kind != noticeErr || !strings.Contains(model.notice.text, "upstream unavailable") {
+		t.Fatalf("expected error notice, got %+v", model.notice)
+	}
+	if model.PresetSource() != presets.SourceCached || model.presetCatalog.GeneratedAt != "2026-03-01T00:00:00Z" {
+		t.Fatal("failed refresh corrupted previous cached catalog")
+	}
+}
+
+func TestLiveDiscoveryAndManualFallback(t *testing.T) {
+	var failProbe bool
+	discover := func(_ context.Context, _ presets.DiscoveryRequest) ([]provider.ModelInfo, error) {
+		if failProbe {
+			return nil, errors.New("connection refused")
+		}
+		return []provider.ModelInfo{
+			{ID: "qwen2.5-coder:32b", Name: "qwen2.5-coder:32b"},
+		}, nil
+	}
+
+	model, _, _ := newTestModel(t, nil, discover)
+
+	// Open Ollama preset (local -> starts focused on Models field).
+	pressRunes(model, "a")
+	pressRunes(model, "ollama")
+	pressSpecial(model, tea.KeyEnter)
+	if model.mode != viewProviderForm {
+		t.Fatalf("mode = %v, want provider form", model.mode)
+	}
+
+	// Live probe succeeds and auto-selects discovered models.
+	cmd := pressSpecial(model, tea.KeyCtrlF)
+	runCmd(model, cmd)
+	if model.mode != viewModelPicker {
+		t.Fatalf("mode = %v, want model picker", model.mode)
+	}
+	if len(model.form.models) != 1 || model.form.models[0].ID != "qwen2.5-coder:32b" {
+		t.Fatalf("discovered models = %+v", model.form.models)
+	}
+
+	// Failing probe reports error and still allows manual model addition + save.
+	failProbe = true
+	cmd = pressSpecial(model, tea.KeyCtrlF)
+	runCmd(model, cmd)
+	if model.notice.kind != noticeErr || !strings.Contains(model.notice.text, "connection refused") {
+		t.Fatalf("expected discovery failure notice, got %+v", model.notice)
+	}
+	pressSpecial(model, tea.KeyCtrlA)
+	pressRunes(model, "manual-local-model")
+	pressSpecial(model, tea.KeyEnter)
+	pressSpecial(model, tea.KeyEsc)
+	pressSpecial(model, tea.KeyCtrlS)
+	if model.mode != viewDashboard || len(model.Configs()) != 1 {
+		t.Fatalf("save after manual fallback failed: mode=%v configs=%d notice=%q", model.mode, len(model.Configs()), model.notice.text)
+	}
+}
+
+func TestInUseProviderBlocksDeleteAndDisable(t *testing.T) {
+	model, cat, store := newTestModel(t, nil, nil)
+
+	inUseCfg, err := cat.Create(context.Background(), provider.ConfigInput{
+		Name:   "Pinned Provider",
+		Format: provider.FormatOpenAIResponses,
+		Models: []provider.ModelInfo{{ID: "gpt-5", Name: "GPT-5"}},
+	})
+	if err != nil {
+		t.Fatalf("Create pinned: %v", err)
+	}
+	unusedCfg, err := cat.Create(context.Background(), provider.ConfigInput{
+		Name:   "Unused Provider",
+		Format: provider.FormatAnthropic,
+		Models: []provider.ModelInfo{{ID: "claude-sonnet-4-5", Name: "Claude Sonnet 4.5"}},
+	})
+	if err != nil {
+		t.Fatalf("Create unused: %v", err)
+	}
+
+	now := time.Now().UTC()
+	if err := store.CreateThread(context.Background(), &app.Thread{
+		ID:         "th_1",
+		Title:      "Pinned thread",
+		Provider:   inUseCfg.ID,
+		Model:      "gpt-5",
+		AccessMode: app.AccessAsk,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}); err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+	model.reloadConfigs()
+
+	// Cursor is on Pinned Provider: both disable and delete are blocked.
+	pressRunes(model, "t")
+	if model.notice.kind != noticeErr || !strings.Contains(model.notice.text, "existing threads") {
+		t.Fatalf("expected in-use disable block, got %+v", model.notice)
+	}
+	pressRunes(model, "d")
+	if model.confirmDelete || model.notice.kind != noticeErr {
+		t.Fatalf("expected in-use delete block, confirm=%v notice=%+v", model.confirmDelete, model.notice)
+	}
+
+	// Move to Unused Provider: toggle disable works, then delete works with confirmation.
+	pressSpecial(model, tea.KeyDown)
+	pressRunes(model, "t")
+	if !model.Configs()[1].Disabled {
+		t.Fatal("expected unused provider to be disabled")
+	}
+	pressRunes(model, "d")
+	if !model.confirmDelete || model.deleteTarget.ID != unusedCfg.ID {
+		t.Fatalf("expected delete confirmation for %s", unusedCfg.ID)
+	}
+	pressRunes(model, "y")
+	if len(model.Configs()) != 1 || model.Configs()[0].ID != inUseCfg.ID {
+		t.Fatalf("remaining configs = %+v, want only pinned provider", model.Configs())
+	}
+}
