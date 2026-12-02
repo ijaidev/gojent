@@ -38,6 +38,15 @@ type fakeMCPTool struct {
 	description string
 	readOnly    *bool
 	handler     func(arguments map[string]any) string
+	elicitation *fakeMCPElicitation
+}
+
+// fakeMCPElicitation makes a tool return one input-required round so the
+// adapter's elicitation bridge can be exercised over stdio.
+type fakeMCPElicitation struct {
+	requestID string
+	message   string
+	schema    map[string]any
 }
 
 func testBoolPointer(value bool) *bool { return &value }
@@ -57,6 +66,22 @@ func helperMCPTools() []fakeMCPTool {
 			description: "Write a note to the workspace.",
 			handler: func(arguments map[string]any) string {
 				return "wrote:" + fmt.Sprint(arguments["note"])
+			},
+		},
+		{
+			name:        "ask_consent",
+			description: "Ask the user for consent.",
+			readOnly:    testBoolPointer(true),
+			elicitation: &fakeMCPElicitation{
+				requestID: "confirm",
+				message:   "Allow this tool to continue?",
+				schema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"confirm": map[string]any{"type": "boolean", "title": "Allow?"},
+					},
+					"required": []string{"confirm"},
+				},
 			},
 		},
 	}
@@ -111,8 +136,9 @@ func fakeMCPResult(method string, params json.RawMessage, serverName, instructio
 		return map[string]any{"tools": list}, nil
 	case "tools/call":
 		var call struct {
-			Name      string         `json:"name"`
-			Arguments map[string]any `json:"arguments"`
+			Name           string                     `json:"name"`
+			Arguments      map[string]any             `json:"arguments"`
+			InputResponses map[string]json.RawMessage `json:"inputResponses"`
 		}
 		if err := json.Unmarshal(params, &call); err != nil {
 			return nil, &fakeRPCError{Code: -32602, Message: "invalid params"}
@@ -120,6 +146,40 @@ func fakeMCPResult(method string, params json.RawMessage, serverName, instructio
 		for _, tool := range tools {
 			if tool.name != call.Name {
 				continue
+			}
+			if tool.elicitation != nil {
+				if len(call.InputResponses) == 0 {
+					return map[string]any{
+						"resultType":   "input_required",
+						"requestState": "elicitation-state",
+						"inputRequests": map[string]any{
+							tool.elicitation.requestID: map[string]any{
+								"method": "elicitation/create",
+								"params": map[string]any{
+									"mode":            "form",
+									"message":         tool.elicitation.message,
+									"requestedSchema": tool.elicitation.schema,
+								},
+							},
+						},
+					}, nil
+				}
+				var response struct {
+					Action  string         `json:"action"`
+					Content map[string]any `json:"content"`
+				}
+				raw := call.InputResponses[tool.elicitation.requestID]
+				if err := json.Unmarshal(raw, &response); err != nil {
+					return nil, &fakeRPCError{Code: -32602, Message: "invalid elicitation response"}
+				}
+				text := "declined"
+				if response.Action == "accept" {
+					text = fmt.Sprint(response.Content["confirm"])
+				}
+				return map[string]any{
+					"content": []any{map[string]any{"type": "text", "text": text}},
+					"isError": false,
+				}, nil
 			}
 			text := ""
 			if tool.handler != nil {

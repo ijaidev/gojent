@@ -19,10 +19,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/ijaidev/gojent/codjent/internal/app"
 	"github.com/ijaidev/gojent/codjent/internal/provider"
 	"github.com/ijaidev/gojent/core/llm"
+	"github.com/ijaidev/gojent/core/tool"
 	"github.com/ijaidev/gojent/mcp"
 )
 
@@ -45,6 +47,10 @@ type Server struct {
 	requestMu     sync.Mutex
 	nextRequestID int64
 	requests      map[string]chan rpcResponse
+
+	// formElicitation records the client's advertised form elicitation mode
+	// from initialize. It gates ask_user and the MCP elicitation bridge.
+	formElicitation atomic.Bool
 }
 
 type session struct {
@@ -53,6 +59,8 @@ type session struct {
 	roots         []string
 	resolvedRoots []string
 	mcp           *sessionMCP
+	tasks         *sessionTasks
+	askUser       tool.Tool
 
 	mu          sync.Mutex
 	activeRun   string
@@ -232,6 +240,7 @@ func (s *Server) initialize(raw json.RawMessage) (any, *rpcError) {
 			},
 		}
 	}
+	s.setClientCapabilities(params.Capabilities)
 
 	capabilities := map[string]any{
 		"session": map[string]any{
@@ -286,21 +295,12 @@ func (s *Server) newSession(ctx context.Context, raw json.RawMessage) (any, *rpc
 			mcpConfigs[index].Dir = cwd
 		}
 	}
-	mcpSession, statuses, mcpErr := connectSessionMCP(ctx, mcpConfigs)
-	if mcpErr != nil {
-		_ = mcpSession.close()
-		// Connection failures are reported per server in statuses; an error
-		// here is a configuration problem. Keep values out of the response.
-		s.logger.Printf("session/new: mcp configuration: %v", mcpErr)
-		return nil, invalidParams("mcpServers: invalid configuration")
-	}
 
 	thread, err := s.service.CreateThread(ctx, app.CreateThreadInput{
 		Cwd:            cwd,
 		AdditionalDirs: additionalDirs,
 	})
 	if err != nil {
-		_ = mcpSession.close()
 		return nil, mapAppError(err, "")
 	}
 
@@ -310,10 +310,33 @@ func (s *Server) newSession(ctx context.Context, raw json.RawMessage) (any, *rpc
 		cwd:           thread.Cwd,
 		roots:         roots,
 		resolvedRoots: resolveSessionRoots(roots),
-		mcp:           mcpSession,
 		idempotent:    make(map[string]string),
 		permissions:   make(map[string]string),
 	}
+	sess.tasks, err = newSessionTasks(s, sess)
+	if err != nil {
+		s.discardNewSession(ctx, thread.ID)
+		return nil, internalError(err)
+	}
+	if s.formElicitation.Load() {
+		sess.askUser, err = newAskUserTool(s, sess)
+		if err != nil {
+			s.discardNewSession(ctx, thread.ID)
+			return nil, internalError(err)
+		}
+	}
+
+	mcpSession, statuses, mcpErr := connectSessionMCP(ctx, mcpConfigs, s.mcpElicitationHandler(sess))
+	if mcpErr != nil {
+		_ = mcpSession.close()
+		s.discardNewSession(ctx, thread.ID)
+		// Connection failures are reported per server in statuses; an error
+		// here is a configuration problem. Keep values out of the response.
+		s.logger.Printf("session/new: mcp configuration: %v", mcpErr)
+		return nil, invalidParams("mcpServers: invalid configuration")
+	}
+	sess.mcp = mcpSession
+
 	s.mu.Lock()
 	s.sessions[thread.ID] = sess
 	s.mu.Unlock()
@@ -326,6 +349,14 @@ func (s *Server) newSession(ctx context.Context, raw json.RawMessage) (any, *rpc
 		"sessionId":     thread.ID,
 		"configOptions": s.configOptions(thread),
 	}, nil
+}
+
+// discardNewSession removes a thread created before session setup finished, so
+// a failed MCP connection or tool build leaves no orphan behind.
+func (s *Server) discardNewSession(ctx context.Context, threadID string) {
+	if err := s.service.DeleteThread(context.WithoutCancel(ctx), threadID); err != nil {
+		s.logger.Printf("session/new: discard thread %s: %v", threadID, err)
+	}
 }
 
 // logMCPStatuses reports failed servers without environment values, headers, or

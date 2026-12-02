@@ -9,6 +9,7 @@ import (
 
 	"github.com/ijaidev/gojent/codjent/internal/app"
 	"github.com/ijaidev/gojent/core/llm"
+	"github.com/ijaidev/gojent/core/tool"
 )
 
 func (s *Server) prompt(ctx context.Context, raw json.RawMessage) (any, *rpcError) {
@@ -39,12 +40,22 @@ func (s *Server) prompt(ctx context.Context, raw json.RawMessage) (any, *rpcErro
 		return nil, rpcErr
 	}
 
-	permissions := newRunPermissions()
+	thread, err := s.service.GetThread(ctx, sess.id)
+	if err != nil {
+		return nil, mapAppError(err, sess.id)
+	}
+	planMode := thread.Thread.CollaborationMode == app.CollaborationPlan
+	instructions := sess.mcpInstructions()
+	if planMode {
+		instructions = append(instructions, planModeInstructions)
+	}
+
+	permissions := newRunPermissions(planMode)
 	run, err := s.service.StartMessageWith(ctx, sess.id, app.StartMessageInput{
 		Content:      content,
 		Attachments:  attachments,
-		Tools:        sess.mcpTools(),
-		Instructions: sess.mcpInstructions(),
+		Tools:        sess.runTools(),
+		Instructions: instructions,
 		Approval: func(ctx context.Context, req app.ToolApprovalRequest) (app.ToolApprovalDecision, error) {
 			return s.approveTool(ctx, sess, permissions, req)
 		},
@@ -198,6 +209,28 @@ func imageExtension(mimeType string) string {
 	default:
 		return ""
 	}
+}
+
+// runTools is the complete transport-provided tool set for one ACP run: the
+// session's task tracker, its MCP servers, and ask_user when the client
+// supports form elicitation.
+func (sess *session) runTools() []tool.Tool {
+	count := len(sess.mcpTools())
+	if sess.tasks != nil {
+		count += len(sess.tasks.tools)
+	}
+	if sess.askUser != nil {
+		count++
+	}
+	tools := make([]tool.Tool, 0, count)
+	if sess.tasks != nil {
+		tools = append(tools, sess.tasks.tools...)
+	}
+	tools = append(tools, sess.mcpTools()...)
+	if sess.askUser != nil {
+		tools = append(tools, sess.askUser)
+	}
+	return tools
 }
 
 func (s *Server) streamRun(ctx context.Context, sess *session, runID string, permissions *runPermissions) {

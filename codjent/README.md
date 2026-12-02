@@ -108,6 +108,19 @@ or the healthy servers from working, and every session client is closed when
 the ACP connection ends. MCP environment values and HTTP headers are never
 written to ACP updates, errors, logs, or transcripts.
 
+Every ACP session registers Gojent's `task_create`, `task_list`, and
+`task_update` tools and publishes the session's checklist with `plan_update`
+notifications whenever a task is created or updated. Switching
+`collaboration_mode` to `plan` appends planning instructions and blocks
+mutating filesystem, process, and non-read-only MCP tools while keeping read,
+search, task, and question tools available.
+
+When a client advertises `capabilities.elicitation.form`, the session also
+registers an `ask_user` tool that sends `elicitation/create` form requests and
+returns the submitted answers. MCP server elicitations are bridged to the same
+form flow; declined, cancelled, URL-mode, and unsupported requests fail the
+tool call cleanly without ending the turn.
+
 It also advertises `capabilities.providers` and implements `providers/list`,
 `providers/set`, and `providers/disable` against the SQLite provider catalog.
 Provider headers are write-only: they are stored but never returned by
@@ -122,8 +135,7 @@ In ACP sessions every mutating tool (`write_file`, `edit_file`,
 and `reject_always`; the always choices are remembered for that session only.
 `tool_call` and `tool_call_update` updates report the ACP `kind`, descriptive
 titles, affected `locations`, and inline `diff` blocks for file writes and
-edits. Plan-mode enforcement and session list/resume/fork/delete are later
-milestones.
+edits. Session list/resume/fork/delete are later milestones.
 
 ## Frontend
 
