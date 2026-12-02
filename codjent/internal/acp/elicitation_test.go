@@ -49,6 +49,30 @@ func schemaProperties(t *testing.T, params map[string]any) map[string]any {
 	return properties
 }
 
+func TestFormElicitationCapabilityShapes(t *testing.T) {
+	cases := map[string]struct {
+		raw  string
+		want bool
+	}{
+		"object":   {raw: `{}`, want: true},
+		"true":     {raw: `true`, want: true},
+		"false":    {raw: `false`, want: false},
+		"null":     {raw: `null`, want: false},
+		"missing":  {raw: ``, want: false},
+		"string":   {raw: `"yes"`, want: false},
+		"array":    {raw: `[]`, want: false},
+		"number":   {raw: `1`, want: false},
+		"bad-json": {raw: `{`, want: false},
+	}
+	for name, testCase := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := formElicitationEnabled(json.RawMessage(testCase.raw)); got != testCase.want {
+				t.Fatalf("formElicitationEnabled(%q) = %v, want %v", testCase.raw, got, testCase.want)
+			}
+		})
+	}
+}
+
 func TestAskUserFormElicitationRoundTripAndSchema(t *testing.T) {
 	requests := &requestLog{}
 	h := newHarness(t, recordingModel(requests,
@@ -187,33 +211,49 @@ func TestAskUserDeclineAndCancelStayNonFatal(t *testing.T) {
 }
 
 func TestAskUserIsNotRegisteredWithoutFormCapability(t *testing.T) {
-	requests := &requestLog{}
-	h := newHarness(t, recordingModel(requests,
-		toolCallStep(askUserCall("call_ask",
-			map[string]any{"id": "name", "question": "Your name?", "type": "text"},
-		)),
-		textStep("done"),
-	))
-	initializeHarnessWith(t, h, map[string]any{})
-	sessionID := createSession(t, h, 2, t.TempDir(), nil)
-	promptText(h, 3, sessionID, "ask me")
+	cases := map[string]map[string]any{
+		"missing": {},
+		"form-false": {
+			"elicitation": map[string]any{"form": false},
+		},
+		"form-null": {
+			"elicitation": map[string]any{"form": nil},
+		},
+		"elicitation-empty": {
+			"elicitation": map[string]any{},
+		},
+	}
+	for name, capabilities := range cases {
+		t.Run(name, func(t *testing.T) {
+			requests := &requestLog{}
+			h := newHarness(t, recordingModel(requests,
+				toolCallStep(askUserCall("call_ask",
+					map[string]any{"id": "name", "question": "Your name?", "type": "text"},
+				)),
+				textStep("done"),
+			))
+			initializeHarnessWith(t, h, capabilities)
+			sessionID := createSession(t, h, 2, t.TempDir(), nil)
+			promptText(h, 3, sessionID, "ask me")
 
-	trace := h.drainInteractive(func(permission map[string]any) string {
-		t.Fatalf("ask_user requested permission: %v", permission)
-		return ""
-	}, func(map[string]any) map[string]any {
-		t.Fatal("elicitation/create was sent without form capability")
-		return nil
-	})
-	if len(trace.elicitations) != 0 {
-		t.Fatalf("elicitation requests = %d, want 0", len(trace.elicitations))
-	}
-	if status := trace.lastUpdate("call_ask")["status"]; status != "failed" {
-		t.Fatalf("unregistered ask_user status = %v, want failed", status)
-	}
-	logged := requests.all()
-	if len(logged) == 0 || containsTool(requestTools(logged[0]), "ask_user") {
-		t.Fatalf("run tools = %v, want no ask_user", requestTools(logged[0]))
+			trace := h.drainInteractive(func(permission map[string]any) string {
+				t.Fatalf("ask_user requested permission: %v", permission)
+				return ""
+			}, func(map[string]any) map[string]any {
+				t.Fatal("elicitation/create was sent without form capability")
+				return nil
+			})
+			if len(trace.elicitations) != 0 {
+				t.Fatalf("elicitation requests = %d, want 0", len(trace.elicitations))
+			}
+			if status := trace.lastUpdate("call_ask")["status"]; status != "failed" {
+				t.Fatalf("unregistered ask_user status = %v, want failed", status)
+			}
+			logged := requests.all()
+			if len(logged) == 0 || containsTool(requestTools(logged[0]), "ask_user") {
+				t.Fatalf("run tools = %v, want no ask_user", requestTools(logged[0]))
+			}
+		})
 	}
 }
 

@@ -58,6 +58,7 @@ func planEntries(t *testing.T, update map[string]any) []any {
 func TestPlanModeDeniesMutatingToolsAndEmitsTaskUpdates(t *testing.T) {
 	cwd := t.TempDir()
 	target := filepath.Join(cwd, "note.txt")
+	execMarker := filepath.Join(cwd, "exec-ran")
 	writeTempFile(t, target, "alpha\n")
 
 	requests := &requestLog{}
@@ -65,7 +66,7 @@ func TestPlanModeDeniesMutatingToolsAndEmitsTaskUpdates(t *testing.T) {
 		toolCallStep(
 			llm.ToolCall{CallID: "call_read", Name: "read_file", Input: json.RawMessage(`{"path":"note.txt"}`)},
 			writeFileCall("call_write", "note.txt", "changed\n"),
-			executeCommandCall("call_exec", "echo should-not-run"),
+			executeCommandCall("call_exec", "touch "+execMarker),
 			taskCreateCall("call_create", "Inspect the workspace"),
 			taskUpdateCall("call_update", "1", "in_progress"),
 		),
@@ -110,6 +111,9 @@ func TestPlanModeDeniesMutatingToolsAndEmitsTaskUpdates(t *testing.T) {
 	if string(content) != "alpha\n" {
 		t.Fatalf("plan mode changed the workspace: %q", content)
 	}
+	if _, err := os.Stat(execMarker); !os.IsNotExist(err) {
+		t.Fatalf("denied execute_command produced a side effect: %v", err)
+	}
 
 	if len(trace.plans) != 2 {
 		t.Fatalf("plan_update count = %d, want 2: %v", len(trace.plans), trace.plans)
@@ -120,7 +124,7 @@ func TestPlanModeDeniesMutatingToolsAndEmitsTaskUpdates(t *testing.T) {
 	}
 	firstEntry, _ := first[0].(map[string]any)
 	if firstEntry["content"] != "Inspect the workspace" || firstEntry["status"] != "pending" ||
-		firstEntry["priority"] == "" {
+		firstEntry["priority"] != "medium" {
 		t.Fatalf("first plan entry = %v", firstEntry)
 	}
 	second := planEntries(t, trace.plans[1])
@@ -128,7 +132,7 @@ func TestPlanModeDeniesMutatingToolsAndEmitsTaskUpdates(t *testing.T) {
 		t.Fatalf("second plan entries = %v", second)
 	}
 	secondEntry, _ := second[0].(map[string]any)
-	if secondEntry["status"] != "in_progress" {
+	if secondEntry["status"] != "in_progress" || secondEntry["priority"] != "medium" {
 		t.Fatalf("second plan entry = %v", secondEntry)
 	}
 
@@ -145,6 +149,43 @@ func TestPlanModeDeniesMutatingToolsAndEmitsTaskUpdates(t *testing.T) {
 		if !containsTool(names, want) {
 			t.Fatalf("run tools = %v, want %q", names, want)
 		}
+	}
+}
+
+func TestTaskUpdateRejectsUnknownStatus(t *testing.T) {
+	h := newHarness(t, scriptedModel(
+		toolCallStep(
+			taskCreateCall("call_create", "Inspect the workspace"),
+			taskUpdateCall("call_update", "1", "done"),
+			llm.ToolCall{CallID: "call_list", Name: "task_list", Input: json.RawMessage(`{}`)},
+		),
+		textStep("done"),
+	))
+	initializeHarness(t, h)
+	sessionID := createSession(t, h, 2, t.TempDir(), nil)
+	promptText(h, 3, sessionID, "update the task")
+
+	trace := h.drain(func(permission map[string]any) string {
+		t.Fatalf("task tools requested permission: %v", permission)
+		return ""
+	})
+	if status := trace.lastUpdate("call_create")["status"]; status != "completed" {
+		t.Fatalf("task_create status = %v, want completed", status)
+	}
+	if status := trace.lastUpdate("call_update")["status"]; status != "failed" {
+		t.Fatalf("invalid task_update status = %v, want failed", status)
+	}
+	if output, _ := trace.lastUpdate("call_update")["rawOutput"].(string); !strings.Contains(output, "invalid status") {
+		t.Fatalf("task_update failure = %q, want an invalid-status error", output)
+	}
+	if status := trace.lastUpdate("call_list")["status"]; status != "completed" {
+		t.Fatalf("task_list status = %v, want completed", status)
+	}
+	if output, _ := trace.lastUpdate("call_list")["rawOutput"].(string); !strings.Contains(output, `"status":"pending"`) {
+		t.Fatalf("task_list output = %q, want the task still pending", output)
+	}
+	if len(trace.plans) != 1 {
+		t.Fatalf("plan_update count = %d, want only the create update", len(trace.plans))
 	}
 }
 
@@ -182,6 +223,7 @@ func TestPlanModeAllowsAskUserElicitation(t *testing.T) {
 
 func TestPlanModeDeniesNonReadOnlyMCPTools(t *testing.T) {
 	cwd := t.TempDir()
+	effectMarker := filepath.Join(cwd, "mcp-ran")
 	h := newHarness(t, scriptedModel(
 		toolCallStep(
 			llm.ToolCall{
@@ -200,7 +242,7 @@ func TestPlanModeDeniesNonReadOnlyMCPTools(t *testing.T) {
 	initializeHarness(t, h)
 	response, _ := h.call(2, "session/new", map[string]any{
 		"cwd":        cwd,
-		"mcpServers": []any{helperServer(helperEnv())},
+		"mcpServers": []any{helperServer(helperEnv("CODJENT_MCP_EFFECT_FILE=" + effectMarker))},
 	})
 	sessionID, _ := resultOf(t, response)["sessionId"].(string)
 	setCollaborationMode(t, h, 3, sessionID, "plan")
@@ -221,5 +263,8 @@ func TestPlanModeDeniesNonReadOnlyMCPTools(t *testing.T) {
 	}
 	if output, _ := trace.lastUpdate("call_write")["rawOutput"].(string); !strings.Contains(output, "Plan mode") {
 		t.Fatalf("MCP denial = %q, want plan-mode feedback", output)
+	}
+	if _, err := os.Stat(effectMarker); !os.IsNotExist(err) {
+		t.Fatalf("denied MCP tool produced a side effect: %v", err)
 	}
 }

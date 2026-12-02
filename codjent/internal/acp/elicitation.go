@@ -225,12 +225,33 @@ func (s *Server) setClientCapabilities(raw json.RawMessage) {
 			Form json.RawMessage `json:"form"`
 		} `json:"elicitation"`
 	}
-	form := false
-	if len(raw) > 0 && string(raw) != "null" {
-		if err := json.Unmarshal(raw, &capabilities); err == nil {
-			value := strings.TrimSpace(string(capabilities.Elicitation.Form))
-			form = value != "" && value != "null"
-		}
+	if len(raw) == 0 || string(raw) == "null" {
+		s.formElicitation.Store(false)
+		return
 	}
-	s.formElicitation.Store(form)
+	if err := json.Unmarshal(raw, &capabilities); err != nil {
+		s.formElicitation.Store(false)
+		return
+	}
+	s.formElicitation.Store(formElicitationEnabled(capabilities.Elicitation.Form))
+}
+
+// formElicitationEnabled accepts only an explicit capability object or true.
+// False, null, missing, and malformed values stay disabled.
+func formElicitationEnabled(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var value any
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return false
+	}
+	switch value := value.(type) {
+	case bool:
+		return value
+	case map[string]any:
+		return true
+	default:
+		return false
+	}
 }

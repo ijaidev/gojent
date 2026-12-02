@@ -1,6 +1,7 @@
 package acp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -21,19 +22,47 @@ const (
 // collaboration mode is plan.
 const planModeInstructions = `Plan mode is active. Investigate the workspace with read-only tools, but do not modify files, run commands, or call mutating MCP tools. Build and refine a checklist with task_create, task_list, and task_update. Present the plan and wait for the user to switch to Default mode before implementing. Mutating tool calls are blocked and will fail while Plan mode is active.`
 
-// planNotifyingTool wraps a task tool and publishes the tracker after a
-// successful mutation. The tracker itself stays unchanged.
+// planNotifyingTool wraps a task tool, optionally validates its arguments, and
+// publishes the tracker after a successful mutation. The tracker itself stays
+// unchanged.
 type planNotifyingTool struct {
 	tool.Tool
-	notify func()
+	validate func(tool.Call) error
+	notify   func()
 }
 
 func (t *planNotifyingTool) Execute(ctx context.Context, call tool.Call) (tool.Result, error) {
+	if t.validate != nil {
+		if err := t.validate(call); err != nil {
+			return tool.Result{}, err
+		}
+	}
 	result, err := t.Tool.Execute(ctx, call)
 	if err == nil && t.notify != nil {
 		t.notify()
 	}
 	return result, err
+}
+
+// validateTaskUpdateStatus rejects statuses the task tracker does not define so
+// the tracker and published plan never diverge.
+func validateTaskUpdateStatus(call tool.Call) error {
+	arguments := bytes.TrimSpace(call.Arguments)
+	if len(arguments) == 0 || bytes.Equal(arguments, []byte("null")) {
+		return nil
+	}
+	var input struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(arguments, &input); err != nil {
+		return fmt.Errorf("task_update: invalid arguments: %w", err)
+	}
+	switch task.Status(input.Status) {
+	case "", task.StatusPending, task.StatusInProgress, task.StatusCompleted, task.StatusCanceled:
+		return nil
+	default:
+		return fmt.Errorf("task_update: invalid status %q", input.Status)
+	}
 }
 
 // sessionTasks owns one session's Gojent task tracker and its tools.
@@ -56,12 +85,16 @@ func newSessionTasks(s *Server, sess *session) (*sessionTasks, error) {
 		case "task_list":
 			tasks.list = candidate
 		case "task_create", "task_update":
-			tools[index] = &planNotifyingTool{
+			wrapped := &planNotifyingTool{
 				Tool: candidate,
 				notify: func() {
 					s.notifyPlanUpdate(sess)
 				},
 			}
+			if candidate.Spec().Name == "task_update" {
+				wrapped.validate = validateTaskUpdateStatus
+			}
+			tools[index] = wrapped
 		}
 	}
 	tasks.tools = tools

@@ -65,6 +65,9 @@ func helperMCPTools() []fakeMCPTool {
 			name:        "write_note",
 			description: "Write a note to the workspace.",
 			handler: func(arguments map[string]any) string {
+				if marker := os.Getenv("CODJENT_MCP_EFFECT_FILE"); marker != "" {
+					_ = os.WriteFile(marker, []byte(fmt.Sprint(arguments["note"])), 0o600)
+				}
 				return "wrote:" + fmt.Sprint(arguments["note"])
 			},
 		},
@@ -452,6 +455,7 @@ func TestSessionMCPConnectsHealthyAndReportsIdentity(t *testing.T) {
 
 func TestSessionMCPGatesNonReadOnlyTools(t *testing.T) {
 	cwd := t.TempDir()
+	effectMarker := filepath.Join(t.TempDir(), "write-note-effect")
 	h := newHarness(t, scriptedModel(
 		toolCallStep(
 			llm.ToolCall{
@@ -470,7 +474,7 @@ func TestSessionMCPGatesNonReadOnlyTools(t *testing.T) {
 	initializeHarness(t, h)
 	response, _ := h.call(2, "session/new", map[string]any{
 		"cwd":        cwd,
-		"mcpServers": []any{helperServer(helperEnv())},
+		"mcpServers": []any{helperServer(helperEnv("CODJENT_MCP_EFFECT_FILE=" + effectMarker))},
 	})
 	sessionID, _ := resultOf(t, response)["sessionId"].(string)
 	promptText(h, 3, sessionID, "call both tools")
@@ -493,6 +497,13 @@ func TestSessionMCPGatesNonReadOnlyTools(t *testing.T) {
 	}
 	if status := trace.lastUpdate("call_write")["status"]; status != "completed" {
 		t.Fatalf("write MCP tool status = %v", status)
+	}
+	effect, err := os.ReadFile(effectMarker)
+	if err != nil {
+		t.Fatalf("allowed MCP tool produced no side effect: %v", err)
+	}
+	if string(effect) != "change me" {
+		t.Fatalf("MCP tool side effect = %q", effect)
 	}
 }
 
