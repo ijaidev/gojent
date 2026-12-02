@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS provider_headers (
     name TEXT NOT NULL,
     value TEXT NOT NULL,
     dynamic INTEGER NOT NULL DEFAULT 0,
+    secret INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (provider_id, name)
 );
 
@@ -148,6 +149,10 @@ func New(ctx context.Context, path string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := migrateColumns(ctx, db, "provider_headers", providerHeaderColumnMigrations); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return store, nil
 }
 
@@ -171,6 +176,12 @@ var threadColumnMigrations = []columnMigration{
 // ACP provider configuration could disable a provider.
 var providerColumnMigrations = []columnMigration{
 	{name: "disabled", statement: `ALTER TABLE providers ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0`},
+}
+
+// providerHeaderColumnMigrations are additive upgrades for databases created
+// before custom headers could be marked secret.
+var providerHeaderColumnMigrations = []columnMigration{
+	{name: "secret", statement: `ALTER TABLE provider_headers ADD COLUMN secret INTEGER NOT NULL DEFAULT 0`},
 }
 
 func migrateColumns(ctx context.Context, db *sql.DB, table string, migrations []columnMigration) error {

@@ -302,12 +302,28 @@ func (c *Catalog) Upsert(ctx context.Context, id string, input provider.ConfigIn
 }
 
 func applyConfigInput(config *provider.Config, input provider.ConfigInput) {
+	existingSecrets := make(map[string]string, len(config.Headers))
+	for _, h := range config.Headers {
+		if h.Secret && h.Value != "" {
+			existingSecrets[strings.ToLower(h.Name)] = h.Value
+		}
+	}
+
+	headers := slices.Clone(input.Headers)
+	for index := range headers {
+		if headers[index].Secret && headers[index].Value == "" {
+			if prev, ok := existingSecrets[strings.ToLower(headers[index].Name)]; ok {
+				headers[index].Value = prev
+			}
+		}
+	}
+
 	config.Name = input.Name
 	config.Format = input.Format
 	config.BaseURL = input.BaseURL
 	config.DefaultModel = input.DefaultModel
 	config.Models = slices.Clone(input.Models)
-	config.Headers = slices.Clone(input.Headers)
+	config.Headers = headers
 	switch {
 	case input.ClearAPIKey:
 		config.APIKey = ""
@@ -386,6 +402,20 @@ func (c *Catalog) InUse(ctx context.Context, id string) (bool, error) {
 }
 
 func (c *Catalog) reloadLocked(ctx context.Context) error {
+	// Probe data_version BEFORE listing configs so the recorded version can
+	// never be newer than the loaded snapshot if another process commits
+	// concurrently during ListProviderConfigs.
+	var (
+		probedVersion int64
+		hasProbe      bool
+	)
+	if versioned, ok := c.store.(versionedStore); ok {
+		if version, err := versioned.DataVersion(ctx); err == nil {
+			probedVersion = version
+			hasProbe = true
+		}
+	}
+
 	configs, err := c.store.ListProviderConfigs(ctx)
 	if err != nil {
 		return err
@@ -403,11 +433,9 @@ func (c *Catalog) reloadLocked(ctx context.Context) error {
 		}
 	}
 	c.configs = snapshot
-	if versioned, ok := c.store.(versionedStore); ok {
-		if version, err := versioned.DataVersion(ctx); err == nil {
-			c.lastDataVersion = version
-			c.hasDataVersion = true
-		}
+	if hasProbe {
+		c.lastDataVersion = probedVersion
+		c.hasDataVersion = true
 	}
 	return nil
 }

@@ -371,12 +371,13 @@ func TestInUseProviderBlocksDeleteAndDisable(t *testing.T) {
 }
 
 func TestSensitiveHeaderMaskedInInputAndList(t *testing.T) {
-	model, _, _ := newTestModel(t, nil, nil)
-	pressRunes(model, "c")
-	for range 5 {
-		pressSpecial(model, tea.KeyTab)
-	}
-	pressSpecial(model, tea.KeyEnter) // open Headers editor
+	model, _, store := newTestModel(t, nil, nil)
+	pressRunes(model, "a")
+	pressRunes(model, "openai")
+	pressSpecial(model, tea.KeyEnter)
+	pressSpecial(model, tea.KeyTab) // -> Models
+	pressSpecial(model, tea.KeyTab) // -> Headers
+	pressSpecial(model, tea.KeyEnter)
 
 	headerSecret := "Bearer sk-header-secret-999"
 	pressRunes(model, "a")
@@ -394,6 +395,59 @@ func TestSensitiveHeaderMaskedInInputAndList(t *testing.T) {
 	}
 	if !strings.Contains(model.View(), "••••••••") {
 		t.Fatalf("expected masked dots in headers list:\n%s", model.View())
+	}
+
+	// Add an arbitrary custom header explicitly marked as Secret (e.g. X-License).
+	customSecret := "lic-private-value-42"
+	pressRunes(model, "a")
+	pressRunes(model, "X-License")
+	pressSpecial(model, tea.KeyEnter)
+	pressRunes(model, customSecret)
+	pressSpecial(model, tea.KeyEnter)               // -> Dynamic
+	pressSpecial(model, tea.KeyEnter)               // -> Secret
+	pressKey(model, tea.KeyMsg{Type: tea.KeySpace}) // toggle secret = true
+	pressSpecial(model, tea.KeyEnter)               // add header
+	if strings.Contains(model.View(), customSecret) {
+		t.Fatal("custom secret header value leaked in headers list")
+	}
+
+	// Save provider, reopen it, and confirm both secret headers stay masked and
+	// preserve their stored values across an unrelated edit.
+	pressSpecial(model, tea.KeyEsc)   // -> Provider form
+	pressSpecial(model, tea.KeyCtrlS) // save
+	if model.mode != viewDashboard {
+		t.Fatalf("save failed: %q", model.notice.text)
+	}
+	if len(model.Configs()) != 1 {
+		t.Fatalf("configs len = %d, want 1", len(model.Configs()))
+	}
+	for _, h := range model.Configs()[0].Headers {
+		if !h.Secret || h.Value != "" {
+			t.Fatalf("public header leaked secret: %+v", h)
+		}
+	}
+
+	pressSpecial(model, tea.KeyEnter) // reopen edit form
+	pressRunes(model, " Edited")
+	for range 5 {
+		pressSpecial(model, tea.KeyTab)
+	}
+	pressSpecial(model, tea.KeyEnter) // reopen headers list
+	if strings.Contains(model.View(), headerSecret) || strings.Contains(model.View(), customSecret) {
+		t.Fatal("secret header leaked after reopening saved provider")
+	}
+	if strings.Count(model.View(), "••••••••") < 2 {
+		t.Fatalf("expected both reopened secret headers masked:\n%s", model.View())
+	}
+
+	pressSpecial(model, tea.KeyEsc)
+	pressSpecial(model, tea.KeyCtrlS) // save edit without modifying headers
+	stored, err := store.GetProviderConfig(context.Background(), model.Configs()[0].ID)
+	if err != nil {
+		t.Fatalf("GetProviderConfig: %v", err)
+	}
+	if len(stored.Headers) != 2 || stored.Headers[0].Value != headerSecret || stored.Headers[1].Value != customSecret {
+		t.Fatalf("stored secret headers not preserved on edit: %+v", stored.Headers)
 	}
 }
 

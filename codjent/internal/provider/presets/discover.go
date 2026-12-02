@@ -378,7 +378,7 @@ func hasSensitiveStaticHeader(headers []provider.Header) bool {
 		if h.Dynamic || strings.TrimSpace(h.Value) == "" {
 			continue
 		}
-		if IsSensitiveHeaderName(h.Name) {
+		if h.Secret || IsSensitiveHeaderName(h.Name) {
 			return true
 		}
 	}

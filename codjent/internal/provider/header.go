@@ -18,11 +18,13 @@ const (
 
 // Header is one HTTP header applied to provider requests. Static headers are
 // sent verbatim. A dynamic header's value is a template resolved from the run
-// context before every model call.
+// context before every model call. Secret headers are write-only and masked in
+// public views.
 type Header struct {
 	Name    string `json:"name"`
 	Value   string `json:"value"`
 	Dynamic bool   `json:"dynamic"`
+	Secret  bool   `json:"secret,omitempty"`
 }
 
 // headerPlaceholders is the set of supported dynamic template tokens. They are
@@ -85,6 +87,7 @@ func normalizeHeaders(format Format, headers []Header) ([]Header, error) {
 			Name:    canonical,
 			Value:   value,
 			Dynamic: header.Dynamic,
+			Secret:  header.Secret,
 		})
 	}
 	return normalized, nil

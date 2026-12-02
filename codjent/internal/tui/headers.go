@@ -40,11 +40,8 @@ func (m *Model) openHeadersEditor() {
 	m.clearNotice()
 }
 
-func (m *Model) headerIsMasked(name string) bool {
-	if presets.IsSensitiveHeaderName(name) {
-		return true
-	}
-	return m.form.maskedHeaders != nil && m.form.maskedHeaders[strings.ToLower(strings.TrimSpace(name))]
+func headerIsMasked(h provider.Header) bool {
+	return h.Secret || presets.IsSensitiveHeaderName(h.Name)
 }
 
 func (m *Model) syncHeaderValueMask() {
@@ -93,17 +90,13 @@ func (m *Model) updateHeaders(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.setNotice(noticeErr, "Header name is required.")
 				return m, nil
 			}
+			isSecret := m.headers.secret || presets.IsSensitiveHeaderName(name)
 			m.form.headers = append(m.form.headers, provider.Header{
 				Name:    name,
 				Value:   value,
 				Dynamic: m.headers.dynamic,
+				Secret:  isSecret,
 			})
-			if m.headers.secret || presets.IsSensitiveHeaderName(name) {
-				if m.form.maskedHeaders == nil {
-					m.form.maskedHeaders = make(map[string]bool)
-				}
-				m.form.maskedHeaders[strings.ToLower(name)] = true
-			}
 			m.headers.adding = false
 			m.headers.nameInput.SetValue("")
 			m.headers.valueInput.SetValue("")
@@ -220,9 +213,9 @@ func (m *Model) viewHeaders() string {
 				kind = "dynamic"
 			}
 			displayVal := h.Value
-			if m.headerIsMasked(h.Name) {
+			if headerIsMasked(h) {
 				displayVal = "••••••••"
-				kind += ", masked"
+				kind += ", secret"
 			}
 			line := fmt.Sprintf("%s: %s  %s", h.Name, displayVal, m.styles.muted.Render("["+kind+"]"))
 			if index == m.headers.cursor {

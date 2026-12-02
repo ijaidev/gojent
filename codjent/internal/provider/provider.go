@@ -164,8 +164,8 @@ func (in *ConfigInput) Normalize() error {
 	return nil
 }
 
-// Public returns a copy safe to serialize: the secret is cleared and
-// APIKeySet reflects whether one was stored.
+// Public returns a copy safe to serialize: the API key and secret header values
+// are cleared, and APIKeySet reflects whether a key was stored.
 func (c Config) Public() Config {
 	public := c
 	public.APIKey = ""
@@ -174,6 +174,11 @@ func (c Config) Public() Config {
 	public.Headers = slices.Clone(c.Headers)
 	if public.Headers == nil {
 		public.Headers = []Header{}
+	}
+	for index := range public.Headers {
+		if public.Headers[index].Secret {
+			public.Headers[index].Value = ""
+		}
 	}
 	return public
 }

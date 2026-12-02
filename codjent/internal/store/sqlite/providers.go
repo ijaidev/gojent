@@ -264,7 +264,7 @@ func insertProviderModels(ctx context.Context, tx *sql.Tx, config *provider.Conf
 
 func (s *Store) listProviderHeaders(ctx context.Context, providerID string) ([]provider.Header, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT name, value, dynamic FROM provider_headers
+		SELECT name, value, dynamic, secret FROM provider_headers
 		WHERE provider_id = ? ORDER BY position ASC`, providerID)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: list provider headers: %w", err)
@@ -276,11 +276,13 @@ func (s *Store) listProviderHeaders(ctx context.Context, providerID string) ([]p
 		var (
 			header  provider.Header
 			dynamic int
+			secret  int
 		)
-		if err := rows.Scan(&header.Name, &header.Value, &dynamic); err != nil {
+		if err := rows.Scan(&header.Name, &header.Value, &dynamic, &secret); err != nil {
 			return nil, fmt.Errorf("sqlite: scan provider header: %w", err)
 		}
 		header.Dynamic = dynamic != 0
+		header.Secret = secret != 0
 		headers = append(headers, header)
 	}
 	if err := rows.Err(); err != nil {
@@ -292,9 +294,9 @@ func (s *Store) listProviderHeaders(ctx context.Context, providerID string) ([]p
 func insertProviderHeaders(ctx context.Context, tx *sql.Tx, config *provider.Config) error {
 	for position, header := range config.Headers {
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO provider_headers (provider_id, position, name, value, dynamic)
-			VALUES (?, ?, ?, ?, ?)`,
-			config.ID, position, header.Name, header.Value, header.Dynamic,
+			INSERT INTO provider_headers (provider_id, position, name, value, dynamic, secret)
+			VALUES (?, ?, ?, ?, ?, ?)`,
+			config.ID, position, header.Name, header.Value, boolInt(header.Dynamic), boolInt(header.Secret),
 		); err != nil {
 			return fmt.Errorf("sqlite: create provider header: %w", err)
 		}

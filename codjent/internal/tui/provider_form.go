@@ -38,10 +38,9 @@ type formState struct {
 	baseURLInput textinput.Model
 	apiKeyInput  textinput.Model
 
-	models        []provider.ModelInfo
-	defaultModel  string
-	headers       []provider.Header
-	maskedHeaders map[string]bool
+	models       []provider.ModelInfo
+	defaultModel string
+	headers      []provider.Header
 }
 
 func newFormInputs() (nameInput, baseURLInput, apiKeyInput textinput.Model) {
@@ -92,16 +91,15 @@ func (m *Model) openNewPresetForm(preset presets.Preset) {
 
 	m.invalidateDiscovery()
 	m.form = formState{
-		preset:        &cloned,
-		focus:         fieldAPIKey,
-		formatIdx:     formatIndex(cloned.Format),
-		nameInput:     nameIn,
-		baseURLInput:  baseIn,
-		apiKeyInput:   keyIn,
-		models:        defaults,
-		defaultModel:  defaultModel,
-		headers:       []provider.Header{},
-		maskedHeaders: make(map[string]bool),
+		preset:       &cloned,
+		focus:        fieldAPIKey,
+		formatIdx:    formatIndex(cloned.Format),
+		nameInput:    nameIn,
+		baseURLInput: baseIn,
+		apiKeyInput:  keyIn,
+		models:       defaults,
+		defaultModel: defaultModel,
+		headers:      []provider.Header{},
 	}
 	if cloned.Local {
 		m.form.focus = fieldModels
@@ -115,14 +113,13 @@ func (m *Model) openNewCustomForm() {
 	nameIn, baseIn, keyIn := newFormInputs()
 	m.invalidateDiscovery()
 	m.form = formState{
-		focus:         fieldName,
-		formatIdx:     formatIndex(provider.FormatOpenAICompletion),
-		nameInput:     nameIn,
-		baseURLInput:  baseIn,
-		apiKeyInput:   keyIn,
-		models:        []provider.ModelInfo{},
-		headers:       []provider.Header{},
-		maskedHeaders: make(map[string]bool),
+		focus:        fieldName,
+		formatIdx:    formatIndex(provider.FormatOpenAICompletion),
+		nameInput:    nameIn,
+		baseURLInput: baseIn,
+		apiKeyInput:  keyIn,
+		models:       []provider.ModelInfo{},
+		headers:      []provider.Header{},
 	}
 	m.syncFormFocus()
 	m.mode = viewProviderForm
@@ -144,19 +141,18 @@ func (m *Model) openEditForm(cfg provider.Config) {
 
 	m.invalidateDiscovery()
 	m.form = formState{
-		editingID:     cfg.ID,
-		apiKeySet:     cfg.APIKeySet,
-		disabled:      cfg.Disabled,
-		preset:        matched,
-		focus:         fieldName,
-		formatIdx:     formatIndex(cfg.Format),
-		nameInput:     nameIn,
-		baseURLInput:  baseIn,
-		apiKeyInput:   keyIn,
-		models:        slices.Clone(cfg.Models),
-		defaultModel:  cfg.DefaultModel,
-		headers:       slices.Clone(cfg.Headers),
-		maskedHeaders: make(map[string]bool),
+		editingID:    cfg.ID,
+		apiKeySet:    cfg.APIKeySet,
+		disabled:     cfg.Disabled,
+		preset:       matched,
+		focus:        fieldName,
+		formatIdx:    formatIndex(cfg.Format),
+		nameInput:    nameIn,
+		baseURLInput: baseIn,
+		apiKeyInput:  keyIn,
+		models:       slices.Clone(cfg.Models),
+		defaultModel: cfg.DefaultModel,
+		headers:      slices.Clone(cfg.Headers),
 	}
 	m.syncFormFocus()
 	m.mode = viewProviderForm
