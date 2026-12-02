@@ -120,7 +120,6 @@ edits. `execute_command` also reports an agent-owned terminal: a
 `terminal_update` with `exitStatus`, and a `terminal` content block linking it
 to the tool call. Plan-mode enforcement, per-session MCP servers, and session
 list/resume/fork/delete are later milestones.
-list/resume/fork/delete are later milestones.
 
 ## Frontend
 

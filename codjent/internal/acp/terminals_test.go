@@ -3,7 +3,10 @@ package acp
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"testing"
+
+	"github.com/ijaidev/gojent/core/llm"
 )
 
 func TestPromptStreamsTerminalLifecycleAndOutput(t *testing.T) {
@@ -118,6 +121,86 @@ func hasTerminalContent(content any, terminalID string) bool {
 		}
 	}
 	return false
+}
+
+func executeBackgroundCall(callID, command string) llm.ToolCall {
+	input, _ := json.Marshal(map[string]any{"command": command, "background": true})
+	return llm.ToolCall{CallID: callID, Name: "execute_command", Input: input}
+}
+
+func TestPromptStreamsBackgroundTerminalAfterRun(t *testing.T) {
+	cwd := t.TempDir()
+	command := `sleep 0.5; printf 'late-bg\n'; exit 5`
+
+	h := newHarness(t, scriptedModel(
+		toolCallStep(executeBackgroundCall("call_bg", command)),
+		textStep("done"),
+	))
+	initializeHarness(t, h)
+	sessionID := createSession(t, h, 2, cwd, nil)
+
+	response, _ := h.call(3, "session/prompt", map[string]any{
+		"sessionId": sessionID,
+		"prompt":    []any{map[string]any{"type": "text", "text": "start a background command"}},
+	})
+	resultOf(t, response)
+
+	var (
+		terminalID string
+		chunks     []byte
+		sawStart   bool
+		sawIdle    bool
+		exit       map[string]any
+	)
+	for exit == nil {
+		message := h.next()
+		if message["method"] == "session/request_permission" {
+			h.respondPermission(message, permissionAllowOnce)
+			continue
+		}
+		params, _ := message["params"].(map[string]any)
+		update, _ := params["update"].(map[string]any)
+		switch update["sessionUpdate"] {
+		case "terminal_update":
+			id, _ := update["terminalId"].(string)
+			if id == "" {
+				t.Fatalf("terminal_update has no terminalId: %v", update)
+			}
+			if !sawStart {
+				terminalID = id
+				sawStart = true
+			}
+			if status, ok := update["exitStatus"].(map[string]any); ok {
+				if !sawIdle {
+					t.Fatal("terminal exit arrived before the run went idle")
+				}
+				exit = status
+			}
+		case "terminal_output_chunk":
+			if id, _ := update["terminalId"].(string); id != terminalID {
+				t.Fatalf("output chunk terminalId = %q, want %q", id, terminalID)
+			}
+			encoded, _ := update["data"].(string)
+			decoded, err := base64.StdEncoding.DecodeString(encoded)
+			if err != nil {
+				t.Fatalf("chunk data is not independently encoded base64: %v", err)
+			}
+			chunks = append(chunks, decoded...)
+		case "state_update":
+			if update["state"] == "idle" {
+				sawIdle = true
+			}
+		}
+	}
+	if !sawStart || !sawIdle {
+		t.Fatalf("background lifecycle: start=%t idle=%t", sawStart, sawIdle)
+	}
+	if !bytes.Contains(chunks, []byte("late-bg\n")) {
+		t.Fatalf("post-run output = %q, want late-bg", chunks)
+	}
+	if exit["exitCode"] != float64(5) {
+		t.Fatalf("exitStatus = %v, want exitCode 5", exit)
+	}
 }
 
 func TestPromptBoundsTerminalChunks(t *testing.T) {

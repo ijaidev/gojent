@@ -26,6 +26,10 @@ type runTerminals struct {
 	pendingOutputBytes int
 	announced          map[string]bool
 	wake               chan struct{}
+	done               chan struct{}
+	doneOnce           sync.Once
+	live               int
+	runEnded           bool
 	closed             bool
 }
 
@@ -33,6 +37,7 @@ func newRunTerminals() *runTerminals {
 	return &runTerminals{
 		announced: make(map[string]bool),
 		wake:      make(chan struct{}, 1),
+		done:      make(chan struct{}),
 	}
 }
 
@@ -46,6 +51,14 @@ func (t *runTerminals) observe(event app.ProcessEvent) {
 		t.mu.Unlock()
 		return
 	}
+	switch event.Kind {
+	case exec.ProcessEventStart:
+		t.live++
+	case exec.ProcessEventExit:
+		if t.live > 0 {
+			t.live--
+		}
+	}
 	if event.Kind == exec.ProcessEventOutput {
 		if t.pendingOutputBytes+len(event.Data) > maxPendingTerminalBytes {
 			t.mu.Unlock()
@@ -54,8 +67,26 @@ func (t *runTerminals) observe(event app.ProcessEvent) {
 		t.pendingOutputBytes += len(event.Data)
 	}
 	t.pending = append(t.pending, event)
+	t.finishLocked()
 	t.mu.Unlock()
 	t.signal()
+}
+
+// finishRun is called once the run reaches its terminal state. Terminal
+// streams stay open until every already-started process exits.
+func (t *runTerminals) finishRun() {
+	t.mu.Lock()
+	t.runEnded = true
+	t.finishLocked()
+	t.mu.Unlock()
+	t.signal()
+}
+
+// finishLocked closes done once the run has ended and no process is live.
+func (t *runTerminals) finishLocked() {
+	if t.closed || (t.runEnded && t.live == 0) {
+		t.doneOnce.Do(func() { close(t.done) })
+	}
 }
 
 func (t *runTerminals) signal() {
@@ -118,6 +149,7 @@ func (t *runTerminals) close() {
 	t.closed = true
 	t.pending = nil
 	t.pendingOutputBytes = 0
+	t.finishLocked()
 	t.mu.Unlock()
 }
 

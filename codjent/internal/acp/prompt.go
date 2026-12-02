@@ -216,6 +216,7 @@ type runStreamState struct {
 
 func (s *Server) streamRun(ctx context.Context, sess *session, runID string, permissions *runPermissions, terminals *runTerminals) {
 	defer sess.clearActive(runID)
+	defer terminals.close()
 
 	backlog, live, cancel, err := s.service.Subscribe(runID, 0)
 	if err != nil {
@@ -237,6 +238,7 @@ func (s *Server) streamRun(ctx context.Context, sess *session, runID string, per
 	}
 	for _, event := range backlog {
 		if state.handleEvent(event) {
+			state.streamTerminalsAfterRun(ctx)
 			return
 		}
 	}
@@ -252,6 +254,7 @@ func (s *Server) streamRun(ctx context.Context, sess *session, runID string, per
 				return
 			}
 			if state.handleEvent(event) {
+				state.streamTerminalsAfterRun(ctx)
 				return
 			}
 			continue
@@ -267,10 +270,29 @@ func (s *Server) streamRun(ctx context.Context, sess *session, runID string, per
 				return
 			}
 			if state.handleEvent(event) {
+				state.streamTerminalsAfterRun(ctx)
 				return
 			}
 		case <-terminals.wake:
 			state.emitTerminals(terminals.takeAnnounced())
+		}
+	}
+}
+
+// streamTerminalsAfterRun keeps reporting started background or promoted
+// processes after the agent turn goes idle. It stops when every process exits,
+// the client connection closes, or the terminal tracker is closed.
+func (s *runStreamState) streamTerminalsAfterRun(ctx context.Context) {
+	s.terminals.finishRun()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.terminals.done:
+			s.emitTerminals(s.terminals.takeAll())
+			return
+		case <-s.terminals.wake:
+			s.emitTerminals(s.terminals.takeAnnounced())
 		}
 	}
 }
@@ -286,7 +308,6 @@ func (s *runStreamState) handleEvent(event app.Event) bool {
 	}
 	done := s.handle(event)
 	if done {
-		s.terminals.close()
 		return true
 	}
 	s.emitTerminals(s.terminals.takeAnnounced())
