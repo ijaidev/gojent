@@ -60,6 +60,8 @@ type Service struct {
 
 	workspaceMu sync.Mutex
 	workspaces  map[workspaceKey]*workspaceTools
+
+	processes *processHub
 }
 
 // workspaceKey identifies one session's effective root set. The ordered
@@ -140,7 +142,8 @@ func New(cfg Config) (*Service, error) {
 		maxSteps = math.MaxInt
 	}
 
-	tools, execTools, err := newTools(workspace, nil)
+	processes := newProcessHub()
+	tools, execTools, err := newTools(workspace, nil, processes.observe)
 	if err != nil {
 		return nil, fmt.Errorf("app: create tools: %w", err)
 	}
@@ -166,6 +169,7 @@ func New(cfg Config) (*Service, error) {
 		workspaces: map[workspaceKey]*workspaceTools{
 			{cwd: workspace}: {tools: tools, execTools: execTools},
 		},
+		processes: processes,
 	}, nil
 }
 
@@ -594,7 +598,7 @@ func (s *Service) toolsFor(workspace string, additionalDirs []string) ([]tool.To
 	if s.isClosed() {
 		return nil, ErrClosed
 	}
-	tools, execTools, err := newTools(workspace, additionalDirs)
+	tools, execTools, err := newTools(workspace, additionalDirs, s.processes.observe)
 	if err != nil {
 		return nil, err
 	}
@@ -668,7 +672,7 @@ func hasModel(info provider.Info, modelID string) bool {
 	return false
 }
 
-func newTools(workspace string, additionalDirs []string) ([]tool.Tool, *exec.Tools, error) {
+func newTools(workspace string, additionalDirs []string, observer exec.ProcessObserver) ([]tool.Tool, *exec.Tools, error) {
 	fsConfig := fs.Config{BaseDir: workspace, AdditionalDirs: additionalDirs}
 	readFile, err := fs.NewReadFileTool(fsConfig)
 	if err != nil {
@@ -697,6 +701,7 @@ func newTools(workspace string, additionalDirs []string) ([]tool.Tool, *exec.Too
 	manager, err := exec.NewManager(exec.ManagerConfig{
 		BaseDir:        workspace,
 		AdditionalDirs: additionalDirs,
+		Observer:       observer,
 	})
 	if err != nil {
 		return nil, nil, err
