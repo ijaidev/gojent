@@ -8,8 +8,6 @@ package catalog
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -151,8 +149,8 @@ func (c *Catalog) Create(ctx context.Context, input provider.ConfigInput) (provi
 	}
 
 	now := time.Now().UTC()
+	baseID := slugifyProviderID(input.Name)
 	config := &provider.Config{
-		ID:           newID(),
 		Name:         input.Name,
 		Format:       input.Format,
 		BaseURL:      input.BaseURL,
@@ -167,8 +165,27 @@ func (c *Catalog) Create(ctx context.Context, input provider.ConfigInput) (provi
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err := c.store.CreateProviderConfig(ctx, config); err != nil {
-		return provider.Config{}, err
+
+	const maxIDAttempts = 16
+	var createErr error
+	for range maxIDAttempts {
+		id, err := c.nextAvailableIDLocked(ctx, baseID)
+		if err != nil {
+			return provider.Config{}, err
+		}
+		config.ID = id
+		createErr = c.store.CreateProviderConfig(ctx, config)
+		if createErr == nil {
+			break
+		}
+		// If another process concurrently claimed the same slug, pick the next suffix.
+		if _, existsErr := c.store.GetProviderConfig(ctx, id); existsErr == nil {
+			continue
+		}
+		return provider.Config{}, createErr
+	}
+	if createErr != nil {
+		return provider.Config{}, createErr
 	}
 	if err := c.reloadLocked(ctx); err != nil {
 		return config.Public(), err
@@ -726,10 +743,53 @@ func hasModel(models []provider.ModelInfo, id string) bool {
 	return false
 }
 
-func newID() string {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Sprintf("prv_%d", time.Now().UnixNano())
+func (c *Catalog) nextAvailableIDLocked(ctx context.Context, base string) (string, error) {
+	existing, err := c.store.ListProviderConfigs(ctx)
+	if err != nil {
+		return "", err
 	}
-	return "prv_" + hex.EncodeToString(b[:])
+	used := make(map[string]struct{}, len(existing))
+	for _, cfg := range existing {
+		if cfg != nil {
+			used[cfg.ID] = struct{}{}
+		}
+	}
+	if _, exists := used[base]; !exists {
+		return base, nil
+	}
+	for n := 2; ; n++ {
+		candidate := fmt.Sprintf("%s-%d", base, n)
+		if _, exists := used[candidate]; !exists {
+			return candidate, nil
+		}
+	}
+}
+
+func slugifyProviderID(name string) string {
+	const maxSlugLen = 48
+	lower := strings.ToLower(strings.TrimSpace(name))
+	var b strings.Builder
+	b.Grow(min(len(lower), maxSlugLen))
+	lastDash := true
+	for i := range len(lower) {
+		ch := lower[i]
+		isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
+		if isAlphaNum {
+			if b.Len() >= maxSlugLen {
+				break
+			}
+			b.WriteByte(ch)
+			lastDash = false
+			continue
+		}
+		if !lastDash && b.Len() < maxSlugLen {
+			b.WriteByte('-')
+			lastDash = true
+		}
+	}
+	slug := strings.Trim(b.String(), "-")
+	if slug == "" {
+		return "provider"
+	}
+	return slug
 }

@@ -488,3 +488,44 @@ func TestCatalogNewModelRejectsDisabledProvider(t *testing.T) {
 		t.Fatalf("NewModel(all disabled) error = %v, want ErrUnknownProvider", err)
 	}
 }
+
+func TestCatalogCreateUsesReadableSlugIDsWithNumericSuffixOnConflict(t *testing.T) {
+	cat, _ := newTestCatalog(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name   string
+		wantID string
+	}{
+		{name: "OpenCode", wantID: "opencode"},
+		{name: "OpenCode", wantID: "opencode-2"},
+		{name: "OpenCode", wantID: "opencode-3"},
+		{name: "OpenCode Go", wantID: "opencode-go"},
+		{name: "OpenAI (Responses)", wantID: "openai-responses"},
+		{name: "!!!", wantID: "provider"},
+		{name: "???", wantID: "provider-2"},
+	}
+
+	var firstID string
+	for index, tc := range cases {
+		created, err := cat.Create(ctx, testProviderInput(tc.name))
+		if err != nil {
+			t.Fatalf("Create(%q): %v", tc.name, err)
+		}
+		if created.ID != tc.wantID {
+			t.Fatalf("case %d (%q): ID = %q, want %q", index, tc.name, created.ID, tc.wantID)
+		}
+		if index == 0 {
+			firstID = created.ID
+		}
+	}
+
+	// Renaming an existing provider keeps its stable slug ID.
+	renamed, err := cat.Update(ctx, firstID, testProviderInput("OpenCode Primary"))
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if renamed.ID != firstID {
+		t.Fatalf("renamed ID = %q, want stable %q", renamed.ID, firstID)
+	}
+}
