@@ -19,7 +19,7 @@ const ProtocolVersion = 2
 // AgentName and AgentVersion identify codjent during initialization.
 const (
 	AgentName    = "codjent"
-	AgentVersion = "0.2.0"
+	AgentVersion = "0.4.0"
 )
 
 // JSON-RPC 2.0 error codes used by the server.

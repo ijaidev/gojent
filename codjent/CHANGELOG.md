@@ -9,6 +9,8 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-02
+
 ### Added
 
 - Embedded provider preset and model catalog (`internal/provider/presets`, `CatalogVersion = 2`) generated from `models.dev` and OpenRouter—including OpenCode and OpenCode Go presets with prebuilt session/client/user-agent headers—with version-aware canonical model ranking, per-model reasoning levels (`reasoning_options` / `reasoning.supported_efforts`), on-demand cached refresh, and paginated live model discovery for custom or local endpoints.
@@ -98,7 +100,8 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
   persistence, runtime provider settings catalog, HTTP/SSE API, image
   attachments, and workspace tools.
 
-[Unreleased]: https://github.com/ijaidev/gojent/compare/codjent/v0.3.0...HEAD
+[Unreleased]: https://github.com/ijaidev/gojent/compare/codjent/v0.4.0...HEAD
+[0.4.0]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.4.0
 [0.3.0]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.3.0
 [0.2.0]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.2.0
 [0.1.3]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.1.3
