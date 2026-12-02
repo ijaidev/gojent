@@ -108,6 +108,14 @@ or the healthy servers from working, and every session client is closed when
 the ACP connection ends. MCP environment values and HTTP headers are never
 written to ACP updates, errors, logs, or transcripts.
 
+Persisted sessions are managed with `session/list` (newest first, optional
+`cwd` filter, cursor pagination), `session/resume` (reconnects `mcpServers` and
+replays stored transcript history when `replayFrom` is `start`),
+`session/fork` (clones a thread and its messages into an independent session),
+`session/delete` (removes the thread and its messages), and `session/close`
+(cancels active work and releases MCP clients and managed processes while
+keeping SQLite history for a later resume).
+
 It also advertises `capabilities.providers` and implements `providers/list`,
 `providers/set`, and `providers/disable` against the SQLite provider catalog.
 Provider headers are write-only: they are stored but never returned by
@@ -126,8 +134,7 @@ edits. `execute_command` also reports an agent-owned terminal: a
 `terminal_update` on start with the command and working directory, base64
 `terminal_output_chunk` updates for live stdout/stderr, a final
 `terminal_update` with `exitStatus`, and a `terminal` content block linking it
-to the tool call. Plan-mode enforcement and session list/resume/fork/delete are
-later milestones.
+to the tool call. Plan-mode enforcement is a later milestone.
 
 ## Frontend
 

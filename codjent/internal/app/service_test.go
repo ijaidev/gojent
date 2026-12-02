@@ -90,6 +90,61 @@ func TestThreadCRUD(t *testing.T) {
 	}
 }
 
+func TestReleaseWorkspaceClosesIdleToolsAndSkipsActiveRuns(t *testing.T) {
+	svc, _, _, workspace := newTestService(t, AccessAsk, scriptedStep{
+		stream: func(ctx context.Context) llm.Stream { return &scriptedStream{ctx: ctx} },
+	})
+	ctx := context.Background()
+	key := workspaceKey{cwd: workspace}
+
+	svc.workspaceMu.Lock()
+	initial := svc.workspaces[key]
+	svc.workspaceMu.Unlock()
+	if initial == nil || initial.execTools == nil {
+		t.Fatal("workspace tools were not initialized")
+	}
+
+	if err := svc.ReleaseWorkspace(ctx, workspace, nil); err != nil {
+		t.Fatalf("ReleaseWorkspace: %v", err)
+	}
+	svc.workspaceMu.Lock()
+	_, exists := svc.workspaces[key]
+	svc.workspaceMu.Unlock()
+	if exists {
+		t.Fatal("ReleaseWorkspace kept the idle tool set")
+	}
+	rebuilt, err := svc.toolsFor(workspace, nil)
+	if err != nil || len(rebuilt) == 0 {
+		t.Fatalf("toolsFor after release = %d tools, %v", len(rebuilt), err)
+	}
+
+	thread, err := svc.CreateThread(ctx, CreateThreadInput{})
+	if err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+	run, err := svc.StartMessage(ctx, thread.ID, "hold the run open")
+	if err != nil {
+		t.Fatalf("StartMessage: %v", err)
+	}
+	reader := subscribe(t, svc, run.ID)
+	defer reader.cancel()
+
+	if err := svc.ReleaseWorkspace(ctx, workspace, nil); err != nil {
+		t.Fatalf("ReleaseWorkspace during run: %v", err)
+	}
+	svc.workspaceMu.Lock()
+	_, exists = svc.workspaces[key]
+	svc.workspaceMu.Unlock()
+	if !exists {
+		t.Fatal("ReleaseWorkspace evicted the tool set of an active run")
+	}
+
+	if err := svc.CancelRun(run.ID); err != nil {
+		t.Fatalf("CancelRun: %v", err)
+	}
+	reader.drain(t)
+}
+
 func TestManagedExecToolsRegistered(t *testing.T) {
 	svc, _, model, _ := newTestService(t, AccessAsk, scriptedStep{text: "ok"})
 
