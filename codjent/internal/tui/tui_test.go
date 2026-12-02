@@ -867,9 +867,31 @@ func TestSavedProviderDiscoveryHydratesStoredCredentialsWithoutLeaking(t *testin
 		t.Fatalf("expected stored secret header still hydrated, got %+v", captured[1].Headers)
 	}
 
-	// Un-clear key, modify BaseURL, and re-run discovery: stored key and retained headers must NOT be sent.
+	// Un-clear key, change Format while keeping non-empty BaseURL unchanged:
+	// stored key and retained headers must NOT be sent to a different format.
 	pressSpecial(model, tea.KeyEsc)
 	pressSpecial(model, tea.KeyCtrlK)
+	for range 6 {
+		if model.form.focus == fieldFormat {
+			break
+		}
+		pressSpecial(model, tea.KeyTab)
+	}
+	pressSpecial(model, tea.KeyRight)
+	runCmd(model, pressSpecial(model, tea.KeyCtrlF))
+	if len(captured) != 3 {
+		t.Fatalf("captured len = %d, want 3", len(captured))
+	}
+	if captured[2].APIKey != "" {
+		t.Fatalf("stored API key sent after Format change on non-empty BaseURL: %q", captured[2].APIKey)
+	}
+	if len(captured[2].Headers) != 0 {
+		t.Fatalf("retained headers sent after Format change on non-empty BaseURL: %+v", captured[2].Headers)
+	}
+
+	// Restore Format, modify BaseURL, and re-run discovery: stored key and retained headers must NOT be sent.
+	pressSpecial(model, tea.KeyEsc)
+	pressSpecial(model, tea.KeyLeft)
 	for range 6 {
 		if model.form.focus == fieldBaseURL {
 			break
@@ -878,13 +900,13 @@ func TestSavedProviderDiscoveryHydratesStoredCredentialsWithoutLeaking(t *testin
 	}
 	pressRunes(model, "/untrusted")
 	runCmd(model, pressSpecial(model, tea.KeyCtrlF))
-	if len(captured) != 3 {
-		t.Fatalf("captured len = %d, want 3", len(captured))
+	if len(captured) != 4 {
+		t.Fatalf("captured len = %d, want 4", len(captured))
 	}
-	if captured[2].APIKey != "" {
-		t.Fatalf("stored API key sent to modified BaseURL: %q", captured[2].APIKey)
+	if captured[3].APIKey != "" {
+		t.Fatalf("stored API key sent to modified BaseURL: %q", captured[3].APIKey)
 	}
-	if len(captured[2].Headers) != 0 {
-		t.Fatalf("retained headers sent to modified BaseURL: %+v", captured[2].Headers)
+	if len(captured[3].Headers) != 0 {
+		t.Fatalf("retained headers sent to modified BaseURL: %+v", captured[3].Headers)
 	}
 }

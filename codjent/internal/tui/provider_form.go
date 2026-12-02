@@ -194,7 +194,7 @@ func normalizeBaseURLForCompare(raw string) string {
 func (m *Model) effectiveDiscoveryHeaders() []provider.Header {
 	savedBase := normalizeBaseURLForCompare(m.form.savedBaseURL)
 	curBase := normalizeBaseURLForCompare(m.form.baseURLInput.Value())
-	sameTarget := m.form.editingID == "" || (curBase == savedBase && (savedBase != "" || m.currentFormat() == m.form.savedFormat))
+	sameTarget := m.form.editingID == "" || (curBase == savedBase && m.currentFormat() == m.form.savedFormat)
 	if sameTarget {
 		return slices.Clone(m.form.headers)
 	}

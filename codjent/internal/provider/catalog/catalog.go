@@ -469,10 +469,7 @@ func (c *Catalog) DiscoverModels(
 func sameDiscoveryTarget(stored provider.Config, req presets.DiscoveryRequest) bool {
 	storedBase := strings.TrimRight(strings.TrimSpace(stored.BaseURL), "/")
 	reqBase := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
-	if storedBase != reqBase {
-		return false
-	}
-	return storedBase != "" || stored.Format == req.Format
+	return storedBase == reqBase && stored.Format == req.Format
 }
 
 func (c *Catalog) reloadLocked(ctx context.Context) error {
