@@ -1,8 +1,8 @@
 # Changelog
 
 All notable changes to the root Gojent module are documented here. Optional
-modules (`providers/*`, `stores/*`, `codjent`, `mcp`, and `examples/google`)
-are versioned independently; their release notes belong with their own tags.
+modules (`codjent`, `mcp`, `providers/*`, and `stores/*`) are versioned
+independently and keep their own `<module>/CHANGELOG.md`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).

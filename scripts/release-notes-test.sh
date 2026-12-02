@@ -140,6 +140,11 @@ cp "$changelog" "$tmp/mcp/CHANGELOG.md"
 run_ok "module tag defaults to its changelog" "$tmp/expected-0.2.0" \
     bash -c 'cd "$1" && "$2" "$3"' bash "$tmp" "$script" mcp/v0.2.0
 
+mkdir -p "$tmp/providers/openai"
+cp "$changelog" "$tmp/providers/openai/CHANGELOG.md"
+run_ok "nested module tag defaults to its changelog" "$tmp/expected-0.2.0" \
+    bash -c 'cd "$1" && "$2" "$3"' bash "$tmp" "$script" providers/openai/v0.2.0
+
 spaced="$tmp/change log.md"
 printf '# Changelog\n\n## [0.1.0] - 2026-10-30\n\n- Initial release.\n' >"$spaced"
 run_ok "path containing spaces" "$tmp/expected-0.1.0" \

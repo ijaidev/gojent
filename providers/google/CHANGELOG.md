@@ -1,0 +1,29 @@
+# Changelog
+
+All notable changes to the Gojent Google Gen AI provider module are documented
+here. The root `CHANGELOG.md` covers only the core module.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this module follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+Until v1, minor releases may include breaking changes; call them out explicitly.
+
+## [Unreleased]
+
+### Fixed
+
+- Omit `ToolResult.Content` text parts from Gemini's `functionResponse`
+  `"output"` field when they carry the semantically equivalent JSON payload
+  already expanded from `ToolResult.Structured` (ignoring whitespace and object
+  key order, while preserving non-duplicate prose, error details, and 64-bit
+  integer precision).
+
+## [0.1.0] - 2026-10-30
+
+### Added
+
+- Initial public release of the Google Gen AI (Gemini) adapter with streaming,
+  tool calls, thought signature replay, multimodal inputs, structured outputs,
+  static and dynamic HTTP headers, and canonical `llm.Error` classification.
+
+[Unreleased]: https://github.com/ijaidev/gojent/compare/providers/google/v0.1.0...HEAD
+[0.1.0]: https://github.com/ijaidev/gojent/releases/tag/providers/google/v0.1.0
