@@ -8,8 +8,6 @@ package catalog
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -19,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ijaidev/gojent/codjent/internal/provider"
+	"github.com/ijaidev/gojent/codjent/internal/provider/presets"
 	"github.com/ijaidev/gojent/core/llm"
 	"github.com/ijaidev/gojent/core/session"
 	anthropic "github.com/ijaidev/gojent/providers/anthropic"
@@ -37,12 +36,18 @@ type Store interface {
 	CountThreadsByProvider(ctx context.Context, providerID string) (int, error)
 }
 
+type versionedStore interface {
+	DataVersion(ctx context.Context) (int64, error)
+}
+
 // Catalog is a SQLite-backed provider.ModelSource.
 type Catalog struct {
 	store Store
 
-	mu      sync.RWMutex
-	configs []provider.Config
+	mu              sync.RWMutex
+	configs         []provider.Config
+	hasDataVersion  bool
+	lastDataVersion int64
 }
 
 var _ provider.ModelSource = (*Catalog)(nil)
@@ -66,6 +71,31 @@ func (c *Catalog) Reload(ctx context.Context) error {
 	return c.reloadLocked(ctx)
 }
 
+// Sync refreshes the in-memory snapshot if another process has committed writes
+// to the underlying store. Stores without a version probe reload unconditionally.
+func (c *Catalog) Sync(ctx context.Context) error {
+	versioned, ok := c.store.(versionedStore)
+	if !ok {
+		return c.Reload(ctx)
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	version, err := versioned.DataVersion(ctx)
+	if err != nil {
+		return err
+	}
+	if c.hasDataVersion && version == c.lastDataVersion {
+		return nil
+	}
+	if err := c.reloadLocked(ctx); err != nil {
+		return err
+	}
+	c.lastDataVersion = version
+	c.hasDataVersion = true
+	return nil
+}
+
 // List implements provider.ModelSource. Providers without models are omitted
 // because they cannot run a thread yet.
 func (c *Catalog) List() []provider.Info {
@@ -82,7 +112,7 @@ func (c *Catalog) List() []provider.Info {
 			ID:           config.ID,
 			Name:         config.Name,
 			DefaultModel: config.DefaultModel,
-			Models:       slices.Clone(config.Models),
+			Models:       provider.CloneModelInfos(config.Models),
 		})
 	}
 	return infos
@@ -109,20 +139,23 @@ func (c *Catalog) Configs() []provider.Config {
 	return configs
 }
 
-// Create validates and persists a new provider configuration.
+// Create validates and persists a new provider configuration. If persistence
+// commits but reloading the in-memory snapshot fails, the committed public
+// configuration (including its ID) is returned alongside the reload error so
+// callers can retry Reload without inserting a duplicate row.
 func (c *Catalog) Create(ctx context.Context, input provider.ConfigInput) (provider.Config, error) {
 	if err := input.Normalize(); err != nil {
 		return provider.Config{}, err
 	}
 
 	now := time.Now().UTC()
+	baseID := slugifyProviderID(input.Name)
 	config := &provider.Config{
-		ID:           newID(),
 		Name:         input.Name,
 		Format:       input.Format,
 		BaseURL:      input.BaseURL,
 		DefaultModel: input.DefaultModel,
-		Models:       slices.Clone(input.Models),
+		Models:       provider.CloneModelInfos(input.Models),
 		Headers:      slices.Clone(input.Headers),
 		APIKey:       input.APIKey,
 		Disabled:     input.Disabled != nil && *input.Disabled,
@@ -132,11 +165,30 @@ func (c *Catalog) Create(ctx context.Context, input provider.ConfigInput) (provi
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err := c.store.CreateProviderConfig(ctx, config); err != nil {
-		return provider.Config{}, err
+
+	const maxIDAttempts = 16
+	var createErr error
+	for range maxIDAttempts {
+		id, err := c.nextAvailableIDLocked(ctx, baseID)
+		if err != nil {
+			return provider.Config{}, err
+		}
+		config.ID = id
+		createErr = c.store.CreateProviderConfig(ctx, config)
+		if createErr == nil {
+			break
+		}
+		// If another process concurrently claimed the same slug, pick the next suffix.
+		if _, existsErr := c.store.GetProviderConfig(ctx, id); existsErr == nil {
+			continue
+		}
+		return provider.Config{}, createErr
+	}
+	if createErr != nil {
+		return provider.Config{}, createErr
 	}
 	if err := c.reloadLocked(ctx); err != nil {
-		return provider.Config{}, err
+		return config.Public(), err
 	}
 	return config.Public(), nil
 }
@@ -171,7 +223,7 @@ func (c *Catalog) Seed(ctx context.Context, id string, input provider.ConfigInpu
 		Format:       input.Format,
 		BaseURL:      input.BaseURL,
 		DefaultModel: input.DefaultModel,
-		Models:       slices.Clone(input.Models),
+		Models:       provider.CloneModelInfos(input.Models),
 		Headers:      slices.Clone(input.Headers),
 		APIKey:       input.APIKey,
 		Disabled:     input.Disabled != nil && *input.Disabled,
@@ -248,7 +300,7 @@ func (c *Catalog) Upsert(ctx context.Context, id string, input provider.ConfigIn
 			Format:       input.Format,
 			BaseURL:      input.BaseURL,
 			DefaultModel: input.DefaultModel,
-			Models:       slices.Clone(input.Models),
+			Models:       provider.CloneModelInfos(input.Models),
 			Headers:      slices.Clone(input.Headers),
 			APIKey:       input.APIKey,
 			Disabled:     input.Disabled != nil && *input.Disabled,
@@ -268,12 +320,29 @@ func (c *Catalog) Upsert(ctx context.Context, id string, input provider.ConfigIn
 }
 
 func applyConfigInput(config *provider.Config, input provider.ConfigInput) {
+	existingSecrets := make(map[string]string, len(config.Headers))
+	for _, h := range config.Headers {
+		if (h.Secret || provider.IsSensitiveHeaderName(h.Name)) && h.Value != "" {
+			existingSecrets[strings.ToLower(h.Name)] = h.Value
+		}
+	}
+
+	headers := slices.Clone(input.Headers)
+	for index := range headers {
+		isSecret := headers[index].Secret || provider.IsSensitiveHeaderName(headers[index].Name)
+		if isSecret && headers[index].Value == "" {
+			if prev, ok := existingSecrets[strings.ToLower(headers[index].Name)]; ok {
+				headers[index].Value = prev
+			}
+		}
+	}
+
 	config.Name = input.Name
 	config.Format = input.Format
 	config.BaseURL = input.BaseURL
 	config.DefaultModel = input.DefaultModel
-	config.Models = slices.Clone(input.Models)
-	config.Headers = slices.Clone(input.Headers)
+	config.Models = provider.CloneModelInfos(input.Models)
+	config.Headers = headers
 	switch {
 	case input.ClearAPIKey:
 		config.APIKey = ""
@@ -285,9 +354,9 @@ func applyConfigInput(config *provider.Config, input provider.ConfigInput) {
 	}
 }
 
-// Delete removes a provider configuration. Configurations referenced by a
-// thread are kept so existing transcripts stay usable. The store enforces the
-// reference check atomically with the delete.
+// Delete removes a provider configuration. Historical threads referencing the
+// removed provider stay readable in the store and can be switched to another
+// configured model if resumed.
 func (c *Catalog) Delete(ctx context.Context, id string) error {
 	id = strings.TrimSpace(id)
 	if id == "" {
@@ -336,9 +405,8 @@ func (c *Catalog) SetDisabled(ctx context.Context, id string, disabled bool) (pr
 	return config.Public(), nil
 }
 
-// InUse reports whether any persisted thread is pinned to a provider
-// configuration. Such a configuration must not be disabled: its existing
-// threads would no longer be able to start runs.
+// InUse reports whether any persisted thread references a provider
+// configuration, so the UI can warn before deleting or disabling it.
 func (c *Catalog) InUse(ctx context.Context, id string) (bool, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
@@ -351,7 +419,90 @@ func (c *Catalog) InUse(ctx context.Context, id string) (bool, error) {
 	return count > 0, nil
 }
 
+// DiscoverModels resolves stored credentials for an existing saved provider
+// when providerID matches and the discovery target still points at the saved
+// endpoint, then runs discover. Stored secrets are never returned to the caller.
+func (c *Catalog) DiscoverModels(
+	ctx context.Context,
+	providerID string,
+	clearAPIKey bool,
+	req presets.DiscoveryRequest,
+	discover func(context.Context, presets.DiscoveryRequest) ([]provider.ModelInfo, error),
+) ([]provider.ModelInfo, error) {
+	if discover == nil {
+		discover = presets.DiscoverModels
+	}
+	req.Headers = slices.Clone(req.Headers)
+
+	if id := strings.TrimSpace(providerID); id != "" {
+		c.mu.RLock()
+		var (
+			stored provider.Config
+			found  bool
+		)
+		for index := range c.configs {
+			if c.configs[index].ID == id {
+				stored = c.configs[index]
+				stored.Headers = slices.Clone(c.configs[index].Headers)
+				found = true
+				break
+			}
+		}
+		c.mu.RUnlock()
+
+		if found && sameDiscoveryTarget(stored, req) {
+			if strings.TrimSpace(req.APIKey) == "" && !clearAPIKey {
+				req.APIKey = stored.APIKey
+			}
+			storedSecrets := make(map[string]string, len(stored.Headers))
+			for _, h := range stored.Headers {
+				if !h.Dynamic && h.Value != "" && (h.Secret || provider.IsSensitiveHeaderName(h.Name)) {
+					storedSecrets[strings.ToLower(strings.TrimSpace(h.Name))] = h.Value
+				}
+			}
+			for index := range req.Headers {
+				h := &req.Headers[index]
+				if !h.Dynamic && strings.TrimSpace(h.Value) == "" && (h.Secret || provider.IsSensitiveHeaderName(h.Name)) {
+					if val, ok := storedSecrets[strings.ToLower(strings.TrimSpace(h.Name))]; ok {
+						h.Value = val
+					}
+				}
+			}
+		}
+	}
+
+	filtered := make([]provider.Header, 0, len(req.Headers))
+	for _, h := range req.Headers {
+		if !h.Dynamic && strings.TrimSpace(h.Value) == "" && (h.Secret || provider.IsSensitiveHeaderName(h.Name)) {
+			continue
+		}
+		filtered = append(filtered, h)
+	}
+	req.Headers = filtered
+	return discover(ctx, req)
+}
+
+func sameDiscoveryTarget(stored provider.Config, req presets.DiscoveryRequest) bool {
+	storedBase := strings.TrimRight(strings.TrimSpace(stored.BaseURL), "/")
+	reqBase := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
+	return storedBase == reqBase && stored.Format == req.Format
+}
+
 func (c *Catalog) reloadLocked(ctx context.Context) error {
+	// Probe data_version BEFORE listing configs so the recorded version can
+	// never be newer than the loaded snapshot if another process commits
+	// concurrently during ListProviderConfigs.
+	var (
+		probedVersion int64
+		hasProbe      bool
+	)
+	if versioned, ok := c.store.(versionedStore); ok {
+		if version, err := versioned.DataVersion(ctx); err == nil {
+			probedVersion = version
+			hasProbe = true
+		}
+	}
+
 	configs, err := c.store.ListProviderConfigs(ctx)
 	if err != nil {
 		return err
@@ -362,13 +513,17 @@ func (c *Catalog) reloadLocked(ctx context.Context) error {
 			return errors.New("catalog: store returned a nil provider configuration")
 		}
 		snapshot[index] = *config
-		snapshot[index].Models = slices.Clone(config.Models)
+		snapshot[index].Models = provider.CloneModelInfos(config.Models)
 		snapshot[index].Headers = slices.Clone(config.Headers)
 		if snapshot[index].Headers == nil {
 			snapshot[index].Headers = []provider.Header{}
 		}
 	}
 	c.configs = snapshot
+	if hasProbe {
+		c.lastDataVersion = probedVersion
+		c.hasDataVersion = true
+	}
 	return nil
 }
 
@@ -410,7 +565,7 @@ func (c *Catalog) resolve(providerID, modelID string) (provider.Config, string, 
 	if !hasModel(config.Models, modelID) {
 		return provider.Config{}, "", fmt.Errorf("%w: %s/%s", provider.ErrUnknownModel, providerID, modelID)
 	}
-	config.Models = slices.Clone(config.Models)
+	config.Models = provider.CloneModelInfos(config.Models)
 	return config, modelID, nil
 }
 
@@ -420,9 +575,10 @@ func newModel(ctx context.Context, config provider.Config, modelID string) (llm.
 		return nil, err
 	}
 
+	var model llm.Model
 	switch config.Format {
 	case provider.FormatOpenAIResponses:
-		return openai.New(ctx, openai.Config{
+		model, err = openai.New(ctx, openai.Config{
 			Model:      modelID,
 			APIKey:     config.APIKey,
 			BaseURL:    config.BaseURL,
@@ -430,7 +586,7 @@ func newModel(ctx context.Context, config provider.Config, modelID string) (llm.
 			HeaderFunc: headerFunc,
 		})
 	case provider.FormatOpenAICompletion:
-		return openai.NewChatCompletion(ctx, openai.ChatCompletionConfig{
+		model, err = openai.NewChatCompletion(ctx, openai.ChatCompletionConfig{
 			Model:      modelID,
 			APIKey:     config.APIKey,
 			BaseURL:    config.BaseURL,
@@ -438,7 +594,7 @@ func newModel(ctx context.Context, config provider.Config, modelID string) (llm.
 			HeaderFunc: headerFunc,
 		})
 	case provider.FormatAnthropic:
-		return anthropic.New(ctx, anthropic.Config{
+		model, err = anthropic.New(ctx, anthropic.Config{
 			Model:      modelID,
 			APIKey:     config.APIKey,
 			BaseURL:    config.BaseURL,
@@ -457,9 +613,83 @@ func newModel(ctx context.Context, config provider.Config, modelID string) (llm.
 				HTTPOptions: genai.HTTPOptions{BaseURL: config.BaseURL},
 			}
 		}
-		return google.New(ctx, googleConfig)
+		model, err = google.New(ctx, googleConfig)
 	default:
 		return nil, fmt.Errorf("%w: format %q", provider.ErrInvalidConfig, config.Format)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return wrapReasoningCompat(model), nil
+}
+
+func wrapReasoningCompat(model llm.Model) llm.Model {
+	if model == nil {
+		return nil
+	}
+	if streamer, ok := model.(llm.Streamer); ok {
+		return &reasoningCompatStreamer{
+			reasoningCompatModel: reasoningCompatModel{inner: model},
+			streamer:             streamer,
+		}
+	}
+	return &reasoningCompatModel{inner: model}
+}
+
+type reasoningCompatModel struct {
+	inner llm.Model
+}
+
+func (m *reasoningCompatModel) ModelID() string { return m.inner.ModelID() }
+func (m *reasoningCompatModel) Info() llm.Info  { return m.inner.Info() }
+
+func (m *reasoningCompatModel) Generate(ctx context.Context, req *llm.Request) (*llm.Response, error) {
+	resp, err := m.inner.Generate(ctx, req)
+	if err == nil || !errors.Is(err, llm.ErrUnsupported) {
+		return resp, err
+	}
+	fallback, ok := fallbackReasoningRequest(req)
+	if !ok {
+		return resp, err
+	}
+	return m.inner.Generate(ctx, fallback)
+}
+
+type reasoningCompatStreamer struct {
+	reasoningCompatModel
+	streamer llm.Streamer
+}
+
+func (m *reasoningCompatStreamer) Stream(ctx context.Context, req *llm.Request) (llm.Stream, error) {
+	stream, err := m.streamer.Stream(ctx, req)
+	if err == nil || !errors.Is(err, llm.ErrUnsupported) {
+		return stream, err
+	}
+	fallback, ok := fallbackReasoningRequest(req)
+	if !ok {
+		return stream, err
+	}
+	return m.streamer.Stream(ctx, fallback)
+}
+
+// fallbackReasoningRequest degrades catalog-advertised effort levels (such as
+// "xhigh", "max", or OpenAI "none") only when the underlying provider adapter
+// rejects them with llm.ErrUnsupported before sending a request.
+func fallbackReasoningRequest(req *llm.Request) (*llm.Request, bool) {
+	if req == nil || req.Reasoning == nil || req.Reasoning.Level == "" {
+		return nil, false
+	}
+	cloned := req.Clone()
+	switch cloned.Reasoning.Level {
+	case llm.ReasoningLevelNone:
+		cloned.Reasoning = nil
+		return cloned, true
+	case llm.ReasoningLevelMinimal, llm.ReasoningLevelLow,
+		llm.ReasoningLevelMedium, llm.ReasoningLevelHigh:
+		return nil, false
+	default:
+		cloned.Reasoning.Level = llm.ReasoningLevelHigh
+		return cloned, true
 	}
 }
 
@@ -512,10 +742,71 @@ func hasModel(models []provider.ModelInfo, id string) bool {
 	return false
 }
 
-func newID() string {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Sprintf("prv_%d", time.Now().UnixNano())
+func (c *Catalog) nextAvailableIDLocked(ctx context.Context, base string) (string, error) {
+	existing, err := c.store.ListProviderConfigs(ctx)
+	if err != nil {
+		return "", err
 	}
-	return "prv_" + hex.EncodeToString(b[:])
+	used := make(map[string]struct{}, len(existing))
+	for _, cfg := range existing {
+		if cfg != nil {
+			used[cfg.ID] = struct{}{}
+		}
+	}
+	available := func(id string) (bool, error) {
+		if _, exists := used[id]; exists {
+			return false, nil
+		}
+		count, err := c.store.CountThreadsByProvider(ctx, id)
+		if err != nil {
+			return false, err
+		}
+		return count == 0, nil
+	}
+	ok, err := available(base)
+	if err != nil {
+		return "", err
+	}
+	if ok {
+		return base, nil
+	}
+	for n := 2; ; n++ {
+		candidate := fmt.Sprintf("%s-%d", base, n)
+		ok, err := available(candidate)
+		if err != nil {
+			return "", err
+		}
+		if ok {
+			return candidate, nil
+		}
+	}
+}
+
+func slugifyProviderID(name string) string {
+	const maxSlugLen = 48
+	lower := strings.ToLower(strings.TrimSpace(name))
+	var b strings.Builder
+	b.Grow(min(len(lower), maxSlugLen))
+	lastDash := true
+	for i := range len(lower) {
+		ch := lower[i]
+		isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
+		if isAlphaNum {
+			if b.Len() >= maxSlugLen {
+				break
+			}
+			b.WriteByte(ch)
+			lastDash = false
+			continue
+		}
+		if !lastDash && b.Len() < maxSlugLen {
+			b.WriteByte('-')
+			lastDash = true
+		}
+	}
+	slug := strings.Trim(b.String(), "-")
+	if slug == "" {
+		return "provider"
+	}
+	return slug
 }

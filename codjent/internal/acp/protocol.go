@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/ijaidev/gojent/codjent/internal/app"
+	"github.com/ijaidev/gojent/codjent/internal/provider"
 	"github.com/ijaidev/gojent/core/llm"
 )
 
@@ -17,7 +19,7 @@ const ProtocolVersion = 2
 // AgentName and AgentVersion identify codjent during initialization.
 const (
 	AgentName    = "codjent"
-	AgentVersion = "0.2.0"
+	AgentVersion = "0.4.0"
 )
 
 // JSON-RPC 2.0 error codes used by the server.
@@ -148,35 +150,6 @@ type sessionInfo struct {
 	UpdatedAt             string   `json:"updatedAt,omitempty"`
 }
 
-type setProviderParams struct {
-	ProviderID string            `json:"providerId"`
-	APIType    string            `json:"apiType"`
-	BaseURL    string            `json:"baseUrl"`
-	Headers    map[string]string `json:"headers"`
-}
-
-type disableProviderParams struct {
-	ProviderID string `json:"providerId"`
-}
-
-// providerList is the ACP providers/list result shape. Providers never expose
-// stored secrets or header values.
-type providerList struct {
-	Providers []providerInfo `json:"providers"`
-}
-
-type providerInfo struct {
-	ProviderID string                 `json:"providerId"`
-	Supported  []string               `json:"supported"`
-	Required   bool                   `json:"required"`
-	Current    *providerCurrentConfig `json:"current"`
-}
-
-type providerCurrentConfig struct {
-	APIType string `json:"apiType"`
-	BaseURL string `json:"baseUrl"`
-}
-
 type contentBlock struct {
 	Type     string            `json:"type"`
 	Text     string            `json:"text"`
@@ -215,9 +188,10 @@ const reasoningDefaultValue = "default"
 // configOptions builds the complete option list for a thread. Setup responses
 // and session/set_config_option always return the whole list.
 func (s *Server) configOptions(thread *app.Thread) []configOption {
+	providers := s.service.Providers()
 	modelOptions := make([]configOptionValue, 0)
 	defaultModelValue := ""
-	for _, providerInfo := range s.service.Providers() {
+	for _, providerInfo := range providers {
 		if defaultModelValue == "" && len(providerInfo.Models) > 0 {
 			selected := providerInfo.Models[0].ID
 			if providerInfo.DefaultModel != "" {
@@ -239,27 +213,22 @@ func (s *Server) configOptions(thread *app.Thread) []configOption {
 		}
 	}
 
-	reasoningValue := string(thread.ReasoningLevel)
-	if reasoningValue == "" {
-		reasoningValue = reasoningDefaultValue
+	modelValue := ""
+	if thread.Provider != "" && thread.Model != "" {
+		modelValue = thread.Provider + "/" + thread.Model
+	} else {
+		modelValue = defaultModelValue
 	}
-	reasoningOptions := []configOptionValue{
-		{Value: reasoningDefaultValue, Name: "Default", Description: "Use the model's default reasoning effort"},
-		{Value: string(llm.ReasoningLevelNone), Name: "None", Description: "Disable model reasoning"},
-		{Value: string(llm.ReasoningLevelMinimal), Name: "Minimal"},
-		{Value: string(llm.ReasoningLevelLow), Name: "Low"},
-		{Value: string(llm.ReasoningLevelMedium), Name: "Medium"},
-		{Value: string(llm.ReasoningLevelHigh), Name: "High"},
+	activeModel := findProviderModel(providers, modelValue)
+
+	reasoningOptions := reasoningConfigOptions(activeModel)
+	reasoningValue := string(thread.ReasoningLevel)
+	if reasoningValue == "" || !hasConfigOptionValue(reasoningOptions, reasoningValue) {
+		reasoningValue = reasoningDefaultValue
 	}
 
 	options := make([]configOption, 0, 3)
 	if len(modelOptions) > 0 {
-		modelValue := ""
-		if thread.Provider != "" && thread.Model != "" {
-			modelValue = thread.Provider + "/" + thread.Model
-		} else {
-			modelValue = defaultModelValue
-		}
 		options = append(options, configOption{
 			ConfigID:     "model",
 			Name:         "Model",
@@ -294,6 +263,79 @@ func (s *Server) configOptions(thread *app.Thread) []configOption {
 		},
 	)
 	return options
+}
+
+func findProviderModel(providers []provider.Info, modelValue string) *provider.ModelInfo {
+	providerID, modelID, ok := strings.Cut(modelValue, "/")
+	if !ok || providerID == "" || modelID == "" {
+		return nil
+	}
+	for pIdx := range providers {
+		if providers[pIdx].ID != providerID {
+			continue
+		}
+		for mIdx := range providers[pIdx].Models {
+			if providers[pIdx].Models[mIdx].ID == modelID {
+				info := providers[pIdx].Models[mIdx]
+				info.ReasoningLevels = slices.Clone(info.ReasoningLevels)
+				return &info
+			}
+		}
+	}
+	return nil
+}
+
+func reasoningConfigOptions(model *provider.ModelInfo) []configOptionValue {
+	options := []configOptionValue{
+		{Value: reasoningDefaultValue, Name: "Default", Description: "Use the model's default reasoning effort"},
+	}
+	if model != nil && len(model.ReasoningLevels) > 0 {
+		for _, level := range model.ReasoningLevels {
+			options = append(options, formatReasoningLevelOption(level))
+		}
+		return options
+	}
+	return append(options,
+		formatReasoningLevelOption(string(llm.ReasoningLevelNone)),
+		formatReasoningLevelOption(string(llm.ReasoningLevelMinimal)),
+		formatReasoningLevelOption(string(llm.ReasoningLevelLow)),
+		formatReasoningLevelOption(string(llm.ReasoningLevelMedium)),
+		formatReasoningLevelOption(string(llm.ReasoningLevelHigh)),
+	)
+}
+
+func formatReasoningLevelOption(level string) configOptionValue {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "none":
+		return configOptionValue{Value: level, Name: "None", Description: "Disable model reasoning"}
+	case "minimal":
+		return configOptionValue{Value: level, Name: "Minimal"}
+	case "low":
+		return configOptionValue{Value: level, Name: "Low"}
+	case "medium":
+		return configOptionValue{Value: level, Name: "Medium"}
+	case "high":
+		return configOptionValue{Value: level, Name: "High"}
+	case "xhigh":
+		return configOptionValue{Value: level, Name: "Extra High"}
+	case "max":
+		return configOptionValue{Value: level, Name: "Max"}
+	default:
+		name := level
+		if name != "" && name[0] >= 'a' && name[0] <= 'z' {
+			name = strings.ToUpper(name[:1]) + name[1:]
+		}
+		return configOptionValue{Value: level, Name: name}
+	}
+}
+
+func hasConfigOptionValue(options []configOptionValue, value string) bool {
+	for _, opt := range options {
+		if opt.Value == value {
+			return true
+		}
+	}
+	return false
 }
 
 func validateCwd(raw string) (string, *rpcError) {

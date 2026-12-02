@@ -1,32 +1,31 @@
 # AGENTS.md
 
-Root `AGENTS.md` applies; frontend rules live in `frontend/AGENTS.md`. Codjent is a local reference coding agent sample—not a supported product—with no auth, multi-tenant isolation, or deployment story.
+Root `AGENTS.md` applies. Codjent is a local ACP-first coding agent sample—not a supported product—with no auth, multi-tenant isolation, or deployment story.
 
 ## Commands
 
 From `codjent/` (or `just --justfile codjent/justfile <recipe>` from root):
-- Test: `just test`
-- Run embedded UI / API-only backend: `just run` / `just dev`
-- Rebuild UI export / verify committed export: `just frontend` / `just frontend-check` / `just web`
+- Test / vet / lint: `just test` / `just vet` / `just lint`
+- Run provider manager TUI / ACP stdio server: `just run` / `just acp`
+- Regenerate embedded preset catalog: `just presets`
 
 ## Where a change goes
 
-Dependency direction is strictly `cmd` → `httpapi` → `app` → `provider`/`store` → `core` (`just arch-check`). Concrete stores and provider catalogs may import `app` types and `app.Store`, never `httpapi` or `cmd`.
+Dependency direction is strictly `cmd` → `acp`/`tui` → `app` → `provider`/`store` → `core` (`just arch-check`). `internal/acp` must stay stdlib-only. Concrete stores and provider catalogs may import `app` types and `app.Store`, never `tui`, `acp`, or `cmd`.
 
 | Change | Home |
 | --- | --- |
 | Process startup, flags, signals | `cmd/codjent` |
-| HTTP routing, limits, status codes, SSE | `internal/httpapi`; validate/translate then call `app` |
+| ACP v2 stdio framing and session translation | `internal/acp`; stdlib-only, calls `app` |
+| Provider manager Bubble Tea TUI | `internal/tui`; Bubble Tea stack confined to `codjent` |
 | Run lifecycle, approvals, thread state | `internal/app` |
-| Provider catalog and connection settings | `internal/provider` and `internal/provider/catalog` |
+| Provider catalog, presets, and live model discovery | `internal/provider`, `internal/provider/catalog`, `internal/provider/presets` |
 | SQLite persistence | `internal/store/sqlite` |
-| Browser UI | `frontend` (see `frontend/AGENTS.md`) |
 
 ## Security & invariants
 
-- Bind `127.0.0.1` by default and allow only explicit browser origins; never add wildcard CORS, public bind defaults, or hosted modes without an explicit scope change.
-- Keep workspace filesystem/command sandboxing, symlink-safe containment, timeouts, output caps, and request body limits intact. `ask` is the default approval mode (`full` is explicit opt-in); never bypass approval in `ask`.
-- Keep provider API keys out of JSON, logs, errors, and UI (`Config.Public`, `api_key_set` only). The existing Google env-key seed is a legacy compatibility exception, not a pattern for new providers; use `providers/internal/httpheader` and the generic catalog.
-- Runs are async and per-thread; keep cancellation, approvals, and SSE replay in `internal/app` (never in HTTP handlers or UI).
-- Persist canonical `llm.Message` JSON with a format version (no app-only fields inside `llm.Message`); keep SQLite schema creation idempotent, fail clearly if an existing DB cannot migrate, and handle or block deleting referenced providers.
-- Test streaming, cancellation, approvals, and persistence deterministically with fakes; update `codjent/README.md` when behavior or scope changes, keeping the sample framing honest.
+- Keep workspace filesystem/command sandboxing, symlink-safe containment, timeouts, and output caps intact. `ask` is the default approval mode (`full` is explicit opt-in); never bypass approval in `ask`.
+- Keep provider API keys write-only and out of JSON, logs, errors, and TUI views (`Config.Public`, `api_key_set` only). The existing Google env-key seed is a legacy compatibility exception, not a pattern for new providers; use `providers/internal/httpheader` and the generic catalog.
+- Keep `codjent acp` startup offline (zero network calls); catalog refresh and live `/models` discovery run only on explicit TUI actions with bounded timeouts and size caps.
+- Persist canonical `llm.Message` JSON with a format version (no app-only fields inside `llm.Message`); keep SQLite schema creation idempotent, fail clearly if an existing DB cannot migrate, and preserve historical thread rows when providers are disabled or deleted (warn in the TUI before deleting referenced providers).
+- Test streaming, cancellation, approvals, persistence, presets, and TUI state transitions deterministically offline (`mockllm`, `httptest`, `t.TempDir`); update `codjent/README.md` when behavior or scope changes, keeping the sample framing honest.

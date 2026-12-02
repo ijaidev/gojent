@@ -16,26 +16,18 @@ import (
 	googleprovider "github.com/ijaidev/gojent/codjent/internal/provider/google"
 )
 
-const (
-	// DefaultAddr keeps the agent on loopback: it can execute commands.
-	DefaultAddr = "127.0.0.1:8787"
-	// DefaultMaxSteps is the default ReAct step limit. Zero means unlimited.
-	DefaultMaxSteps = 0
-)
+// DefaultMaxSteps is the default ReAct step limit. Zero means unlimited.
+const DefaultMaxSteps = 0
 
 // Config is the fully resolved runtime configuration.
 type Config struct {
-	Addr           string
-	DataDir        string
-	Workspace      string
-	Provider       string
-	Model          string
-	GoogleModels   []string
-	MaxSteps       int
-	AccessMode     app.AccessMode
-	AllowedOrigins []string
-	FrontendDir    string
-	NoFrontend     bool
+	DataDir      string
+	Workspace    string
+	Provider     string
+	Model        string
+	GoogleModels []string
+	MaxSteps     int
+	AccessMode   app.AccessMode
 }
 
 // Load reads configuration from the environment and applies defaults.
@@ -46,16 +38,13 @@ func Load() (Config, error) {
 	}
 
 	cfg := Config{
-		Addr:           envOr("CODJENT_ADDR", DefaultAddr),
-		DataDir:        dataDir,
-		Workspace:      strings.TrimSpace(os.Getenv("CODJENT_WORKSPACE")),
-		Provider:       strings.TrimSpace(os.Getenv("CODJENT_PROVIDER")),
-		Model:          strings.TrimSpace(os.Getenv("CODJENT_MODEL")),
-		GoogleModels:   splitCSV(os.Getenv("CODJENT_GOOGLE_MODELS")),
-		MaxSteps:       DefaultMaxSteps,
-		AccessMode:     app.AccessMode(envOr("CODJENT_ACCESS_MODE", string(app.DefaultAccessMode))),
-		AllowedOrigins: splitCSV(envOr("CODJENT_ALLOWED_ORIGINS", defaultAllowedOrigins())),
-		FrontendDir:    strings.TrimSpace(os.Getenv("CODJENT_FRONTEND_DIR")),
+		DataDir:      dataDir,
+		Workspace:    strings.TrimSpace(os.Getenv("CODJENT_WORKSPACE")),
+		Provider:     strings.TrimSpace(os.Getenv("CODJENT_PROVIDER")),
+		Model:        strings.TrimSpace(os.Getenv("CODJENT_MODEL")),
+		GoogleModels: splitCSV(os.Getenv("CODJENT_GOOGLE_MODELS")),
+		MaxSteps:     DefaultMaxSteps,
+		AccessMode:   app.AccessMode(envOr("CODJENT_ACCESS_MODE", string(app.DefaultAccessMode))),
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("CODJENT_MAX_STEPS")); raw != "" {
@@ -64,13 +53,6 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("config: CODJENT_MAX_STEPS: %w", err)
 		}
 		cfg.MaxSteps = n
-	}
-	if raw := strings.TrimSpace(os.Getenv("CODJENT_NO_FRONTEND")); raw != "" {
-		noFrontend, err := strconv.ParseBool(raw)
-		if err != nil {
-			return Config{}, fmt.Errorf("config: CODJENT_NO_FRONTEND: %w", err)
-		}
-		cfg.NoFrontend = noFrontend
 	}
 	if len(cfg.GoogleModels) == 0 {
 		cfg.GoogleModels = nil
@@ -86,37 +68,28 @@ func Parse(args []string, output io.Writer) (Config, error) {
 	}
 
 	models := strings.Join(cfg.GoogleModels, ",")
-	origins := strings.Join(cfg.AllowedOrigins, ",")
 	accessMode := string(cfg.AccessMode)
 
 	fs := flag.NewFlagSet("codjent", flag.ContinueOnError)
 	fs.SetOutput(output)
-	fs.StringVar(&cfg.Addr, "addr", cfg.Addr, "HTTP listen address")
-	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "directory for the SQLite database")
+	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "directory for the SQLite database and preset cache")
 	fs.StringVar(&cfg.Workspace, "workspace", cfg.Workspace, "agent workspace (defaults to the current directory)")
 	fs.StringVar(&cfg.Provider, "provider", cfg.Provider, "default model provider")
 	fs.StringVar(&cfg.Model, "model", cfg.Model, "default model ID")
 	fs.StringVar(&models, "google-models", models, "comma-separated Google model IDs")
 	fs.IntVar(&cfg.MaxSteps, "max-steps", cfg.MaxSteps, "maximum ReAct steps per run (0 = unlimited)")
 	fs.StringVar(&accessMode, "access-mode", accessMode, "default access mode: ask or full")
-	fs.StringVar(&origins, "allowed-origins", origins, "comma-separated browser origins allowed by CORS")
-	fs.StringVar(&cfg.FrontendDir, "frontend-dir", cfg.FrontendDir, "serve the frontend from this directory instead of the embedded build")
-	fs.BoolVar(&cfg.NoFrontend, "no-frontend", cfg.NoFrontend, "disable serving the frontend (API only)")
 
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
 	}
 	cfg.GoogleModels = splitCSV(models)
-	cfg.AllowedOrigins = splitCSV(origins)
 	cfg.AccessMode = app.AccessMode(strings.TrimSpace(accessMode))
 	return cfg, cfg.Validate()
 }
 
 // Validate checks values that can be checked without touching the filesystem.
 func (c Config) Validate() error {
-	if strings.TrimSpace(c.Addr) == "" {
-		return fmt.Errorf("config: addr is required")
-	}
 	if strings.TrimSpace(c.DataDir) == "" {
 		return fmt.Errorf("config: data directory is required")
 	}
@@ -126,15 +99,18 @@ func (c Config) Validate() error {
 	if !c.AccessMode.Valid() {
 		return fmt.Errorf("config: access mode %q is invalid (want ask or full)", c.AccessMode)
 	}
-	if c.NoFrontend && strings.TrimSpace(c.FrontendDir) != "" {
-		return fmt.Errorf("config: no-frontend and frontend-dir are mutually exclusive")
-	}
 	return nil
 }
 
 // DatabasePath returns the SQLite database path inside DataDir.
 func (c Config) DatabasePath() string {
 	return filepath.Join(c.DataDir, "codjent.db")
+}
+
+// PresetCachePath returns the local refreshed preset catalog cache path inside
+// DataDir.
+func (c Config) PresetCachePath() string {
+	return filepath.Join(c.DataDir, "preset-catalog.json")
 }
 
 // DataDir resolves an OS-appropriate application data directory. The
@@ -208,10 +184,6 @@ func expandHome(path string) (string, error) {
 		return home, nil
 	}
 	return filepath.Join(home, path[2:]), nil
-}
-
-func defaultAllowedOrigins() string {
-	return "http://localhost:3000,http://127.0.0.1:3000"
 }
 
 // GoogleProviderConfig adapts codjent config to the Google provider adapter.

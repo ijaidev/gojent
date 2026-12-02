@@ -142,12 +142,12 @@ func run(root string) ([]violation, error) {
 }
 
 // skipDir keeps vendored, generated, and fixture trees out of the scan.
-func skipDir(path string, entry fs.DirEntry) bool {
+func skipDir(_ string, entry fs.DirEntry) bool {
 	switch entry.Name() {
 	case ".git", ".agents", "node_modules", "vendor", ".local", "testdata":
 		return true
 	}
-	return entry.Name() == "out" && strings.Contains(filepath.ToSlash(path), "/frontend/")
+	return false
 }
 
 // areaFor maps a repository-relative file path to the boundary it belongs to.
@@ -169,8 +169,8 @@ func areaFor(rel string) string {
 		return "codjent/app"
 	case strings.HasPrefix(rel, "codjent/internal/acp/"):
 		return "codjent/acp"
-	case strings.HasPrefix(rel, "codjent/internal/httpapi/"):
-		return "codjent/httpapi"
+	case strings.HasPrefix(rel, "codjent/internal/tui/"):
+		return "codjent/tui"
 	case strings.HasPrefix(rel, "codjent/internal/provider/"):
 		return "codjent/provider"
 	case strings.HasPrefix(rel, "codjent/internal/store/"):
@@ -218,8 +218,8 @@ func importArea(importPath string) (string, bool) {
 		return "codjent/app", true
 	case rest == "codjent/internal/acp" || strings.HasPrefix(rest, "codjent/internal/acp/"):
 		return "codjent/acp", true
-	case rest == "codjent/internal/httpapi" || strings.HasPrefix(rest, "codjent/internal/httpapi/"):
-		return "codjent/httpapi", true
+	case rest == "codjent/internal/tui" || strings.HasPrefix(rest, "codjent/internal/tui/"):
+		return "codjent/tui", true
 	case rest == "codjent/internal/provider" || strings.HasPrefix(rest, "codjent/internal/provider/"):
 		return "codjent/provider", true
 	case rest == "codjent/internal/store" || strings.HasPrefix(rest, "codjent/internal/store/"):
@@ -258,16 +258,16 @@ func allowed(from, to string) bool {
 	case "providers/internal":
 		return to == "core" || to == "providers/internal"
 	case "codjent/app":
-		return to != "codjent/httpapi" && to != "codjent/acp" && to != "codjent/cmd"
+		return to != "codjent/tui" && to != "codjent/acp" && to != "codjent/cmd"
 	case "codjent/acp":
-		return to != "codjent/httpapi" && to != "codjent/cmd"
-	case "codjent/httpapi":
-		return to != "codjent/cmd"
+		return to != "codjent/tui" && to != "codjent/cmd"
+	case "codjent/tui":
+		return to != "codjent/acp" && to != "codjent/cmd"
 	case "codjent/provider", "codjent/store":
 		// Concrete stores and provider catalogs may import app types and the
 		// app.Store surface they implement. They must not reach upward into
-		// HTTP or the command root.
-		return to != "codjent/httpapi" && to != "codjent/cmd"
+		// TUI, ACP, or the command root.
+		return to != "codjent/tui" && to != "codjent/acp" && to != "codjent/cmd"
 	case "codjent/cmd", "codjent/other", "example", "root":
 		return true
 	default:

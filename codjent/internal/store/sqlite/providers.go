@@ -3,8 +3,10 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/ijaidev/gojent/codjent/internal/app"
 	"github.com/ijaidev/gojent/codjent/internal/provider"
@@ -12,7 +14,13 @@ import (
 
 // ListProviderConfigs implements catalog.Store.
 func (s *Store) ListProviderConfigs(ctx context.Context) ([]*provider.Config, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: begin list providers: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `
 		SELECT id, name, format, base_url, default_model, api_key, disabled, created_at, updated_at
 		FROM providers ORDER BY created_at ASC, rowid ASC`)
 	if err != nil {
@@ -36,26 +44,35 @@ func (s *Store) ListProviderConfigs(ctx context.Context) ([]*provider.Config, er
 		return nil, fmt.Errorf("sqlite: list providers: %w", err)
 	}
 
-	// The connection pool has a single connection, so model rows are loaded
-	// after the provider cursor is closed.
+	// The connection pool has a single connection, so model and header rows are
+	// loaded within the same read transaction after the provider cursor closes.
 	for _, config := range configs {
-		models, err := s.listProviderModels(ctx, config.ID)
+		models, err := listProviderModels(ctx, tx, config.ID)
 		if err != nil {
 			return nil, err
 		}
 		config.Models = models
-		headers, err := s.listProviderHeaders(ctx, config.ID)
+		headers, err := listProviderHeaders(ctx, tx, config.ID)
 		if err != nil {
 			return nil, err
 		}
 		config.Headers = headers
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("sqlite: commit list providers: %w", err)
 	}
 	return configs, nil
 }
 
 // GetProviderConfig implements catalog.Store.
 func (s *Store) GetProviderConfig(ctx context.Context, id string) (*provider.Config, error) {
-	row := s.db.QueryRowContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: begin get provider: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	row := tx.QueryRowContext(ctx, `
 		SELECT id, name, format, base_url, default_model, api_key, disabled, created_at, updated_at
 		FROM providers WHERE id = ?`, id)
 	config, err := scanProvider(row)
@@ -65,16 +82,19 @@ func (s *Store) GetProviderConfig(ctx context.Context, id string) (*provider.Con
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: get provider: %w", err)
 	}
-	models, err := s.listProviderModels(ctx, id)
+	models, err := listProviderModels(ctx, tx, id)
 	if err != nil {
 		return nil, err
 	}
 	config.Models = models
-	headers, err := s.listProviderHeaders(ctx, id)
+	headers, err := listProviderHeaders(ctx, tx, id)
 	if err != nil {
 		return nil, err
 	}
 	config.Headers = headers
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("sqlite: commit get provider: %w", err)
+	}
 	return config, nil
 }
 
@@ -158,24 +178,14 @@ func (s *Store) UpdateProviderConfig(ctx context.Context, config *provider.Confi
 	return nil
 }
 
-// DeleteProviderConfig implements catalog.Store. The thread-reference check and
-// delete share one transaction so a concurrent thread cannot start using a
-// provider while it is being removed.
+// DeleteProviderConfig implements catalog.Store. Historical threads referencing
+// the removed provider stay readable in the threads table.
 func (s *Store) DeleteProviderConfig(ctx context.Context, id string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("sqlite: begin delete provider: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-
-	var count int
-	if err := tx.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM threads WHERE provider = ?`, id).Scan(&count); err != nil {
-		return fmt.Errorf("sqlite: count provider threads: %w", err)
-	}
-	if count > 0 {
-		return fmt.Errorf("%w: %d thread(s) still use it", provider.ErrConfigInUse, count)
-	}
 
 	result, err := tx.ExecContext(ctx, `DELETE FROM providers WHERE id = ?`, id)
 	if err != nil {
@@ -205,9 +215,19 @@ func (s *Store) CountThreadsByProvider(ctx context.Context, providerID string) (
 	return count, nil
 }
 
-func (s *Store) listProviderModels(ctx context.Context, providerID string) ([]provider.ModelInfo, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT model_id, name FROM provider_models
+// DataVersion returns SQLite's PRAGMA data_version for this connection, which
+// increments whenever another connection commits a write to the database file.
+func (s *Store) DataVersion(ctx context.Context) (int64, error) {
+	var version int64
+	if err := s.db.QueryRowContext(ctx, `PRAGMA data_version`).Scan(&version); err != nil {
+		return 0, fmt.Errorf("sqlite: read data_version: %w", err)
+	}
+	return version, nil
+}
+
+func listProviderModels(ctx context.Context, tx *sql.Tx, providerID string) ([]provider.ModelInfo, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT model_id, name, reasoning_levels FROM provider_models
 		WHERE provider_id = ? ORDER BY position ASC`, providerID)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: list provider models: %w", err)
@@ -216,9 +236,19 @@ func (s *Store) listProviderModels(ctx context.Context, providerID string) ([]pr
 
 	models := make([]provider.ModelInfo, 0)
 	for rows.Next() {
-		var model provider.ModelInfo
-		if err := rows.Scan(&model.ID, &model.Name); err != nil {
+		var (
+			model        provider.ModelInfo
+			reasoningRaw string
+		)
+		if err := rows.Scan(&model.ID, &model.Name, &reasoningRaw); err != nil {
 			return nil, fmt.Errorf("sqlite: scan provider model: %w", err)
+		}
+		if strings.TrimSpace(reasoningRaw) != "" {
+			var levels []string
+			if err := json.Unmarshal([]byte(reasoningRaw), &levels); err != nil {
+				return nil, fmt.Errorf("sqlite: decode model %q reasoning_levels: %w", model.ID, err)
+			}
+			model.ReasoningLevels = levels
 		}
 		models = append(models, model)
 	}
@@ -230,10 +260,18 @@ func (s *Store) listProviderModels(ctx context.Context, providerID string) ([]pr
 
 func insertProviderModels(ctx context.Context, tx *sql.Tx, config *provider.Config) error {
 	for position, model := range config.Models {
+		reasoningJSON := ""
+		if len(model.ReasoningLevels) > 0 {
+			encoded, err := json.Marshal(model.ReasoningLevels)
+			if err != nil {
+				return fmt.Errorf("sqlite: encode model %q reasoning_levels: %w", model.ID, err)
+			}
+			reasoningJSON = string(encoded)
+		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO provider_models (provider_id, position, model_id, name)
-			VALUES (?, ?, ?, ?)`,
-			config.ID, position, model.ID, model.Name,
+			INSERT INTO provider_models (provider_id, position, model_id, name, reasoning_levels)
+			VALUES (?, ?, ?, ?, ?)`,
+			config.ID, position, model.ID, model.Name, reasoningJSON,
 		); err != nil {
 			return fmt.Errorf("sqlite: create provider model: %w", err)
 		}
@@ -241,9 +279,9 @@ func insertProviderModels(ctx context.Context, tx *sql.Tx, config *provider.Conf
 	return nil
 }
 
-func (s *Store) listProviderHeaders(ctx context.Context, providerID string) ([]provider.Header, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT name, value, dynamic FROM provider_headers
+func listProviderHeaders(ctx context.Context, tx *sql.Tx, providerID string) ([]provider.Header, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT name, value, dynamic, secret FROM provider_headers
 		WHERE provider_id = ? ORDER BY position ASC`, providerID)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: list provider headers: %w", err)
@@ -255,11 +293,13 @@ func (s *Store) listProviderHeaders(ctx context.Context, providerID string) ([]p
 		var (
 			header  provider.Header
 			dynamic int
+			secret  int
 		)
-		if err := rows.Scan(&header.Name, &header.Value, &dynamic); err != nil {
+		if err := rows.Scan(&header.Name, &header.Value, &dynamic, &secret); err != nil {
 			return nil, fmt.Errorf("sqlite: scan provider header: %w", err)
 		}
 		header.Dynamic = dynamic != 0
+		header.Secret = secret != 0
 		headers = append(headers, header)
 	}
 	if err := rows.Err(); err != nil {
@@ -271,9 +311,9 @@ func (s *Store) listProviderHeaders(ctx context.Context, providerID string) ([]p
 func insertProviderHeaders(ctx context.Context, tx *sql.Tx, config *provider.Config) error {
 	for position, header := range config.Headers {
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO provider_headers (provider_id, position, name, value, dynamic)
-			VALUES (?, ?, ?, ?, ?)`,
-			config.ID, position, header.Name, header.Value, header.Dynamic,
+			INSERT INTO provider_headers (provider_id, position, name, value, dynamic, secret)
+			VALUES (?, ?, ?, ?, ?, ?)`,
+			config.ID, position, header.Name, header.Value, boolInt(header.Dynamic), boolInt(header.Secret),
 		); err != nil {
 			return fmt.Errorf("sqlite: create provider header: %w", err)
 		}

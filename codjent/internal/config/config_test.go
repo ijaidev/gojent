@@ -14,7 +14,6 @@ import (
 func clearConfigEnv(t *testing.T) {
 	t.Helper()
 	for _, key := range []string{
-		"CODJENT_ADDR",
 		"CODJENT_DATA_DIR",
 		"CODJENT_WORKSPACE",
 		"CODJENT_PROVIDER",
@@ -22,9 +21,6 @@ func clearConfigEnv(t *testing.T) {
 		"CODJENT_GOOGLE_MODELS",
 		"CODJENT_MAX_STEPS",
 		"CODJENT_ACCESS_MODE",
-		"CODJENT_ALLOWED_ORIGINS",
-		"CODJENT_FRONTEND_DIR",
-		"CODJENT_NO_FRONTEND",
 		"XDG_DATA_HOME",
 	} {
 		t.Setenv(key, "")
@@ -40,9 +36,6 @@ func TestLoadDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.Addr != DefaultAddr {
-		t.Fatalf("addr = %q", cfg.Addr)
-	}
 	if cfg.DataDir != dir {
 		t.Fatalf("data dir = %q, want %q", cfg.DataDir, dir)
 	}
@@ -55,11 +48,13 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.DatabasePath() != filepath.Join(dir, "codjent.db") {
 		t.Fatalf("database path = %q", cfg.DatabasePath())
 	}
+	if cfg.PresetCachePath() != filepath.Join(dir, "preset-catalog.json") {
+		t.Fatalf("preset cache path = %q", cfg.PresetCachePath())
+	}
 }
 
 func TestLoadEnvironment(t *testing.T) {
 	clearConfigEnv(t)
-	t.Setenv("CODJENT_ADDR", "127.0.0.1:9999")
 	t.Setenv("CODJENT_DATA_DIR", "~/codjent-test")
 	t.Setenv("CODJENT_WORKSPACE", "/tmp/workspace")
 	t.Setenv("CODJENT_PROVIDER", "google")
@@ -67,27 +62,19 @@ func TestLoadEnvironment(t *testing.T) {
 	t.Setenv("CODJENT_GOOGLE_MODELS", "gemini-a, gemini-b, gemini-a")
 	t.Setenv("CODJENT_MAX_STEPS", "7")
 	t.Setenv("CODJENT_ACCESS_MODE", "full")
-	t.Setenv("CODJENT_ALLOWED_ORIGINS", "http://localhost:3000,http://example.test")
-	t.Setenv("CODJENT_NO_FRONTEND", "true")
 
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.Addr != "127.0.0.1:9999" || cfg.Workspace != "/tmp/workspace" || cfg.Model != "gemini-test" {
+	if cfg.Workspace != "/tmp/workspace" || cfg.Model != "gemini-test" {
 		t.Fatalf("config = %+v", cfg)
-	}
-	if !cfg.NoFrontend {
-		t.Fatal("no frontend = false, want true")
 	}
 	if cfg.MaxSteps != 7 || cfg.AccessMode != app.AccessFull {
 		t.Fatalf("steps/access = %d/%q", cfg.MaxSteps, cfg.AccessMode)
 	}
 	if len(cfg.GoogleModels) != 2 || cfg.GoogleModels[0] != "gemini-a" || cfg.GoogleModels[1] != "gemini-b" {
 		t.Fatalf("google models = %v", cfg.GoogleModels)
-	}
-	if len(cfg.AllowedOrigins) != 2 {
-		t.Fatalf("origins = %v", cfg.AllowedOrigins)
 	}
 	if got := cfg.GoogleProviderConfig().DefaultModel; got != "gemini-test" {
 		t.Fatalf("provider default model = %q", got)
@@ -96,35 +83,27 @@ func TestLoadEnvironment(t *testing.T) {
 
 func TestParseFlagsOverrideEnvironment(t *testing.T) {
 	clearConfigEnv(t)
-	t.Setenv("CODJENT_ADDR", "127.0.0.1:1111")
 	t.Setenv("CODJENT_DATA_DIR", t.TempDir())
 	t.Setenv("CODJENT_MAX_STEPS", "4")
 	t.Setenv("CODJENT_ACCESS_MODE", "ask")
-	t.Setenv("CODJENT_FRONTEND_DIR", "/tmp/codjent-env-frontend")
 
 	cfg, err := Parse([]string{
-		"--addr", "127.0.0.1:2222",
 		"--data-dir", "/tmp/codjent-flags",
 		"--max-steps", "9",
 		"--access-mode", "full",
 		"--google-models", "a,b",
-		"--allowed-origins", "http://one.test,http://two.test",
-		"--frontend-dir", "/tmp/codjent-flags-frontend",
 	}, io.Discard)
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	if cfg.Addr != "127.0.0.1:2222" || cfg.DataDir != "/tmp/codjent-flags" {
+	if cfg.DataDir != "/tmp/codjent-flags" {
 		t.Fatalf("config = %+v", cfg)
-	}
-	if cfg.FrontendDir != "/tmp/codjent-flags-frontend" {
-		t.Fatalf("frontend dir = %q", cfg.FrontendDir)
 	}
 	if cfg.MaxSteps != 9 || cfg.AccessMode != app.AccessFull {
 		t.Fatalf("steps/access = %d/%q", cfg.MaxSteps, cfg.AccessMode)
 	}
-	if len(cfg.GoogleModels) != 2 || len(cfg.AllowedOrigins) != 2 {
-		t.Fatalf("lists = %v / %v", cfg.GoogleModels, cfg.AllowedOrigins)
+	if len(cfg.GoogleModels) != 2 {
+		t.Fatalf("google models = %v", cfg.GoogleModels)
 	}
 }
 
@@ -137,16 +116,19 @@ func TestParseHelp(t *testing.T) {
 	}
 }
 
-func TestParseNoFrontend(t *testing.T) {
+func TestLegacyHTTPAndFrontendFlagsRejected(t *testing.T) {
 	clearConfigEnv(t)
 	t.Setenv("CODJENT_DATA_DIR", t.TempDir())
 
-	cfg, err := Parse([]string{"--no-frontend"}, io.Discard)
-	if err != nil {
-		t.Fatalf("Parse: %v", err)
-	}
-	if !cfg.NoFrontend {
-		t.Fatal("no frontend = false, want true")
+	for _, args := range [][]string{
+		{"--addr", "127.0.0.1:8787"},
+		{"--allowed-origins", "http://localhost:3000"},
+		{"--frontend-dir", "/tmp/frontend"},
+		{"--no-frontend"},
+	} {
+		if _, err := Parse(args, io.Discard); err == nil {
+			t.Fatalf("Parse(%v) succeeded, want unknown flag error", args)
+		}
 	}
 }
 
@@ -166,12 +148,6 @@ func TestValidation(t *testing.T) {
 	}
 	if _, err := Parse([]string{"--access-mode", "root"}, io.Discard); err == nil {
 		t.Fatal("expected invalid access mode error")
-	}
-	if _, err := Parse([]string{"--addr", ""}, io.Discard); err == nil {
-		t.Fatal("expected empty addr error")
-	}
-	if _, err := Parse([]string{"--no-frontend", "--frontend-dir", "/tmp/frontend"}, io.Discard); err == nil {
-		t.Fatal("expected no-frontend/frontend-dir conflict error")
 	}
 }
 

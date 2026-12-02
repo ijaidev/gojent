@@ -189,9 +189,11 @@ See [Models and providers](#models-and-providers) for OpenAI and Anthropic, and
 
 ## Reference app: codjent
 
-[Codjent](codjent/README.md) is a sample coding agent built on Gojent: a Go
-backend, an embedded Next.js UI, SQLite-backed threads, streaming runs, tool
-calls, and approval prompts.
+[Codjent](codjent/README.md) is an ACP-first sample coding agent built on
+Gojent: an ACP v2 stdio server (`codjent acp`) for external clients such as
+[T3 Code](https://t3.codes), paired with an interactive terminal UI (`codjent`)
+for configuring providers and models, SQLite-backed threads, tool calls, and
+approval prompts.
 
 It exists to show what the runtime looks like when assembled into a real
 application. **It is a sample, not a supported product** — its scope is
@@ -200,12 +202,13 @@ deployment story. Treat it as a reference, not a platform.
 
 ```bash
 go install github.com/ijaidev/gojent/codjent/cmd/codjent@latest
-codjent
+codjent          # configure providers and models in the TUI
+codjent acp      # serve ACP v2 over stdio for clients such as T3 Code
 ```
 
-Then open <http://127.0.0.1:8787>. The frontend is embedded in the binary, so no
-extra files are needed. Configure a provider under `/settings` on first run, or
-start with `GEMINI_API_KEY` set to seed a Google provider.
+Configure a provider preset (such as OpenAI, Anthropic, Google, OpenRouter, or
+Ollama) in the TUI on first run, or start with `GEMINI_API_KEY` set to seed a
+Google provider.
 
 Codjent is its own Go module and is versioned separately with `codjent/vX.Y.Z`
 tags. If it is useful, copy the parts you need from
@@ -975,8 +978,7 @@ just build           # go build
 just lint            # static analysis
 just arch-check      # module and package dependency boundaries
 just tidy            # go mod tidy
-just frontend-check  # rebuild codjent UI and verify committed assets
-just check           # formatting, tidy, vet, build, lint, architecture, tests, and frontend
+just check           # formatting, tidy, vet, build, lint, architecture, tests, and scripts
 ```
 
 Run a single module's recipe with `just --justfile <dir>/justfile <recipe>`, for

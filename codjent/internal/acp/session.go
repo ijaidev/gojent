@@ -81,6 +81,10 @@ func (s *Server) resumeSession(ctx context.Context, raw json.RawMessage) (any, *
 		return nil, invalidParams("session has an active run")
 	}
 
+	if err := s.service.ReloadProviders(ctx); err != nil {
+		return nil, internalError(err)
+	}
+
 	detail, err := s.service.GetThread(ctx, params.SessionID)
 	if err != nil {
 		return nil, mapAppError(err, params.SessionID)
@@ -167,6 +171,10 @@ func (s *Server) forkSession(ctx context.Context, raw json.RawMessage) (any, *rp
 	}
 	if strings.TrimSpace(params.SessionID) == "" {
 		return nil, invalidParams("sessionId is required")
+	}
+
+	if err := s.service.ReloadProviders(ctx); err != nil {
+		return nil, internalError(err)
 	}
 
 	source, err := s.service.GetThread(ctx, params.SessionID)

@@ -271,18 +271,17 @@ func TestCatalogDeleteBlockedByThreads(t *testing.T) {
 		t.Fatalf("CreateThread: %v", err)
 	}
 
-	if err := cat.Delete(ctx, created.ID); !errors.Is(err, provider.ErrConfigInUse) {
-		t.Fatalf("Delete error = %v, want ErrConfigInUse", err)
-	}
-	if len(cat.Configs()) != 1 {
-		t.Fatal("provider was deleted while threads reference it")
-	}
-
-	if err := store.DeleteThread(ctx, thread.ID); err != nil {
-		t.Fatalf("DeleteThread: %v", err)
+	if _, err := cat.SetDisabled(ctx, created.ID, true); err != nil {
+		t.Fatalf("SetDisabled on referenced provider: %v", err)
 	}
 	if err := cat.Delete(ctx, created.ID); err != nil {
-		t.Fatalf("Delete after thread removal: %v", err)
+		t.Fatalf("Delete on referenced provider: %v", err)
+	}
+	if len(cat.Configs()) != 0 {
+		t.Fatalf("configs after delete = %+v, want empty", cat.Configs())
+	}
+	if _, err := store.GetThread(ctx, thread.ID); err != nil {
+		t.Fatalf("historical thread lost after provider delete: %v", err)
 	}
 }
 
@@ -486,5 +485,85 @@ func TestCatalogNewModelRejectsDisabledProvider(t *testing.T) {
 	}
 	if _, err := cat.NewModel(ctx, "", ""); !errors.Is(err, provider.ErrUnknownProvider) {
 		t.Fatalf("NewModel(all disabled) error = %v, want ErrUnknownProvider", err)
+	}
+}
+
+func TestCatalogCreateUsesReadableSlugIDsWithNumericSuffixOnConflict(t *testing.T) {
+	cat, _ := newTestCatalog(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name   string
+		wantID string
+	}{
+		{name: "OpenCode", wantID: "opencode"},
+		{name: "OpenCode", wantID: "opencode-2"},
+		{name: "OpenCode", wantID: "opencode-3"},
+		{name: "OpenCode Go", wantID: "opencode-go"},
+		{name: "OpenAI (Responses)", wantID: "openai-responses"},
+		{name: "!!!", wantID: "provider"},
+		{name: "???", wantID: "provider-2"},
+	}
+
+	var firstID string
+	for index, tc := range cases {
+		created, err := cat.Create(ctx, testProviderInput(tc.name))
+		if err != nil {
+			t.Fatalf("Create(%q): %v", tc.name, err)
+		}
+		if created.ID != tc.wantID {
+			t.Fatalf("case %d (%q): ID = %q, want %q", index, tc.name, created.ID, tc.wantID)
+		}
+		if index == 0 {
+			firstID = created.ID
+		}
+	}
+
+	// Renaming an existing provider keeps its stable slug ID.
+	renamed, err := cat.Update(ctx, firstID, testProviderInput("OpenCode Primary"))
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if renamed.ID != firstID {
+		t.Fatalf("renamed ID = %q, want stable %q", renamed.ID, firstID)
+	}
+}
+
+func TestCatalogCreateReservesProviderIDsReferencedByHistoricalThreads(t *testing.T) {
+	cat, store := newTestCatalog(t)
+	ctx := context.Background()
+
+	created, err := cat.Create(ctx, testProviderInput("Local"))
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if created.ID != "local" {
+		t.Fatalf("initial ID = %q, want local", created.ID)
+	}
+
+	now := time.Now().UTC()
+	if err := store.CreateThread(ctx, &app.Thread{
+		ID:         "th_hist",
+		Title:      "Historical",
+		Provider:   created.ID,
+		Model:      "llama3",
+		AccessMode: app.AccessAsk,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}); err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+
+	if err := cat.Delete(ctx, created.ID); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	// Re-creating "Local" must not hijack "local" while th_hist still references it.
+	recreated, err := cat.Create(ctx, testProviderInput("Local"))
+	if err != nil {
+		t.Fatalf("re-Create: %v", err)
+	}
+	if recreated.ID != "local-2" {
+		t.Fatalf("recreated ID = %q, want local-2 (reserved local for historical thread)", recreated.ID)
 	}
 }

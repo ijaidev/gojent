@@ -144,7 +144,15 @@ func (in *ConfigInput) Normalize() error {
 		if name == "" {
 			name = id
 		}
-		models = append(models, ModelInfo{ID: id, Name: name})
+		reasoningLevels, err := NormalizeReasoningLevels(model.ReasoningLevels)
+		if err != nil {
+			return fmt.Errorf("%w: model %q: %w", ErrInvalidConfig, id, err)
+		}
+		models = append(models, ModelInfo{
+			ID:              id,
+			Name:            name,
+			ReasoningLevels: reasoningLevels,
+		})
 	}
 	in.Models = models
 
@@ -164,16 +172,22 @@ func (in *ConfigInput) Normalize() error {
 	return nil
 }
 
-// Public returns a copy safe to serialize: the secret is cleared and
-// APIKeySet reflects whether one was stored.
+// Public returns a copy safe to serialize: the API key and secret header values
+// are cleared, and APIKeySet reflects whether a key was stored.
 func (c Config) Public() Config {
 	public := c
 	public.APIKey = ""
-	public.APIKeySet = c.APIKey != ""
-	public.Models = slices.Clone(c.Models)
+	public.APIKeySet = c.APIKeySet || c.APIKey != ""
+	public.Models = CloneModelInfos(c.Models)
 	public.Headers = slices.Clone(c.Headers)
 	if public.Headers == nil {
 		public.Headers = []Header{}
+	}
+	for index := range public.Headers {
+		if public.Headers[index].Secret || IsSensitiveHeaderName(public.Headers[index].Name) {
+			public.Headers[index].Secret = true
+			public.Headers[index].Value = ""
+		}
 	}
 	return public
 }
@@ -204,8 +218,72 @@ func normalizeBaseURL(raw string) (string, error) {
 
 // ModelInfo describes one selectable model.
 type ModelInfo struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID              string   `json:"id"`
+	Name            string   `json:"name"`
+	ReasoningLevels []string `json:"reasoning_levels,omitempty"`
+}
+
+// CloneModelInfos returns a deep copy of models including each entry's
+// ReasoningLevels slice.
+func CloneModelInfos(models []ModelInfo) []ModelInfo {
+	if models == nil {
+		return nil
+	}
+	cloned := make([]ModelInfo, len(models))
+	for index := range models {
+		cloned[index] = models[index]
+		cloned[index].ReasoningLevels = slices.Clone(models[index].ReasoningLevels)
+	}
+	return cloned
+}
+
+// NormalizeReasoningLevels trims, lowercases, deduplicates, and validates
+// catalog-supplied reasoning effort levels without hardcoding a fixed enum.
+func NormalizeReasoningLevels(levels []string) ([]string, error) {
+	if len(levels) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(levels))
+	seen := make(map[string]struct{}, len(levels))
+	for _, raw := range levels {
+		level := strings.ToLower(strings.TrimSpace(raw))
+		if level == "" || level == "default" {
+			continue
+		}
+		if !validReasoningLevelToken(level) {
+			return nil, fmt.Errorf("invalid reasoning level %q", raw)
+		}
+		if _, dup := seen[level]; dup {
+			continue
+		}
+		seen[level] = struct{}{}
+		out = append(out, level)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+func validReasoningLevelToken(level string) bool {
+	if level == "" || len(level) > 32 {
+		return false
+	}
+	for index := range len(level) {
+		ch := level[index]
+		isAlpha := ch >= 'a' && ch <= 'z'
+		isDigit := ch >= '0' && ch <= '9'
+		if index == 0 {
+			if !isAlpha && !isDigit {
+				return false
+			}
+			continue
+		}
+		if !isAlpha && !isDigit && ch != '-' && ch != '_' {
+			return false
+		}
+	}
+	return true
 }
 
 // Info describes a provider and the models it exposes.
@@ -265,7 +343,7 @@ func (r *Registry) List() []Info {
 	infos := make([]Info, 0, len(r.order))
 	for _, id := range r.order {
 		info := r.providers[id].Info()
-		info.Models = slices.Clone(info.Models)
+		info.Models = CloneModelInfos(info.Models)
 		infos = append(infos, info)
 	}
 	return infos

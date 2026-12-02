@@ -23,7 +23,7 @@ func TestAreaFor(t *testing.T) {
 		{name: "store", path: "stores/sqlite/sqlite.go", want: "store:sqlite"},
 		{name: "codjent app", path: "codjent/internal/app/app.go", want: "codjent/app"},
 		{name: "codjent acp", path: "codjent/internal/acp/server.go", want: "codjent/acp"},
-		{name: "codjent httpapi", path: "codjent/internal/httpapi/api.go", want: "codjent/httpapi"},
+		{name: "codjent tui", path: "codjent/internal/tui/tui.go", want: "codjent/tui"},
 		{name: "codjent provider", path: "codjent/internal/provider/provider.go", want: "codjent/provider"},
 		{name: "codjent store", path: "codjent/internal/store/sqlite/store.go", want: "codjent/store"},
 		{name: "codjent command", path: "codjent/cmd/codjent/main.go", want: "codjent/cmd"},
@@ -93,20 +93,21 @@ func TestAllowed(t *testing.T) {
 		{name: "store may import core", from: "store:sqlite", to: "core", want: true},
 		{name: "store may not import another store", from: "store:sqlite", to: "store:postgres", want: false},
 		{name: "shared helpers may import core", from: "providers/internal", to: "core", want: true},
-		{name: "app may not import httpapi", from: "codjent/app", to: "codjent/httpapi", want: false},
+		{name: "app may not import tui", from: "codjent/app", to: "codjent/tui", want: false},
 		{name: "app may import provider", from: "codjent/app", to: "codjent/provider", want: true},
 		{name: "app may import tools", from: "codjent/app", to: "tools", want: true},
 		{name: "app may not import acp", from: "codjent/app", to: "codjent/acp", want: false},
 		{name: "acp may import app", from: "codjent/acp", to: "codjent/app", want: true},
-		{name: "acp may not import httpapi", from: "codjent/acp", to: "codjent/httpapi", want: false},
+		{name: "acp may not import tui", from: "codjent/acp", to: "codjent/tui", want: false},
 		{name: "acp may not import cmd", from: "codjent/acp", to: "codjent/cmd", want: false},
-		{name: "httpapi may import app", from: "codjent/httpapi", to: "codjent/app", want: true},
-		{name: "httpapi may not import cmd", from: "codjent/httpapi", to: "codjent/cmd", want: false},
+		{name: "tui may import provider", from: "codjent/tui", to: "codjent/provider", want: true},
+		{name: "tui may not import acp", from: "codjent/tui", to: "codjent/acp", want: false},
+		{name: "tui may not import cmd", from: "codjent/tui", to: "codjent/cmd", want: false},
 		{name: "provider may import app types", from: "codjent/provider", to: "codjent/app", want: true},
-		{name: "provider may not import httpapi", from: "codjent/provider", to: "codjent/httpapi", want: false},
+		{name: "provider may not import tui", from: "codjent/provider", to: "codjent/tui", want: false},
 		{name: "store may import app types", from: "codjent/store", to: "codjent/app", want: true},
 		{name: "store may not import cmd", from: "codjent/store", to: "codjent/cmd", want: false},
-		{name: "cmd may import httpapi", from: "codjent/cmd", to: "codjent/httpapi", want: true},
+		{name: "cmd may import tui", from: "codjent/cmd", to: "codjent/tui", want: true},
 		{name: "example may import a provider", from: "example", to: "provider:openai", want: true},
 	}
 	for _, tt := range tests {
@@ -222,9 +223,9 @@ import (
 	_ "github.com/ijaidev/gojent/providers/openai"
 )
 `)
-	writeFile(t, root, "codjent/internal/httpapi/api.go", `package httpapi
+	writeFile(t, root, "codjent/internal/tui/tui.go", `package tui
 import (
-	_ "github.com/ijaidev/gojent/codjent/internal/app"
+	_ "github.com/charmbracelet/bubbletea"
 	_ "github.com/ijaidev/gojent/codjent/internal/provider"
 )
 `)
@@ -233,8 +234,9 @@ import _ "github.com/ijaidev/gojent/codjent/internal/app"
 `)
 	writeFile(t, root, "codjent/cmd/codjent/main.go", `package main
 import (
+	_ "github.com/ijaidev/gojent/codjent/internal/acp"
 	_ "github.com/ijaidev/gojent/codjent/internal/app"
-	_ "github.com/ijaidev/gojent/codjent/internal/httpapi"
+	_ "github.com/ijaidev/gojent/codjent/internal/tui"
 )
 `)
 	writeFile(t, root, "examples/google/main.go", `package main
@@ -268,13 +270,13 @@ import _ "github.com/ijaidev/gojent/stores/sqlite"
 import _ "github.com/ijaidev/gojent/providers/anthropic"
 `)
 	writeFile(t, root, "codjent/internal/app/bad.go", `package app
-import _ "github.com/ijaidev/gojent/codjent/internal/httpapi"
+import _ "github.com/ijaidev/gojent/codjent/internal/tui"
 `)
-	writeFile(t, root, "codjent/internal/httpapi/bad.go", `package httpapi
+	writeFile(t, root, "codjent/internal/tui/bad.go", `package tui
 import _ "github.com/ijaidev/gojent/codjent/cmd"
 `)
 	writeFile(t, root, "codjent/internal/store/bad.go", `package store
-import _ "github.com/ijaidev/gojent/codjent/internal/httpapi"
+import _ "github.com/ijaidev/gojent/codjent/internal/tui"
 `)
 
 	violations, err := run(root)
@@ -291,7 +293,7 @@ import _ "github.com/ijaidev/gojent/codjent/internal/httpapi"
 		"tools/bad.go",
 		"providers/openai/bad.go",
 		"codjent/internal/app/bad.go",
-		"codjent/internal/httpapi/bad.go",
+		"codjent/internal/tui/bad.go",
 		"codjent/internal/store/bad.go",
 	} {
 		if !strings.Contains(joined, want) {

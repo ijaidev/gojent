@@ -9,8 +9,22 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 ## [Unreleased]
 
-Changes land here until a release. When cutting a version, move the entries
-under a new `## [x.y.z] - YYYY-MM-DD` heading.
+## [0.4.0] - 2026-12-02
+
+### Added
+
+- Embedded provider preset and model catalog (`internal/provider/presets`, `CatalogVersion = 2`) generated from `models.dev` and OpenRouter—including OpenCode and OpenCode Go presets with prebuilt session/client/user-agent headers—with version-aware canonical model ranking, per-model reasoning levels (`reasoning_options` / `reasoning.supported_efforts`), on-demand cached refresh, and paginated live model discovery for custom or local endpoints.
+- Interactive Bubble Tea terminal UI (`codjent`) dedicated to provider and model management: presets, custom providers, masked write-only API keys and persisted secret headers, searchable multi-select model picker with `Ctrl+T` select/clear all, custom model IDs (`Ctrl+A`), static/dynamic headers, enable/disable toggles, in-use delete warnings, catalog refresh (`r`), and live discovery (`Ctrl+F`).
+- Persisted per-model reasoning levels (`provider_models.reasoning_levels`) and dynamic per-model ACP `thought_level` `configOptions` (automatically resetting to `default` when switching to a model that does not support the previous level), plus readable slugified provider IDs (`opencode`, `opencode-go`, `openai-responses`, with numeric suffixes on collision).
+- Cross-process SQLite catalog synchronization so running `codjent acp` sessions reflect provider and model changes saved from the TUI without restarting.
+
+### Changed
+
+- Allow deleting and disabling providers referenced by historical threads (showing a warning confirmation in the TUI) while keeping historical thread transcripts readable in SQLite.
+
+### Removed
+
+- **Breaking:** Removed the Next.js web frontend (`codjent/frontend`), the HTTP/SSE server (`codjent/internal/httpapi`), HTTP/frontend CLI flags (`--addr`, `--allowed-origins`, `--frontend-dir`, `--no-frontend`), and ACP `providers/*` methods (`capabilities.providers`, `providers/list`, `providers/set`, `providers/disable`). ACP `configOptions` model listing and `session/set_config_option` model switching remain intact.
 
 ## [0.3.0] - 2026-12-02
 
@@ -86,7 +100,8 @@ under a new `## [x.y.z] - YYYY-MM-DD` heading.
   persistence, runtime provider settings catalog, HTTP/SSE API, image
   attachments, and workspace tools.
 
-[Unreleased]: https://github.com/ijaidev/gojent/compare/codjent/v0.3.0...HEAD
+[Unreleased]: https://github.com/ijaidev/gojent/compare/codjent/v0.4.0...HEAD
+[0.4.0]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.4.0
 [0.3.0]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.3.0
 [0.2.0]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.2.0
 [0.1.3]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.1.3

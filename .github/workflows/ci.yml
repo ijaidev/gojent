@@ -128,41 +128,6 @@ jobs:
       - name: Test repository scripts
         run: just scripts-test
 
-  frontend:
-    name: codjent/frontend build check
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: extractions/setup-just@v4
-        with:
-          just-version: "1.58.0"
-
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 11.0.8
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-          cache: pnpm
-          cache-dependency-path: codjent/frontend/pnpm-lock.yaml
-
-      - name: Install frontend dependencies
-        working-directory: codjent/frontend
-        run: pnpm install --frozen-lockfile
-
-      - name: Lint frontend
-        working-directory: codjent/frontend
-        run: pnpm lint
-
-      - name: Test frontend
-        working-directory: codjent/frontend
-        run: pnpm test
-
-      - name: Build and verify committed export
-        run: just --justfile codjent/justfile frontend-check
-
   postgres-store-integration:
     name: stores/postgres integration
     runs-on: ubuntu-latest

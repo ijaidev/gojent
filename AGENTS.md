@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Gojent is a public Apache-2.0 Go agent runtime with a stdlib-only root module and independent child modules (`codjent`, `mcp`, `providers/*`, `stores/*`, `examples/google`). Scoped rules live in `core/AGENTS.md`, `codjent/AGENTS.md`, and `codjent/frontend/AGENTS.md`; setup, test commands, commits, PRs, dependencies, and releases are in `CONTRIBUTING.md` and `justfile`.
+Gojent is a public Apache-2.0 Go agent runtime with a stdlib-only root module and independent child modules (`codjent`, `mcp`, `providers/*`, `stores/*`, `examples/google`). Scoped rules live in `core/AGENTS.md` and `codjent/AGENTS.md`; setup, test commands, commits, PRs, dependencies, and releases are in `CONTRIBUTING.md` and `justfile`.
 
 ## Where a change goes
 
@@ -15,9 +15,9 @@ Gojent is a public Apache-2.0 Go agent runtime with a stdlib-only root module an
 | A ready-made tool | `tools/<name>/`; table-driven tests |
 | MCP client behavior | `mcp/`; client-only adapter, never imported by `core`, `tools`, or `providers` |
 | Sample app runs, approvals, persistence | `codjent/internal/app` (see `codjent/AGENTS.md`) |
-| HTTP parsing, status codes, SSE | `codjent/internal/httpapi`; calls `app`, never the reverse |
-| Provider configuration and catalog | `codjent/internal/provider` |
-| Sample UI | `codjent/frontend` (see `codjent/frontend/AGENTS.md`) |
+| ACP v2 stdio transport | `codjent/internal/acp`; stdlib-only, calls `app`, never the reverse |
+| Provider configuration, catalog, and presets | `codjent/internal/provider` (`catalog`, `presets`) |
+| Provider manager TUI | `codjent/internal/tui`; Bubble Tea UI, never imported by `app` or `acp` |
 | A runnable example | `examples/<name>/`, or a self-contained module `examples/` command; must compile and match current APIs |
 
 ## Architecture & conventions
@@ -26,12 +26,12 @@ Gojent is a public Apache-2.0 Go agent runtime with a stdlib-only root module an
 - Build providers in `providers/<name>/` using `providers/internal/httpheader`, accurate `llm.Info`, and `llm.Error`/`llm.Kind` classification (never match provider error strings).
 - Standard library first (`no testify`); add interfaces only where implementations vary. Public JSON uses `snake_case` and never exposes secrets, internal paths, or vendor SDK types.
 - Unit tests must be deterministic and offline (`mockllm`, `httptest`, `t.TempDir`, injected errors; no `sleep` or timing guesses). Run `llmtest.Run` in providers and `sessiontest.Run` in stores.
-- Run the narrowest recipe during work and `just check` before handoff on mixed or cross-module changes (skip the frontend build for docs-only edits).
+- Run the narrowest recipe during work and `just check` before handoff on mixed or cross-module changes.
 - Keep the public surface small; update `README.md` (preserving the key-free `mockllm` quickstart) and the touched module's `CHANGELOG.md` when behavior or public APIs change.
 
 ## Boundaries
 
-- **Always:** Treat every tracked file, commit, PR, and comment as public; review `git status` and staged diffs before committing; treat `.agents/skills/**`, `skills-lock.json`, `codjent/frontend/.agents/skills/**`, and `codjent/frontend/skills-lock.json` as vendored (update via skills tooling); keep `AGENTS.md` synced when rules change, and always use `https://github.com/ijaidev/skills/blob/main/skills/writing-agents-md/SKILL.md` before editing this file or any `AGENTS.md` file in this repo.
+- **Always:** Treat every tracked file, commit, PR, and comment as public; review `git status` and staged diffs before committing; treat `.agents/skills/**` and `skills-lock.json` as vendored (update via skills tooling); keep `AGENTS.md` synced when rules change, and always use `https://github.com/ijaidev/skills/blob/main/skills/writing-agents-md/SKILL.md` before editing this file or any `AGENTS.md` file in this repo.
 - **Ask first:** New module, third-party dependency, public interface, provider, or ambiguous scope expansion.
 - **Never:** Commit secrets, `.env*` (except `.env.example`), `.local/`, `*.db`, or real prompts/paths; add third-party deps to root `go.mod`; hand-edit `go.work`/`go.work.sum`; weaken cancellation, request limits, containment checks, or test gates.
 
