@@ -237,7 +237,7 @@ func isUsableOpenRouterModel(id string, item *openRouterModel) bool {
 	if isNonChatModelID(id) {
 		return false
 	}
-	if len(item.SupportedParameters) > 0 && !slices.Contains(item.SupportedParameters, "tools") {
+	if !slices.Contains(item.SupportedParameters, "tools") {
 		return false
 	}
 	if len(item.Architecture.InputModalities) > 0 && !slices.Contains(item.Architecture.InputModalities, "text") {
@@ -419,8 +419,10 @@ func isNonChatModelID(id string) bool {
 	if lower == "" {
 		return true
 	}
-	// OpenRouter meta-routers or auto-selectors that aren't concrete models
-	// remain usable unless obviously non-chat. Filter known non-chat tokens.
+	if strings.HasPrefix(lower, "deep-research") || strings.HasSuffix(lower, "-image") || strings.Contains(lower, "-live-") {
+		return true
+	}
+	// Filter non-chat utility, media, and non-GenerateContent agent IDs.
 	nonChatTokens := []string{
 		"embed",
 		"whisper",

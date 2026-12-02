@@ -20,7 +20,10 @@ import (
 const (
 	defaultDiscoveryTimeout = 10 * time.Second
 	maxDiscoveryBytes       = 8 << 20
+	maxDiscoveryPages       = 10
 )
+
+var errDiscoveryPolicy = errors.New("discover: security policy rejected redirect")
 
 // DiscoveryRequest describes an endpoint to probe for live model listings.
 type DiscoveryRequest struct {
@@ -34,8 +37,8 @@ type DiscoveryRequest struct {
 
 // DiscoverModels queries the configured provider endpoint's models route within
 // a bounded timeout and returns chat-capable models for selection. Dynamic
-// session headers are skipped during setup, and secret values are never
-// included in returned errors.
+// session headers are skipped during setup, and remote transport error text is
+// never returned verbatim so secret credentials cannot leak.
 func DiscoverModels(ctx context.Context, req DiscoveryRequest) ([]provider.ModelInfo, error) {
 	if !req.Format.Valid() {
 		return nil, fmt.Errorf("discover: unsupported format %q", req.Format)
@@ -50,9 +53,9 @@ func DiscoverModels(ctx context.Context, req DiscoveryRequest) ([]provider.Model
 	}
 
 	apiKey := strings.TrimSpace(req.APIKey)
-	hasCredentials := apiKey != "" || hasSensitiveStaticHeader(req.Headers)
+	hasCredentials := apiKey != "" || hasAnyStaticHeaderValue(req.Headers)
 	if hasCredentials && parsedEndpoint.Scheme != "https" && !isLoopbackHost(parsedEndpoint.Hostname()) {
-		return nil, errors.New("discover: credentials require an https base URL (except loopback endpoints)")
+		return nil, errors.New("discover: credentials or custom static headers require an https base URL (except loopback endpoints)")
 	}
 
 	timeout := req.Timeout
@@ -64,7 +67,40 @@ func DiscoverModels(ctx context.Context, req DiscoveryRequest) ([]provider.Model
 
 	client := discoveryHTTPClient(req.HTTPClient, timeout, parsedEndpoint, hasCredentials)
 
-	httpReq, err := http.NewRequestWithContext(probeCtx, http.MethodGet, endpoint, http.NoBody)
+	var models []provider.ModelInfo
+	switch req.Format {
+	case provider.FormatOpenAIResponses, provider.FormatOpenAICompletion:
+		body, err := fetchDiscoveryPage(probeCtx, client, endpoint, req, maxDiscoveryBytes)
+		if err != nil {
+			return nil, err
+		}
+		models, err = parseOpenAIDiscovery(body)
+		if err != nil {
+			return nil, err
+		}
+	case provider.FormatAnthropic:
+		models, err = discoverAnthropic(probeCtx, client, endpoint, req)
+		if err != nil {
+			return nil, err
+		}
+	case provider.FormatGoogle:
+		models, err = discoverGoogle(probeCtx, client, endpoint, req)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if len(models) == 0 {
+		return nil, errors.New("discover: endpoint returned no selectable models")
+	}
+	sort.Slice(models, func(i, j int) bool {
+		return models[i].ID < models[j].ID
+	})
+	return models, nil
+}
+
+func fetchDiscoveryPage(ctx context.Context, client *http.Client, endpoint string, req DiscoveryRequest, limit int64) ([]byte, error) {
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, http.NoBody)
 	if err != nil {
 		return nil, fmt.Errorf("discover: build request: %w", err)
 	}
@@ -80,6 +116,7 @@ func DiscoverModels(ctx context.Context, req DiscoveryRequest) ([]provider.Model
 		}
 	}
 
+	apiKey := strings.TrimSpace(req.APIKey)
 	switch req.Format {
 	case provider.FormatOpenAIResponses, provider.FormatOpenAICompletion:
 		if apiKey != "" && httpReq.Header.Get("Authorization") == "" {
@@ -100,7 +137,7 @@ func DiscoverModels(ctx context.Context, req DiscoveryRequest) ([]provider.Model
 
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return nil, sanitizeDiscoveryError(err, apiKey)
+		return nil, safeDiscoveryTransportError(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -108,32 +145,111 @@ func DiscoverModels(ctx context.Context, req DiscoveryRequest) ([]provider.Model
 		return nil, fmt.Errorf("discover: endpoint returned HTTP %d", resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDiscoveryBytes+1))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		return nil, fmt.Errorf("discover: read response: %w", err)
+		return nil, errors.New("discover: failed reading response body")
 	}
-	if int64(len(body)) > maxDiscoveryBytes {
+	if int64(len(body)) > limit {
 		return nil, fmt.Errorf("discover: response exceeds %d bytes", maxDiscoveryBytes)
 	}
+	return body, nil
+}
 
-	var models []provider.ModelInfo
-	switch req.Format {
-	case provider.FormatOpenAIResponses, provider.FormatOpenAICompletion:
-		models, err = parseOpenAIDiscovery(body)
-	case provider.FormatAnthropic:
-		models, err = parseAnthropicDiscovery(body)
-	case provider.FormatGoogle:
-		models, err = parseGoogleDiscovery(body)
+func discoverAnthropic(ctx context.Context, client *http.Client, endpoint string, req DiscoveryRequest) ([]provider.ModelInfo, error) {
+	models := make([]provider.ModelInfo, 0)
+	seen := make(map[string]struct{})
+	var (
+		remainingBytes = int64(maxDiscoveryBytes)
+		afterID        string
+	)
+
+	for page := 0; page < maxDiscoveryPages; page++ {
+		if remainingBytes <= 0 {
+			return nil, fmt.Errorf("discover: response exceeds %d bytes", maxDiscoveryBytes)
+		}
+		target := endpoint
+		if afterID != "" {
+			u, err := url.Parse(endpoint)
+			if err != nil {
+				return nil, fmt.Errorf("discover: build paginated url: %w", err)
+			}
+			q := u.Query()
+			q.Set("after_id", afterID)
+			u.RawQuery = q.Encode()
+			target = u.String()
+		}
+
+		body, err := fetchDiscoveryPage(ctx, client, target, req, remainingBytes)
+		if err != nil {
+			return nil, err
+		}
+		remainingBytes -= int64(len(body))
+
+		pageModels, hasMore, lastID, err := parseAnthropicDiscoveryPage(body)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range pageModels {
+			if _, dup := seen[m.ID]; dup {
+				continue
+			}
+			seen[m.ID] = struct{}{}
+			models = append(models, m)
+		}
+		if !hasMore || lastID == "" || lastID == afterID {
+			break
+		}
+		afterID = lastID
 	}
-	if err != nil {
-		return nil, err
+	return models, nil
+}
+
+func discoverGoogle(ctx context.Context, client *http.Client, endpoint string, req DiscoveryRequest) ([]provider.ModelInfo, error) {
+	models := make([]provider.ModelInfo, 0)
+	seen := make(map[string]struct{})
+	var (
+		remainingBytes = int64(maxDiscoveryBytes)
+		pageToken      string
+	)
+
+	for page := 0; page < maxDiscoveryPages; page++ {
+		if remainingBytes <= 0 {
+			return nil, fmt.Errorf("discover: response exceeds %d bytes", maxDiscoveryBytes)
+		}
+		target := endpoint
+		if pageToken != "" {
+			u, err := url.Parse(endpoint)
+			if err != nil {
+				return nil, fmt.Errorf("discover: build paginated url: %w", err)
+			}
+			q := u.Query()
+			q.Set("pageToken", pageToken)
+			u.RawQuery = q.Encode()
+			target = u.String()
+		}
+
+		body, err := fetchDiscoveryPage(ctx, client, target, req, remainingBytes)
+		if err != nil {
+			return nil, err
+		}
+		remainingBytes -= int64(len(body))
+
+		pageModels, nextToken, err := parseGoogleDiscoveryPage(body)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range pageModels {
+			if _, dup := seen[m.ID]; dup {
+				continue
+			}
+			seen[m.ID] = struct{}{}
+			models = append(models, m)
+		}
+		if nextToken == "" || nextToken == pageToken {
+			break
+		}
+		pageToken = nextToken
 	}
-	if len(models) == 0 {
-		return nil, errors.New("discover: endpoint returned no selectable models")
-	}
-	sort.Slice(models, func(i, j int) bool {
-		return models[i].ID < models[j].ID
-	})
 	return models, nil
 }
 
@@ -153,36 +269,38 @@ func discoveryEndpoint(format provider.Format, rawBase string) (string, error) {
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 		return "", errors.New("discover: base URL must be a valid http or https URL")
 	}
-	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+	if parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" {
 		return "", errors.New("discover: base URL must not contain credentials, query, or fragment")
 	}
-	clean := strings.TrimRight(parsed.String(), "/")
 
+	path := strings.TrimRight(parsed.Path, "/")
 	switch format {
 	case provider.FormatOpenAIResponses, provider.FormatOpenAICompletion:
-		if strings.HasSuffix(clean, "/models") {
-			return clean, nil
+		if !strings.HasSuffix(path, "/models") {
+			path += "/models"
 		}
-		return clean + "/models", nil
 	case provider.FormatAnthropic:
-		if strings.HasSuffix(clean, "/models") {
-			return clean, nil
+		switch {
+		case strings.HasSuffix(path, "/models"):
+		case strings.HasSuffix(path, "/v1"):
+			path += "/models"
+		default:
+			path += "/v1/models"
 		}
-		if strings.HasSuffix(clean, "/v1") {
-			return clean + "/models", nil
-		}
-		return clean + "/v1/models", nil
 	case provider.FormatGoogle:
-		if strings.HasSuffix(clean, "/models") {
-			return clean, nil
+		switch {
+		case strings.HasSuffix(path, "/models"):
+		case strings.HasSuffix(path, "/v1beta") || strings.HasSuffix(path, "/v1"):
+			path += "/models"
+		default:
+			path += "/v1beta/models"
 		}
-		if strings.HasSuffix(clean, "/v1beta") || strings.HasSuffix(clean, "/v1") {
-			return clean + "/models", nil
-		}
-		return clean + "/v1beta/models", nil
 	default:
 		return "", fmt.Errorf("discover: unsupported format %q", format)
 	}
+	parsed.Path = path
+	parsed.RawPath = ""
+	return parsed.String(), nil
 }
 
 func parseOpenAIDiscovery(body []byte) ([]provider.ModelInfo, error) {
@@ -223,57 +341,55 @@ func parseOpenAIDiscovery(body []byte) ([]provider.ModelInfo, error) {
 	return filtered, nil
 }
 
-func parseAnthropicDiscovery(body []byte) ([]provider.ModelInfo, error) {
+func parseAnthropicDiscoveryPage(body []byte) (models []provider.ModelInfo, hasMore bool, lastID string, err error) {
 	var payload struct {
 		Data []struct {
 			ID          string `json:"id"`
 			DisplayName string `json:"display_name"`
 		} `json:"data"`
+		HasMore bool   `json:"has_more"`
+		LastID  string `json:"last_id"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
-		return nil, fmt.Errorf("discover: decode anthropic models: %w", err)
+		return nil, false, "", fmt.Errorf("discover: decode anthropic models: %w", err)
 	}
 
-	models := make([]provider.ModelInfo, 0, len(payload.Data))
-	seen := make(map[string]struct{}, len(payload.Data))
+	models = make([]provider.ModelInfo, 0, len(payload.Data))
 	for _, item := range payload.Data {
 		id := strings.TrimSpace(item.ID)
 		if id == "" {
 			continue
 		}
-		if _, dup := seen[id]; dup {
-			continue
-		}
-		seen[id] = struct{}{}
 		name := strings.TrimSpace(item.DisplayName)
 		if name == "" {
 			name = id
 		}
 		models = append(models, provider.ModelInfo{ID: id, Name: name})
 	}
-	return models, nil
+	nextID := strings.TrimSpace(payload.LastID)
+	if nextID == "" && len(models) > 0 {
+		nextID = models[len(models)-1].ID
+	}
+	return models, payload.HasMore, nextID, nil
 }
 
-func parseGoogleDiscovery(body []byte) ([]provider.ModelInfo, error) {
+func parseGoogleDiscoveryPage(body []byte) (models []provider.ModelInfo, nextToken string, err error) {
 	var payload struct {
 		Models []struct {
 			Name                       string   `json:"name"`
 			DisplayName                string   `json:"displayName"`
 			SupportedGenerationMethods []string `json:"supportedGenerationMethods"`
 		} `json:"models"`
+		NextPageToken string `json:"nextPageToken"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
-		return nil, fmt.Errorf("discover: decode google models: %w", err)
+		return nil, "", fmt.Errorf("discover: decode google models: %w", err)
 	}
 
-	models := make([]provider.ModelInfo, 0, len(payload.Models))
-	seen := make(map[string]struct{}, len(payload.Models))
+	models = make([]provider.ModelInfo, 0, len(payload.Models))
 	for _, item := range payload.Models {
 		id := strings.TrimPrefix(strings.TrimSpace(item.Name), "models/")
 		if id == "" {
-			continue
-		}
-		if _, dup := seen[id]; dup {
 			continue
 		}
 		if len(item.SupportedGenerationMethods) > 0 && !slices.Contains(item.SupportedGenerationMethods, "generateContent") {
@@ -282,28 +398,26 @@ func parseGoogleDiscovery(body []byte) ([]provider.ModelInfo, error) {
 		if isNonChatModelID(id) {
 			continue
 		}
-		seen[id] = struct{}{}
 		name := strings.TrimSpace(item.DisplayName)
 		if name == "" {
 			name = id
 		}
 		models = append(models, provider.ModelInfo{ID: id, Name: name})
 	}
-	return models, nil
+	return models, strings.TrimSpace(payload.NextPageToken), nil
 }
 
-func sanitizeDiscoveryError(err error, secret string) error {
-	if errors.Is(err, context.DeadlineExceeded) {
+func safeDiscoveryTransportError(err error) error {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
 		return errors.New("discover: request timed out")
-	}
-	if errors.Is(err, context.Canceled) {
+	case errors.Is(err, context.Canceled):
 		return errors.New("discover: request canceled")
+	case errors.Is(err, errDiscoveryPolicy):
+		return errDiscoveryPolicy
+	default:
+		return errors.New("discover: request failed (network or TLS error)")
 	}
-	msg := err.Error()
-	if secret != "" {
-		msg = strings.ReplaceAll(msg, secret, "[redacted]")
-	}
-	return fmt.Errorf("discover: request failed: %s", msg)
 }
 
 func discoveryHTTPClient(base *http.Client, timeout time.Duration, initial *url.URL, hasCredentials bool) *http.Client {
@@ -322,19 +436,19 @@ func discoveryHTTPClient(base *http.Client, timeout time.Duration, initial *url.
 	baseCheck := cloned.CheckRedirect
 	cloned.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if req.URL == nil {
-			return errors.New("redirect target is missing")
+			return fmt.Errorf("%w: redirect target is missing", errDiscoveryPolicy)
 		}
 		if !sameOrigin(initial, req.URL) {
-			return errors.New("refusing cross-origin redirect for credentialed discovery")
+			return fmt.Errorf("%w: cross-origin redirect blocked", errDiscoveryPolicy)
 		}
 		if req.URL.Scheme != "https" && !isLoopbackHost(req.URL.Hostname()) {
-			return errors.New("refusing plaintext redirect for credentialed discovery")
+			return fmt.Errorf("%w: plaintext redirect blocked", errDiscoveryPolicy)
 		}
 		if baseCheck != nil {
 			return baseCheck(req, via)
 		}
 		if len(via) >= 10 {
-			return errors.New("stopped after 10 redirects")
+			return fmt.Errorf("%w: too many redirects", errDiscoveryPolicy)
 		}
 		return nil
 	}
@@ -373,32 +487,9 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func hasSensitiveStaticHeader(headers []provider.Header) bool {
+func hasAnyStaticHeaderValue(headers []provider.Header) bool {
 	for _, h := range headers {
-		if h.Dynamic || strings.TrimSpace(h.Value) == "" {
-			continue
-		}
-		if h.Secret || IsSensitiveHeaderName(h.Name) {
-			return true
-		}
-	}
-	return false
-}
-
-// IsSensitiveHeaderName reports whether an HTTP header name commonly carries
-// credentials or authentication tokens and must be masked and kept on HTTPS.
-func IsSensitiveHeaderName(name string) bool {
-	lower := strings.ToLower(strings.TrimSpace(name))
-	if lower == "" {
-		return false
-	}
-	switch lower {
-	case "authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key", "api-key", "x-goog-api-key":
-		return true
-	}
-	sensitiveTokens := []string{"auth", "token", "secret", "password", "passwd", "api-key", "apikey", "credential", "session-key"}
-	for _, token := range sensitiveTokens {
-		if strings.Contains(lower, token) {
+		if !h.Dynamic && strings.TrimSpace(h.Value) != "" {
 			return true
 		}
 	}

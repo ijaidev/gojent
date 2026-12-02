@@ -7,28 +7,27 @@ import (
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/ijaidev/gojent/codjent/internal/provider"
-	"github.com/ijaidev/gojent/codjent/internal/provider/presets"
 )
 
 type headerEditorState struct {
 	cursor     int
 	adding     bool
-	addFocus   int // 0=name, 1=value, 2=dynamic, 3=secret
+	addFocus   int // 0=name, 1=secret, 2=dynamic, 3=value
 	nameInput  textinput.Model
 	valueInput textinput.Model
-	dynamic    bool
 	secret     bool
+	dynamic    bool
 }
 
 func (m *Model) openHeadersEditor() {
 	nameIn := textinput.New()
 	nameIn.Placeholder = "e.g. X-Title or X-Session-Id"
-	nameIn.CharLimit = 256
+	nameIn.CharLimit = 0
 	nameIn.Width = 44
 
 	valIn := textinput.New()
 	valIn.Placeholder = "value or {{session.id}} / {{session.resource_id}}"
-	valIn.CharLimit = 8192
+	valIn.CharLimit = 0
 	valIn.Width = 44
 	valIn.EchoCharacter = '•'
 
@@ -41,11 +40,11 @@ func (m *Model) openHeadersEditor() {
 }
 
 func headerIsMasked(h provider.Header) bool {
-	return h.Secret || presets.IsSensitiveHeaderName(h.Name)
+	return h.Secret || provider.IsSensitiveHeaderName(h.Name)
 }
 
 func (m *Model) syncHeaderValueMask() {
-	if m.headers.secret || presets.IsSensitiveHeaderName(m.headers.nameInput.Value()) {
+	if m.headers.secret || provider.IsSensitiveHeaderName(m.headers.nameInput.Value()) {
 		m.headers.valueInput.EchoMode = textinput.EchoPassword
 	} else {
 		m.headers.valueInput.EchoMode = textinput.EchoNormal
@@ -70,12 +69,12 @@ func (m *Model) updateHeaders(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case " ":
 			switch m.headers.addFocus {
-			case 2:
-				m.headers.dynamic = !m.headers.dynamic
-				return m, nil
-			case 3:
+			case 1:
 				m.headers.secret = !m.headers.secret
 				m.syncHeaderValueMask()
+				return m, nil
+			case 2:
+				m.headers.dynamic = !m.headers.dynamic
 				return m, nil
 			}
 		case "enter":
@@ -84,28 +83,7 @@ func (m *Model) updateHeaders(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.syncHeaderAddFocus()
 				return m, nil
 			}
-			name := strings.TrimSpace(m.headers.nameInput.Value())
-			value := strings.TrimSpace(m.headers.valueInput.Value())
-			if name == "" {
-				m.setNotice(noticeErr, "Header name is required.")
-				return m, nil
-			}
-			isSecret := m.headers.secret || presets.IsSensitiveHeaderName(name)
-			m.form.headers = append(m.form.headers, provider.Header{
-				Name:    name,
-				Value:   value,
-				Dynamic: m.headers.dynamic,
-				Secret:  isSecret,
-			})
-			m.headers.adding = false
-			m.headers.nameInput.SetValue("")
-			m.headers.valueInput.SetValue("")
-			m.headers.dynamic = false
-			m.headers.secret = false
-			m.syncHeaderValueMask()
-			m.headers.cursor = len(m.form.headers) - 1
-			m.setNotice(noticeOK, fmt.Sprintf("Added header %q.", name))
-			return m, nil
+			return m.commitNewHeader()
 		}
 
 		var cmd tea.Cmd
@@ -113,7 +91,7 @@ func (m *Model) updateHeaders(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case 0:
 			m.headers.nameInput, cmd = m.headers.nameInput.Update(msg)
 			m.syncHeaderValueMask()
-		case 1:
+		case 3:
 			m.headers.valueInput, cmd = m.headers.valueInput.Update(msg)
 		}
 		return m, cmd
@@ -138,8 +116,8 @@ func (m *Model) updateHeaders(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.headers.addFocus = 0
 		m.headers.nameInput.SetValue("")
 		m.headers.valueInput.SetValue("")
-		m.headers.dynamic = false
 		m.headers.secret = false
+		m.headers.dynamic = false
 		m.syncHeaderValueMask()
 		m.syncHeaderAddFocus()
 		m.clearNotice()
@@ -151,6 +129,9 @@ func (m *Model) updateHeaders(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if len(m.form.headers) > 0 {
 			idx := m.headers.cursor
 			removed := m.form.headers[idx].Name
+			if m.form.retainedHeaderSet != nil {
+				delete(m.form.retainedHeaderSet, strings.ToLower(strings.TrimSpace(removed)))
+			}
 			m.form.headers = append(m.form.headers[:idx], m.form.headers[idx+1:]...)
 			if m.headers.cursor >= len(m.form.headers) && m.headers.cursor > 0 {
 				m.headers.cursor--
@@ -161,13 +142,56 @@ func (m *Model) updateHeaders(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m *Model) commitNewHeader() (tea.Model, tea.Cmd) {
+	name := strings.TrimSpace(m.headers.nameInput.Value())
+	value := strings.TrimSpace(m.headers.valueInput.Value())
+	if name == "" {
+		m.setNotice(noticeErr, "Header name is required.")
+		return m, nil
+	}
+	if len(name) > provider.MaxHeaderNameLength {
+		m.setNotice(noticeErr, fmt.Sprintf("Header name must be at most %d bytes.", provider.MaxHeaderNameLength))
+		return m, nil
+	}
+	if len(value) > provider.MaxHeaderValueLength {
+		m.setNotice(noticeErr, fmt.Sprintf("Header value must be at most %d bytes (got %d).", provider.MaxHeaderValueLength, len(value)))
+		return m, nil
+	}
+	for _, existing := range m.form.headers {
+		if strings.EqualFold(strings.TrimSpace(existing.Name), name) {
+			m.setNotice(noticeErr, fmt.Sprintf("Header %q already exists; delete it first to replace.", existing.Name))
+			return m, nil
+		}
+	}
+
+	isSecret := m.headers.secret || provider.IsSensitiveHeaderName(name)
+	if m.form.retainedHeaderSet != nil {
+		delete(m.form.retainedHeaderSet, strings.ToLower(name))
+	}
+	m.form.headers = append(m.form.headers, provider.Header{
+		Name:    name,
+		Value:   value,
+		Dynamic: m.headers.dynamic,
+		Secret:  isSecret,
+	})
+	m.headers.adding = false
+	m.headers.nameInput.SetValue("")
+	m.headers.valueInput.SetValue("")
+	m.headers.secret = false
+	m.headers.dynamic = false
+	m.syncHeaderValueMask()
+	m.headers.cursor = len(m.form.headers) - 1
+	m.setNotice(noticeOK, fmt.Sprintf("Added header %q.", name))
+	return m, nil
+}
+
 func (m *Model) syncHeaderAddFocus() {
 	m.headers.nameInput.Blur()
 	m.headers.valueInput.Blur()
 	switch m.headers.addFocus {
 	case 0:
 		m.headers.nameInput.Focus()
-	case 1:
+	case 3:
 		m.headers.valueInput.Focus()
 	}
 }
@@ -186,18 +210,18 @@ func (m *Model) viewHeaders() string {
 			}
 			return m.styles.label.Render("  " + text)
 		}
+		secretText := "[ ] mask as secret"
+		if m.headers.secret || provider.IsSensitiveHeaderName(m.headers.nameInput.Value()) {
+			secretText = m.styles.badgeOK.Render("[x] masked secret")
+		}
 		modeText := "[ ] dynamic template"
 		if m.headers.dynamic {
 			modeText = m.styles.badgeOK.Render("[x] dynamic template")
 		}
-		secretText := "[ ] mask as secret"
-		if m.headers.secret || presets.IsSensitiveHeaderName(m.headers.nameInput.Value()) {
-			secretText = m.styles.badgeOK.Render("[x] masked secret")
-		}
 		content.WriteString(label(0, "Name") + m.headers.nameInput.View() + "\n")
-		content.WriteString(label(1, "Value") + m.headers.valueInput.View() + "\n")
+		content.WriteString(label(1, "Secret") + secretText + "\n")
 		content.WriteString(label(2, "Dynamic") + modeText + "\n")
-		content.WriteString(label(3, "Secret") + secretText + "\n\n")
+		content.WriteString(label(3, "Value") + m.headers.valueInput.View() + "\n\n")
 		content.WriteString(m.styles.muted.Render("Tab move · Space toggle option · Enter next/add · Esc cancel"))
 		b.WriteString(m.styles.panel.Render(content.String()))
 		return b.String()

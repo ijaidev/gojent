@@ -11,9 +11,12 @@ import (
 )
 
 const (
-	maxHeaderCount       = 32
-	maxHeaderNameLength  = 256
-	maxHeaderValueLength = 8192
+	// MaxHeaderCount is the maximum number of custom headers per provider.
+	MaxHeaderCount = 32
+	// MaxHeaderNameLength is the maximum byte length of a header name.
+	MaxHeaderNameLength = 256
+	// MaxHeaderValueLength is the maximum byte length of a header value.
+	MaxHeaderValueLength = 8192
 )
 
 // Header is one HTTP header applied to provider requests. Static headers are
@@ -25,6 +28,26 @@ type Header struct {
 	Value   string `json:"value"`
 	Dynamic bool   `json:"dynamic"`
 	Secret  bool   `json:"secret,omitempty"`
+}
+
+// IsSensitiveHeaderName reports whether an HTTP header name commonly carries
+// credentials or authentication tokens and must be treated as write-only.
+func IsSensitiveHeaderName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	switch lower {
+	case "authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key", "api-key", "x-goog-api-key":
+		return true
+	}
+	sensitiveTokens := []string{"auth", "token", "secret", "password", "passwd", "api-key", "apikey", "credential", "session-key"}
+	for _, token := range sensitiveTokens {
+		if strings.Contains(lower, token) {
+			return true
+		}
+	}
+	return false
 }
 
 // headerPlaceholders is the set of supported dynamic template tokens. They are
@@ -40,8 +63,8 @@ var headerPlaceholderPattern = regexp.MustCompile(`\{\{\s*([A-Za-z0-9_.]+)\s*\}\
 // rejects duplicate names case-insensitively and unknown dynamic placeholders
 // so configuration errors surface in settings instead of during a run.
 func normalizeHeaders(format Format, headers []Header) ([]Header, error) {
-	if len(headers) > maxHeaderCount {
-		return nil, fmt.Errorf("%w: at most %d headers are allowed", ErrInvalidConfig, maxHeaderCount)
+	if len(headers) > MaxHeaderCount {
+		return nil, fmt.Errorf("%w: at most %d headers are allowed", ErrInvalidConfig, MaxHeaderCount)
 	}
 
 	normalized := make([]Header, 0, len(headers))
@@ -51,7 +74,7 @@ func normalizeHeaders(format Format, headers []Header) ([]Header, error) {
 		if name == "" {
 			return nil, fmt.Errorf("%w: header %d has no name", ErrInvalidConfig, index+1)
 		}
-		if len(name) > maxHeaderNameLength {
+		if len(name) > MaxHeaderNameLength {
 			return nil, fmt.Errorf("%w: header %d name is too long", ErrInvalidConfig, index+1)
 		}
 		if !validHeaderName(name) {
@@ -71,7 +94,7 @@ func normalizeHeaders(format Format, headers []Header) ([]Header, error) {
 		}
 
 		value := strings.TrimSpace(header.Value)
-		if len(value) > maxHeaderValueLength {
+		if len(value) > MaxHeaderValueLength {
 			return nil, fmt.Errorf("%w: header %q value is too long", ErrInvalidConfig, canonical)
 		}
 		if !validHeaderValue(value) {
@@ -87,7 +110,7 @@ func normalizeHeaders(format Format, headers []Header) ([]Header, error) {
 			Name:    canonical,
 			Value:   value,
 			Dynamic: header.Dynamic,
-			Secret:  header.Secret,
+			Secret:  header.Secret || IsSensitiveHeaderName(canonical),
 		})
 	}
 	return normalized, nil

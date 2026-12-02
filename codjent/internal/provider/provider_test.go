@@ -376,7 +376,7 @@ func TestResolveHeaderValue(t *testing.T) {
 }
 
 func TestNormalizeHeaderLimits(t *testing.T) {
-	headers := make([]Header, maxHeaderCount+1)
+	headers := make([]Header, MaxHeaderCount+1)
 	for index := range headers {
 		headers[index] = Header{Name: fmt.Sprintf("X-Test-%d", index), Value: "value"}
 	}

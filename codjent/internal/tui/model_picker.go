@@ -2,7 +2,6 @@ package tui
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/textinput"
@@ -188,7 +187,7 @@ func (m *Model) triggerModelDiscovery() tea.Cmd {
 		Format:  m.currentFormat(),
 		BaseURL: m.form.baseURLInput.Value(),
 		APIKey:  m.form.apiKeyInput.Value(),
-		Headers: slices.Clone(m.form.headers),
+		Headers: m.effectiveDiscoveryHeaders(),
 	}
 	ctx := m.ctx
 	discover := m.discover

@@ -55,14 +55,15 @@ func runTUI(cfg config.Config) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = store.Close() }()
 
 	presetManager := presets.NewManager(cfg.PresetCachePath())
-	return tui.Run(ctx, tui.Options{
+	tuiErr := tui.Run(ctx, tui.Options{
 		Catalog: providerCatalog,
 		Presets: presetManager,
 		DataDir: cfg.DataDir,
 	})
+	closeErr := store.Close()
+	return errors.Join(tuiErr, closeErr)
 }
 
 func openCatalog(ctx context.Context, cfg config.Config) (*sqlite.Store, *catalog.Catalog, error) {

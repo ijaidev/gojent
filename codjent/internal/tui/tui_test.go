@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/ijaidev/gojent/codjent/internal/app"
 	"github.com/ijaidev/gojent/codjent/internal/provider"
@@ -156,12 +157,12 @@ func TestOfflineLaunchPresetsAndOpenRouterFlowWithMaskedSecret(t *testing.T) {
 	}
 	pressRunes(model, "a")
 	pressRunes(model, "X-Session-Id")
-	pressSpecial(model, tea.KeyEnter)
-	pressRunes(model, "{{session.id}}")
-	pressSpecial(model, tea.KeyEnter)
-	pressKey(model, tea.KeyMsg{Type: tea.KeySpace}) // toggle dynamic = true
 	pressSpecial(model, tea.KeyEnter)               // -> Secret field
-	pressSpecial(model, tea.KeyEnter)               // confirm add
+	pressSpecial(model, tea.KeyEnter)               // -> Dynamic field
+	pressKey(model, tea.KeyMsg{Type: tea.KeySpace}) // toggle dynamic = true
+	pressSpecial(model, tea.KeyEnter)               // -> Value field
+	pressRunes(model, "{{session.id}}")
+	pressSpecial(model, tea.KeyEnter) // confirm add
 	pressSpecial(model, tea.KeyEsc)
 
 	// Save provider.
@@ -382,13 +383,13 @@ func TestSensitiveHeaderMaskedInInputAndList(t *testing.T) {
 	headerSecret := "Bearer sk-header-secret-999"
 	pressRunes(model, "a")
 	pressRunes(model, "Authorization")
-	pressSpecial(model, tea.KeyEnter)
+	pressSpecial(model, tea.KeyEnter) // -> Secret
+	pressSpecial(model, tea.KeyEnter) // -> Dynamic
+	pressSpecial(model, tea.KeyEnter) // -> Value
 	pressRunes(model, headerSecret)
 	if strings.Contains(model.View(), headerSecret) {
 		t.Fatal("sensitive header value leaked while typing")
 	}
-	pressSpecial(model, tea.KeyEnter) // -> Dynamic
-	pressSpecial(model, tea.KeyEnter) // -> Secret
 	pressSpecial(model, tea.KeyEnter) // add header
 	if strings.Contains(model.View(), headerSecret) {
 		t.Fatal("sensitive header value leaked in headers list")
@@ -397,16 +398,19 @@ func TestSensitiveHeaderMaskedInInputAndList(t *testing.T) {
 		t.Fatalf("expected masked dots in headers list:\n%s", model.View())
 	}
 
-	// Add an arbitrary custom header explicitly marked as Secret (e.g. X-License).
+	// Add an arbitrary custom header explicitly marked as Secret before typing its value.
 	customSecret := "lic-private-value-42"
 	pressRunes(model, "a")
 	pressRunes(model, "X-License")
-	pressSpecial(model, tea.KeyEnter)
-	pressRunes(model, customSecret)
-	pressSpecial(model, tea.KeyEnter)               // -> Dynamic
 	pressSpecial(model, tea.KeyEnter)               // -> Secret
 	pressKey(model, tea.KeyMsg{Type: tea.KeySpace}) // toggle secret = true
-	pressSpecial(model, tea.KeyEnter)               // add header
+	pressSpecial(model, tea.KeyEnter)               // -> Dynamic
+	pressSpecial(model, tea.KeyEnter)               // -> Value
+	pressRunes(model, customSecret)
+	if strings.Contains(model.View(), customSecret) {
+		t.Fatal("custom secret header value leaked while typing")
+	}
+	pressSpecial(model, tea.KeyEnter) // add header
 	if strings.Contains(model.View(), customSecret) {
 		t.Fatal("custom secret header value leaked in headers list")
 	}
@@ -556,5 +560,230 @@ func TestCommittedCreateWithReloadFailureDoesNotDuplicateOnRetry(t *testing.T) {
 	}
 	if len(realCat.Configs()) != 1 {
 		t.Fatalf("persisted provider count = %d, want 1", len(realCat.Configs()))
+	}
+}
+
+func TestModelConfigsReturnsDefensivePublicClone(t *testing.T) {
+	model, cat, _ := newTestModel(t, nil, nil)
+	_, err := cat.Create(context.Background(), provider.ConfigInput{
+		Name:   "Clone Guard",
+		Format: provider.FormatOpenAICompletion,
+		APIKey: "sk-secret-clone-guard",
+		Models: []provider.ModelInfo{{ID: "gpt-4o", Name: "GPT-4o"}},
+		Headers: []provider.Header{
+			{Name: "X-Tenant", Value: "acme"},
+			{Name: "X-Custom-Secret", Value: "hidden", Secret: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	model.reloadConfigs()
+
+	configs := model.Configs()
+	if len(configs) != 1 {
+		t.Fatalf("configs len = %d, want 1", len(configs))
+	}
+	if !configs[0].APIKeySet || configs[0].APIKey != "" {
+		t.Fatalf("public API key state invalid: %+v", configs[0])
+	}
+	if !configs[0].Headers[1].Secret || configs[0].Headers[1].Value != "" {
+		t.Fatalf("secret header leaked in Configs(): %+v", configs[0].Headers[1])
+	}
+
+	configs[0].APIKey = "tampered"
+	configs[0].Models[0].ID = "tampered-model"
+	configs[0].Headers[0].Name = "X-Tampered"
+
+	again := model.Configs()
+	if !again[0].APIKeySet || again[0].APIKey != "" {
+		t.Fatalf("APIKeySet or APIKey mutated across Configs(): %+v", again[0])
+	}
+	if again[0].Models[0].ID != "gpt-4o" {
+		t.Fatalf("Models slice aliased: %+v", again[0].Models)
+	}
+	if again[0].Headers[0].Name != "X-Tenant" {
+		t.Fatalf("Headers slice aliased: %+v", again[0].Headers)
+	}
+}
+
+func TestForwardActiveInputMsgRoutesOnlyToFocusedInput(t *testing.T) {
+	model, _, _ := newTestModel(t, nil, nil)
+
+	// Dashboard has no active textinput; non-key messages produce no command.
+	if _, cmd := model.Update(textinput.Blink()); cmd != nil {
+		t.Fatalf("expected nil cmd on dashboard for blink msg, got %v", cmd)
+	}
+
+	// Open custom provider form where nameInput is focused.
+	pressRunes(model, "c")
+	if model.mode != viewProviderForm || model.form.focus != fieldName {
+		t.Fatalf("unexpected mode/focus: %v / %v", model.mode, model.form.focus)
+	}
+
+	// Bracketed paste routes into nameInput.
+	pressKey(model, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("Gateway One"), Paste: true})
+	if got := model.form.nameInput.Value(); got != "Gateway One" {
+		t.Fatalf("pasted value = %q, want %q", got, "Gateway One")
+	}
+
+	// Non-key cursor blink message reaches active focused input.
+	if _, cmd := model.Update(textinput.Blink()); cmd == nil {
+		t.Fatal("expected blink command when nameInput cursor is focused")
+	}
+	// Forwarding BlurMsg blurs the active cursor and prevents further blink cmds.
+	_, _ = model.Update(tea.BlurMsg{})
+	if _, cmd := model.Update(textinput.Blink()); cmd != nil {
+		t.Fatal("expected nil cmd after BlurMsg was forwarded to active input")
+	}
+
+	// Tab to non-text format selector: blink msg is ignored.
+	pressSpecial(model, tea.KeyTab)
+	if model.form.focus != fieldFormat {
+		t.Fatalf("focus = %v, want fieldFormat", model.form.focus)
+	}
+	if _, cmd := model.Update(textinput.Blink()); cmd != nil {
+		t.Fatal("expected nil cmd on non-text field")
+	}
+}
+
+func TestHeaderValueOverMaxBytesRejectedWithoutTruncation(t *testing.T) {
+	model, _, _ := newTestModel(t, nil, nil)
+	pressRunes(model, "c")
+	pressRunes(model, "Custom Provider")
+	for range 6 {
+		if model.form.focus == fieldHeaders {
+			break
+		}
+		pressSpecial(model, tea.KeyTab)
+	}
+	pressSpecial(model, tea.KeyEnter) // -> viewHeaders
+	pressRunes(model, "a")
+	pressRunes(model, "X-Oversize")
+	pressSpecial(model, tea.KeyEnter) // -> Secret
+	pressSpecial(model, tea.KeyEnter) // -> Dynamic
+	pressSpecial(model, tea.KeyEnter) // -> Value
+
+	oversize := strings.Repeat("v", provider.MaxHeaderValueLength+5)
+	pressKey(model, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(oversize), Paste: true})
+	if got := len(model.headers.valueInput.Value()); got != len(oversize) {
+		t.Fatalf("valueInput length = %d, want %d (must not silently truncate)", got, len(oversize))
+	}
+
+	pressSpecial(model, tea.KeyEnter) // try commit
+	if !model.headers.adding {
+		t.Fatal("expected add-header form to stay open on oversize value")
+	}
+	if model.notice.kind != noticeErr || !strings.Contains(model.notice.text, "at most") {
+		t.Fatalf("unexpected notice on oversize header value: %+v", model.notice)
+	}
+	if len(model.form.headers) != 0 {
+		t.Fatalf("oversize header should not be committed: %+v", model.form.headers)
+	}
+}
+
+func TestViewportScrollingAndResizeClampsOffsets(t *testing.T) {
+	model, cat, _ := newTestModel(t, nil, nil)
+	for i := range 8 {
+		_, err := cat.Create(context.Background(), provider.ConfigInput{
+			Name:   "Provider " + string(rune('A'+i)),
+			Format: provider.FormatOpenAICompletion,
+			Models: []provider.ModelInfo{{ID: "m1", Name: "m1"}},
+		})
+		if err != nil {
+			t.Fatalf("Create %d: %v", i, err)
+		}
+	}
+	model.reloadConfigs()
+
+	_, _ = model.Update(tea.WindowSizeMsg{Width: 80, Height: 16})
+	for range 6 {
+		pressSpecial(model, tea.KeyDown)
+	}
+	if model.offset == 0 {
+		t.Fatalf("expected non-zero dashboard scroll offset after moving down, got %d", model.offset)
+	}
+	if !strings.Contains(model.View(), "Showing ") {
+		t.Fatalf("expected dashboard pagination indicator:\n%s", model.View())
+	}
+
+	_, _ = model.Update(tea.WindowSizeMsg{Width: 80, Height: 10})
+	dashPage := model.dashboardPageSize()
+	if model.cursor < model.offset || model.cursor >= model.offset+dashPage {
+		t.Fatalf("cursor %d outside clamped dashboard window [%d, %d)", model.cursor, model.offset, model.offset+dashPage)
+	}
+
+	// Open preset picker and scroll through built-in presets.
+	pressRunes(model, "a")
+	if model.mode != viewPresetPicker {
+		t.Fatalf("mode = %v, want preset picker", model.mode)
+	}
+	for range 12 {
+		pressSpecial(model, tea.KeyDown)
+	}
+	if model.presetOffset == 0 {
+		t.Fatalf("expected non-zero presetOffset after moving down, got %d", model.presetOffset)
+	}
+	if !strings.Contains(model.View(), "Showing ") {
+		t.Fatalf("expected preset pagination indicator:\n%s", model.View())
+	}
+	_, _ = model.Update(tea.WindowSizeMsg{Width: 80, Height: 12})
+	presetPage := model.presetPageSize()
+	if model.presetCursor < model.presetOffset || model.presetCursor >= model.presetOffset+presetPage {
+		t.Fatalf("presetCursor %d outside clamped window [%d, %d)", model.presetCursor, model.presetOffset, model.presetOffset+presetPage)
+	}
+}
+
+func TestDiscoveryOmitsRetainedHeadersWhenBaseURLChanges(t *testing.T) {
+	var captured [][]provider.Header
+	discover := func(_ context.Context, req presets.DiscoveryRequest) ([]provider.ModelInfo, error) {
+		cloned := make([]provider.Header, len(req.Headers))
+		copy(cloned, req.Headers)
+		captured = append(captured, cloned)
+		return []provider.ModelInfo{{ID: "discovered-model", Name: "Discovered"}}, nil
+	}
+	model, cat, _ := newTestModel(t, nil, discover)
+	_, err := cat.Create(context.Background(), provider.ConfigInput{
+		Name:    "Saved Endpoint",
+		Format:  provider.FormatOpenAICompletion,
+		BaseURL: "https://api.example.com/v1",
+		Models:  []provider.ModelInfo{{ID: "m1", Name: "m1"}},
+		Headers: []provider.Header{
+			{Name: "X-Tenant", Value: "tenant-1"},
+			{Name: "X-Static-Only", Value: "static-1"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	model.reloadConfigs()
+
+	// Unchanged BaseURL sends retained static headers to discovery.
+	pressSpecial(model, tea.KeyEnter) // edit saved provider
+	cmd := pressSpecial(model, tea.KeyCtrlF)
+	runCmd(model, cmd)
+	if len(captured) != 1 || len(captured[0]) != 2 {
+		t.Fatalf("expected retained headers on unchanged BaseURL, got %+v", captured)
+	}
+
+	// Return to form, change BaseURL, and re-run discovery: retained headers must be omitted.
+	pressSpecial(model, tea.KeyEsc)
+	for range 6 {
+		if model.form.focus == fieldBaseURL {
+			break
+		}
+		pressSpecial(model, tea.KeyTab)
+	}
+	if model.form.focus != fieldBaseURL {
+		t.Fatalf("could not focus BaseURL field, stopped on %v", model.form.focus)
+	}
+	pressRunes(model, "/override")
+	cmd = pressSpecial(model, tea.KeyCtrlF)
+	runCmd(model, cmd)
+	if len(captured) != 2 {
+		t.Fatalf("captured calls = %d, want 2", len(captured))
+	}
+	if len(captured[1]) != 0 {
+		t.Fatalf("expected retained headers omitted after BaseURL edit, got %+v", captured[1])
 	}
 }

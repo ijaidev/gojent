@@ -203,11 +203,23 @@ func validateCatalog(catalog Catalog) error {
 		if !p.Format.Valid() {
 			return fmt.Errorf("presets: provider %q has invalid format %q", p.ID, p.Format)
 		}
+		if !p.Local && p.DefaultModel != "" {
+			inRecommended := false
+			for _, rec := range p.RecommendedModels() {
+				if rec.ID == p.DefaultModel {
+					inRecommended = true
+					break
+				}
+			}
+			if !inRecommended {
+				return fmt.Errorf("presets: provider %q default model %q is not in recommended models", p.ID, p.DefaultModel)
+			}
+		}
 	}
 	return nil
 }
 
-func writeCatalogAtomic(path string, catalog Catalog) error {
+func writeCatalogAtomic(path string, catalog Catalog) (retErr error) {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("presets: create cache dir: %w", err)
@@ -223,21 +235,36 @@ func writeCatalogAtomic(path string, catalog Catalog) error {
 		return fmt.Errorf("presets: create temp cache: %w", err)
 	}
 	tmpPath := tmp.Name()
-	defer func() { _ = os.Remove(tmpPath) }()
+	closed := false
+	renamed := false
+	defer func() {
+		if !closed {
+			if closeErr := tmp.Close(); closeErr != nil && retErr == nil {
+				retErr = fmt.Errorf("presets: close temp cache: %w", closeErr)
+			} else if closeErr != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("presets: close temp cache: %w", closeErr))
+			}
+		}
+		if !renamed {
+			if rmErr := os.Remove(tmpPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				retErr = errors.Join(retErr, fmt.Errorf("presets: remove temp cache: %w", rmErr))
+			}
+		}
+	}()
 
 	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
 		return fmt.Errorf("presets: write temp cache: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
 		return fmt.Errorf("presets: sync temp cache: %w", err)
 	}
+	closed = true
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("presets: close temp cache: %w", err)
 	}
 	if err := os.Rename(tmpPath, path); err != nil {
 		return fmt.Errorf("presets: replace cache: %w", err)
 	}
+	renamed = true
 	return nil
 }

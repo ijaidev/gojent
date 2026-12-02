@@ -12,7 +12,13 @@ import (
 
 // ListProviderConfigs implements catalog.Store.
 func (s *Store) ListProviderConfigs(ctx context.Context) ([]*provider.Config, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: begin list providers: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `
 		SELECT id, name, format, base_url, default_model, api_key, disabled, created_at, updated_at
 		FROM providers ORDER BY created_at ASC, rowid ASC`)
 	if err != nil {
@@ -36,26 +42,35 @@ func (s *Store) ListProviderConfigs(ctx context.Context) ([]*provider.Config, er
 		return nil, fmt.Errorf("sqlite: list providers: %w", err)
 	}
 
-	// The connection pool has a single connection, so model rows are loaded
-	// after the provider cursor is closed.
+	// The connection pool has a single connection, so model and header rows are
+	// loaded within the same read transaction after the provider cursor closes.
 	for _, config := range configs {
-		models, err := s.listProviderModels(ctx, config.ID)
+		models, err := listProviderModels(ctx, tx, config.ID)
 		if err != nil {
 			return nil, err
 		}
 		config.Models = models
-		headers, err := s.listProviderHeaders(ctx, config.ID)
+		headers, err := listProviderHeaders(ctx, tx, config.ID)
 		if err != nil {
 			return nil, err
 		}
 		config.Headers = headers
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("sqlite: commit list providers: %w", err)
 	}
 	return configs, nil
 }
 
 // GetProviderConfig implements catalog.Store.
 func (s *Store) GetProviderConfig(ctx context.Context, id string) (*provider.Config, error) {
-	row := s.db.QueryRowContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: begin get provider: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	row := tx.QueryRowContext(ctx, `
 		SELECT id, name, format, base_url, default_model, api_key, disabled, created_at, updated_at
 		FROM providers WHERE id = ?`, id)
 	config, err := scanProvider(row)
@@ -65,16 +80,19 @@ func (s *Store) GetProviderConfig(ctx context.Context, id string) (*provider.Con
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: get provider: %w", err)
 	}
-	models, err := s.listProviderModels(ctx, id)
+	models, err := listProviderModels(ctx, tx, id)
 	if err != nil {
 		return nil, err
 	}
 	config.Models = models
-	headers, err := s.listProviderHeaders(ctx, id)
+	headers, err := listProviderHeaders(ctx, tx, id)
 	if err != nil {
 		return nil, err
 	}
 	config.Headers = headers
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("sqlite: commit get provider: %w", err)
+	}
 	return config, nil
 }
 
@@ -226,8 +244,8 @@ func (s *Store) DataVersion(ctx context.Context) (int64, error) {
 	return version, nil
 }
 
-func (s *Store) listProviderModels(ctx context.Context, providerID string) ([]provider.ModelInfo, error) {
-	rows, err := s.db.QueryContext(ctx, `
+func listProviderModels(ctx context.Context, tx *sql.Tx, providerID string) ([]provider.ModelInfo, error) {
+	rows, err := tx.QueryContext(ctx, `
 		SELECT model_id, name FROM provider_models
 		WHERE provider_id = ? ORDER BY position ASC`, providerID)
 	if err != nil {
@@ -262,8 +280,8 @@ func insertProviderModels(ctx context.Context, tx *sql.Tx, config *provider.Conf
 	return nil
 }
 
-func (s *Store) listProviderHeaders(ctx context.Context, providerID string) ([]provider.Header, error) {
-	rows, err := s.db.QueryContext(ctx, `
+func listProviderHeaders(ctx context.Context, tx *sql.Tx, providerID string) ([]provider.Header, error) {
+	rows, err := tx.QueryContext(ctx, `
 		SELECT name, value, dynamic, secret FROM provider_headers
 		WHERE provider_id = ? ORDER BY position ASC`, providerID)
 	if err != nil {

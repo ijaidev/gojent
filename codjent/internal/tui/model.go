@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/spinner"
@@ -68,6 +67,7 @@ type Model struct {
 	configs []provider.Config
 	inUse   map[string]bool
 	cursor  int
+	offset  int
 
 	// Delete confirmation overlay on dashboard.
 	confirmDelete bool
@@ -82,6 +82,7 @@ type Model struct {
 	// Preset picker state.
 	presetFilter textinput.Model
 	presetCursor int
+	presetOffset int
 
 	// Provider form state.
 	form formState
@@ -155,6 +156,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = typed.Width
 		m.height = typed.Height
+		m.clampAllOffsets()
 		return m, nil
 	case spinner.TickMsg:
 		if m.refreshing || m.modelPicker.discovering {
@@ -206,6 +208,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case viewHeaders:
 			return m.updateHeaders(typed)
 		}
+	default:
+		// Route non-key messages (such as Bubbles clipboard paste results and
+		// cursor blink ticks) strictly to the currently active focused input.
+		if cmd := m.forwardActiveInputMsg(msg); cmd != nil {
+			return m, cmd
+		}
 	}
 	return m, nil
 }
@@ -241,8 +249,12 @@ func (m *Model) reloadConfigs() {
 	m.inUse = inUse
 	if len(m.configs) == 0 {
 		m.cursor = 0
-	} else if m.cursor >= len(m.configs) {
-		m.cursor = len(m.configs) - 1
+		m.offset = 0
+	} else {
+		if m.cursor >= len(m.configs) {
+			m.cursor = len(m.configs) - 1
+		}
+		m.offset = clampOffset(m.cursor, m.offset, len(m.configs), m.dashboardPageSize())
 	}
 }
 
@@ -312,12 +324,127 @@ func (m *Model) matchPresetForConfig(cfg provider.Config) (presets.Preset, bool)
 	return presets.Preset{}, false
 }
 
-// Configs returns the current snapshot of persisted public provider configs.
+// Configs returns a defensive copy of persisted public provider configs.
 func (m *Model) Configs() []provider.Config {
-	return slices.Clone(m.configs)
+	out := make([]provider.Config, len(m.configs))
+	for index := range m.configs {
+		out[index] = m.configs[index].Public()
+	}
+	return out
 }
 
 // PresetSource reports whether the active preset catalog is embedded or cached.
 func (m *Model) PresetSource() presets.Source {
 	return m.presetSource
+}
+
+func (m *Model) forwardActiveInputMsg(msg tea.Msg) tea.Cmd {
+	var cmd tea.Cmd
+	switch m.mode {
+	case viewPresetPicker:
+		if m.presetFilter.Focused() {
+			m.presetFilter, cmd = m.presetFilter.Update(msg)
+			updated := m.filteredPresets()
+			if m.presetCursor >= len(updated) {
+				m.presetCursor = max(0, len(updated)-1)
+			}
+			m.presetOffset = clampOffset(m.presetCursor, m.presetOffset, len(updated), m.listPageSize(15, 16))
+		}
+	case viewProviderForm:
+		switch m.form.focus {
+		case fieldName:
+			if m.form.nameInput.Focused() {
+				prev := m.form.nameInput.Value()
+				m.form.nameInput, cmd = m.form.nameInput.Update(msg)
+				if m.form.nameInput.Value() != prev {
+					m.form.pendingReload = false
+				}
+			}
+		case fieldBaseURL:
+			if m.form.baseURLInput.Focused() {
+				prev := m.form.baseURLInput.Value()
+				m.form.baseURLInput, cmd = m.form.baseURLInput.Update(msg)
+				if m.form.baseURLInput.Value() != prev {
+					m.form.pendingReload = false
+				}
+			}
+		case fieldAPIKey:
+			if m.form.apiKeyInput.Focused() {
+				prev := m.form.apiKeyInput.Value()
+				m.form.apiKeyInput, cmd = m.form.apiKeyInput.Update(msg)
+				if m.form.apiKeyInput.Value() != prev {
+					m.form.pendingReload = false
+				}
+				if strings.TrimSpace(m.form.apiKeyInput.Value()) != "" {
+					m.form.clearAPIKey = false
+				}
+			}
+		}
+	case viewModelPicker:
+		switch {
+		case m.modelPicker.addingCustom && m.modelPicker.customInput.Focused():
+			m.modelPicker.customInput, cmd = m.modelPicker.customInput.Update(msg)
+		case !m.modelPicker.addingCustom && m.modelPicker.search.Focused():
+			m.modelPicker.search, cmd = m.modelPicker.search.Update(msg)
+			updated := m.filteredModelOptions()
+			if m.modelPicker.cursor >= len(updated) {
+				m.modelPicker.cursor = max(0, len(updated)-1)
+			}
+			m.modelPicker.offset = clampOffset(m.modelPicker.cursor, m.modelPicker.offset, len(updated), m.modelPageSize())
+		}
+	case viewHeaders:
+		if m.headers.adding {
+			switch m.headers.addFocus {
+			case 0:
+				if m.headers.nameInput.Focused() {
+					m.headers.nameInput, cmd = m.headers.nameInput.Update(msg)
+					m.syncHeaderValueMask()
+				}
+			case 3:
+				if m.headers.valueInput.Focused() {
+					m.headers.valueInput, cmd = m.headers.valueInput.Update(msg)
+				}
+			}
+		}
+	}
+	return cmd
+}
+
+func (m *Model) listPageSize(chromeRows, maxRows int) int {
+	size := m.height - chromeRows
+	if size < 4 {
+		return 4
+	}
+	if size > maxRows {
+		return maxRows
+	}
+	return size
+}
+
+func (m *Model) clampAllOffsets() {
+	m.offset = clampOffset(m.cursor, m.offset, len(m.configs), m.dashboardPageSize())
+	choices := m.filteredPresets()
+	m.presetOffset = clampOffset(m.presetCursor, m.presetOffset, len(choices), m.presetPageSize())
+	filteredModels := m.filteredModelOptions()
+	m.modelPicker.offset = clampOffset(m.modelPicker.cursor, m.modelPicker.offset, len(filteredModels), m.modelPageSize())
+}
+
+func clampOffset(cursor, offset, total, pageSize int) int {
+	if total <= pageSize || pageSize <= 0 {
+		return 0
+	}
+	if cursor < offset {
+		offset = cursor
+	}
+	if cursor >= offset+pageSize {
+		offset = cursor - pageSize + 1
+	}
+	maxOffset := total - pageSize
+	if offset > maxOffset {
+		offset = maxOffset
+	}
+	if offset < 0 {
+		return 0
+	}
+	return offset
 }

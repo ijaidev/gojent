@@ -2,8 +2,11 @@ package presets
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -433,24 +436,64 @@ func TestRefreshPreservesMissingCloudPresetsFromBaseline(t *testing.T) {
 	}
 }
 
+type countingRoundTripper struct {
+	calls int
+	fn    func(*http.Request) (*http.Response, error)
+}
+
+func (c *countingRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	c.calls++
+	return c.fn(r)
+}
+
+func jsonResponse(status int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
 func TestDiscoverModelsSecurityAndEmbeddingOnlyRejection(t *testing.T) {
-	// Remote plaintext HTTP with credentials must be rejected before any request.
+	// Remote plaintext HTTP with credentials or any non-empty static header must
+	// be rejected before any transport call is made.
+	rt := &countingRoundTripper{
+		fn: func(_ *http.Request) (*http.Response, error) {
+			return jsonResponse(http.StatusOK, `{"data":[{"id":"should-not-run"}]}`), nil
+		},
+	}
+	client := &http.Client{Transport: rt}
+
 	if _, err := DiscoverModels(context.Background(), DiscoveryRequest{
-		Format:  provider.FormatOpenAICompletion,
-		BaseURL: "http://api.example.invalid/v1",
-		APIKey:  "sk-plaintext-test",
+		Format:     provider.FormatOpenAICompletion,
+		BaseURL:    "http://api.example.invalid/v1",
+		APIKey:     "sk-plaintext-test",
+		HTTPClient: client,
 	}); err == nil {
 		t.Fatal("expected error for credentialed non-loopback HTTP endpoint")
 	}
 	if _, err := DiscoverModels(context.Background(), DiscoveryRequest{
-		Format:  provider.FormatOpenAICompletion,
-		BaseURL: "http://api.example.invalid/v1",
-		Headers: []provider.Header{{Name: "Authorization", Value: "Bearer secret"}},
+		Format:     provider.FormatOpenAICompletion,
+		BaseURL:    "http://api.example.invalid/v1",
+		Headers:    []provider.Header{{Name: "Authorization", Value: "Bearer secret"}},
+		HTTPClient: client,
 	}); err == nil {
 		t.Fatal("expected error for sensitive static header over non-loopback HTTP")
 	}
+	if _, err := DiscoverModels(context.Background(), DiscoveryRequest{
+		Format:     provider.FormatOpenAICompletion,
+		BaseURL:    "http://api.example.invalid/v1",
+		Headers:    []provider.Header{{Name: "X-Custom-Header", Value: "custom-val"}},
+		HTTPClient: client,
+	}); err == nil {
+		t.Fatal("expected error for arbitrary static header over non-loopback HTTP")
+	}
+	if rt.calls != 0 {
+		t.Fatalf("transport was called %d times despite pre-flight HTTPS policy rejection", rt.calls)
+	}
 
-	// Cross-origin redirect from credentialed HTTPS endpoint must be blocked.
+	// Cross-origin redirect from credentialed HTTPS endpoint must be blocked and
+	// never leak redirect destination or credentials in errors.
 	targetHit := false
 	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		targetHit = true
@@ -459,17 +502,21 @@ func TestDiscoverModelsSecurityAndEmbeddingOnlyRejection(t *testing.T) {
 	defer target.Close()
 
 	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, target.URL+"/v1/models", http.StatusFound)
+		http.Redirect(w, r, target.URL+"/v1/models?leak=secret-redirect-param", http.StatusFound)
 	}))
 	defer origin.Close()
 
-	if _, err := DiscoverModels(context.Background(), DiscoveryRequest{
+	_, err := DiscoverModels(context.Background(), DiscoveryRequest{
 		Format:     provider.FormatAnthropic,
 		BaseURL:    origin.URL,
 		APIKey:     "ant-secret-key",
 		HTTPClient: origin.Client(),
-	}); err == nil {
+	})
+	if err == nil {
 		t.Fatal("expected error for cross-origin redirect on credentialed discovery")
+	}
+	if strings.Contains(err.Error(), "secret-redirect-param") || strings.Contains(err.Error(), target.URL) || strings.Contains(err.Error(), "ant-secret-key") {
+		t.Fatalf("redirect error leaked sensitive details: %v", err)
 	}
 	if targetHit {
 		t.Fatal("cross-origin redirect target received credentialed request")
@@ -487,5 +534,262 @@ func TestDiscoverModelsSecurityAndEmbeddingOnlyRejection(t *testing.T) {
 		HTTPClient: embedOnly.Client(),
 	}); err == nil {
 		t.Fatal("expected no-selectable-models error for embedding-only endpoint")
+	}
+}
+
+func TestDiscoverModelsEndpointURLHandlingAndRedactedErrors(t *testing.T) {
+	// Empty-path host "https://models" must resolve to /models (OpenAI),
+	// /v1/models (Anthropic), and /v1beta/models (Google) rather than matching
+	// the "://models" host against "/models".
+	var gotPaths []string
+	rt := &countingRoundTripper{
+		fn: func(r *http.Request) (*http.Response, error) {
+			gotPaths = append(gotPaths, r.URL.Path)
+			switch r.URL.Path {
+			case "/models":
+				return jsonResponse(http.StatusOK, `{"data":[{"id":"gpt-5"}]}`), nil
+			case "/v1/models":
+				return jsonResponse(http.StatusOK, `{"data":[{"id":"claude-sonnet-4-5"}]}`), nil
+			case "/v1beta/models":
+				return jsonResponse(http.StatusOK, `{"models":[{"name":"models/gemini-2.5-pro","supportedGenerationMethods":["generateContent"]}]}`), nil
+			default:
+				return jsonResponse(http.StatusNotFound, `{}`), nil
+			}
+		},
+	}
+	client := &http.Client{Transport: rt}
+
+	if models, err := DiscoverModels(context.Background(), DiscoveryRequest{
+		Format:     provider.FormatOpenAICompletion,
+		BaseURL:    "https://models",
+		HTTPClient: client,
+	}); err != nil || len(models) != 1 || models[0].ID != "gpt-5" {
+		t.Fatalf("OpenAI https://models discovery = %+v, err=%v", models, err)
+	}
+	if models, err := DiscoverModels(context.Background(), DiscoveryRequest{
+		Format:     provider.FormatAnthropic,
+		BaseURL:    "https://models",
+		HTTPClient: client,
+	}); err != nil || len(models) != 1 || models[0].ID != "claude-sonnet-4-5" {
+		t.Fatalf("Anthropic https://models discovery = %+v, err=%v", models, err)
+	}
+	if models, err := DiscoverModels(context.Background(), DiscoveryRequest{
+		Format:     provider.FormatGoogle,
+		BaseURL:    "https://models",
+		HTTPClient: client,
+	}); err != nil || len(models) != 1 || models[0].ID != "gemini-2.5-pro" {
+		t.Fatalf("Google https://models discovery = %+v, err=%v", models, err)
+	}
+	if len(gotPaths) != 3 || gotPaths[0] != "/models" || gotPaths[1] != "/v1/models" || gotPaths[2] != "/v1beta/models" {
+		t.Fatalf("unexpected resolved discovery paths: %v", gotPaths)
+	}
+
+	// Trailing ForceQuery ("https://api.example.com/v1?") must be rejected before any request.
+	beforeCalls := rt.calls
+	if _, err := DiscoverModels(context.Background(), DiscoveryRequest{
+		Format:     provider.FormatOpenAICompletion,
+		BaseURL:    "https://api.example.com/v1?",
+		HTTPClient: client,
+	}); err == nil {
+		t.Fatal("expected error for ForceQuery base URL")
+	}
+	if rt.calls != beforeCalls {
+		t.Fatalf("ForceQuery URL triggered %d transport call(s), want 0", rt.calls-beforeCalls)
+	}
+
+	// Transport *url.Error containing secret query/user info must be redacted.
+	leakRT := &countingRoundTripper{
+		fn: func(_ *http.Request) (*http.Response, error) {
+			return nil, &url.Error{
+				Op:  "Get",
+				URL: "https://user:rawpass@evil.invalid/v1/models?token=topsecret999",
+				Err: errors.New("dial tcp 192.0.2.1:443: topsecret-internal"),
+			}
+		},
+	}
+	_, err := DiscoverModels(context.Background(), DiscoveryRequest{
+		Format:     provider.FormatOpenAICompletion,
+		BaseURL:    "https://api.example.com/v1",
+		HTTPClient: &http.Client{Transport: leakRT},
+	})
+	if err == nil {
+		t.Fatal("expected transport error")
+	}
+	for _, secret := range []string{"rawpass", "evil.invalid", "topsecret999", "topsecret-internal"} {
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("redacted transport error leaked %q: %v", secret, err)
+		}
+	}
+}
+
+func TestDiscoverModelsPaginationAnthropicAndGoogleAndCaps(t *testing.T) {
+	// Anthropic cursor pagination (has_more + after_id).
+	var antCalls int
+	antRT := &countingRoundTripper{
+		fn: func(r *http.Request) (*http.Response, error) {
+			antCalls++
+			after := r.URL.Query().Get("after_id")
+			switch after {
+			case "":
+				return jsonResponse(http.StatusOK, `{"data":[{"id":"claude-sonnet-4-5","display_name":"Claude Sonnet 4.5"}],"has_more":true,"last_id":"claude-sonnet-4-5"}`), nil
+			case "claude-sonnet-4-5":
+				return jsonResponse(http.StatusOK, `{"data":[{"id":"claude-haiku-4-5","display_name":"Claude Haiku 4.5"}],"has_more":false}`), nil
+			default:
+				return jsonResponse(http.StatusBadRequest, `{}`), nil
+			}
+		},
+	}
+	antModels, err := DiscoverModels(context.Background(), DiscoveryRequest{
+		Format:     provider.FormatAnthropic,
+		BaseURL:    "https://api.anthropic.com",
+		HTTPClient: &http.Client{Transport: antRT},
+	})
+	if err != nil {
+		t.Fatalf("Anthropic paginated discovery error = %v", err)
+	}
+	if antCalls != 2 || len(antModels) != 2 {
+		t.Fatalf("Anthropic calls=%d models=%+v, want 2 calls and 2 models", antCalls, antModels)
+	}
+
+	// Google pageToken pagination (nextPageToken + pageToken).
+	var googleCalls int
+	googleRT := &countingRoundTripper{
+		fn: func(r *http.Request) (*http.Response, error) {
+			googleCalls++
+			tok := r.URL.Query().Get("pageToken")
+			switch tok {
+			case "":
+				return jsonResponse(http.StatusOK, `{"models":[{"name":"models/gemini-2.5-pro","displayName":"Gemini 2.5 Pro","supportedGenerationMethods":["generateContent"]}],"nextPageToken":"page-2"}`), nil
+			case "page-2":
+				return jsonResponse(http.StatusOK, `{"models":[{"name":"models/gemini-2.5-flash","displayName":"Gemini 2.5 Flash","supportedGenerationMethods":["generateContent"]}]}`), nil
+			default:
+				return jsonResponse(http.StatusBadRequest, `{}`), nil
+			}
+		},
+	}
+	googleModels, err := DiscoverModels(context.Background(), DiscoveryRequest{
+		Format:     provider.FormatGoogle,
+		BaseURL:    "https://generativelanguage.googleapis.com",
+		HTTPClient: &http.Client{Transport: googleRT},
+	})
+	if err != nil {
+		t.Fatalf("Google paginated discovery error = %v", err)
+	}
+	if googleCalls != 2 || len(googleModels) != 2 {
+		t.Fatalf("Google calls=%d models=%+v, want 2 calls and 2 models", googleCalls, googleModels)
+	}
+
+	// Unbounded pagination must stop within maxDiscoveryPages.
+	var capCalls int
+	capRT := &countingRoundTripper{
+		fn: func(_ *http.Request) (*http.Response, error) {
+			capCalls++
+			id := "claude-page-" + string(rune('a'+capCalls))
+			return jsonResponse(http.StatusOK, `{"data":[{"id":"`+id+`"}],"has_more":true,"last_id":"`+id+`"}`), nil
+		},
+	}
+	capModels, err := DiscoverModels(context.Background(), DiscoveryRequest{
+		Format:     provider.FormatAnthropic,
+		BaseURL:    "https://api.anthropic.com",
+		HTTPClient: &http.Client{Transport: capRT},
+	})
+	if capCalls == 0 || capCalls > 10 {
+		t.Fatalf("capCalls = %d, want bounded within [1, 10]", capCalls)
+	}
+	if err == nil && len(capModels) == 0 {
+		t.Fatal("expected discovered models or page cap error")
+	}
+}
+
+func TestBuildCatalogFiltersGoogleNonChatAndOpenRouterEmptyParams(t *testing.T) {
+	modelsDev := `{
+  "google": {
+    "name": "Google",
+    "models": {
+      "gemini-2.5-pro": {
+        "id": "gemini-2.5-pro",
+        "name": "Gemini 2.5 Pro",
+        "tool_call": true,
+        "release_date": "2026-01-20",
+        "modalities": {"input": ["text"], "output": ["text"]}
+      },
+      "deep-research-pro-preview": {
+        "id": "deep-research-pro-preview",
+        "name": "Deep Research",
+        "tool_call": true,
+        "release_date": "2026-02-01",
+        "modalities": {"input": ["text"], "output": ["text"]}
+      },
+      "gemini-2.5-flash-image": {
+        "id": "gemini-2.5-flash-image",
+        "name": "Gemini Flash Image",
+        "tool_call": true,
+        "release_date": "2026-02-01",
+        "modalities": {"input": ["text"], "output": ["text"]}
+      },
+      "gemini-2.5-flash-live-preview": {
+        "id": "gemini-2.5-flash-live-preview",
+        "name": "Gemini Flash Live",
+        "tool_call": true,
+        "release_date": "2026-02-01",
+        "modalities": {"input": ["text"], "output": ["text"]}
+      }
+    }
+  }
+}`
+	openRouter := `{
+  "data": [
+    {
+      "id": "anthropic/claude-sonnet-4.5",
+      "name": "Claude Sonnet 4.5",
+      "context_length": 200000,
+      "created": 1769904000,
+      "supported_parameters": ["tools"],
+      "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}
+    },
+    {
+      "id": "unbiased/pareto-latest",
+      "name": "Pareto Latest",
+      "context_length": 128000,
+      "created": 1769904005,
+      "supported_parameters": [],
+      "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}
+    }
+  ]
+}`
+	cat, err := BuildCatalog([]byte(modelsDev), []byte(openRouter), time.Date(2026, 2, 10, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("BuildCatalog() error = %v", err)
+	}
+	google, ok := cat.Find("google")
+	if !ok {
+		t.Fatal("missing google preset")
+	}
+	if len(google.Models) != 1 || google.Models[0].ID != "gemini-2.5-pro" {
+		t.Fatalf("google models = %+v, want only gemini-2.5-pro", google.Models)
+	}
+
+	or, ok := cat.Find("openrouter")
+	if !ok {
+		t.Fatal("missing openrouter preset")
+	}
+	if len(or.Models) != 1 || or.Models[0].ID != "anthropic/claude-sonnet-4.5" {
+		t.Fatalf("openrouter models = %+v, want only tool-capable model", or.Models)
+	}
+}
+
+func TestValidateCatalogRejectsDefaultMissingFromRecommended(t *testing.T) {
+	cat, err := Embedded()
+	if err != nil {
+		t.Fatalf("Embedded() error = %v", err)
+	}
+	for index := range cat.Providers {
+		if cat.Providers[index].ID == "openai" {
+			cat.Providers[index].DefaultModel = "model-not-in-recommended"
+			break
+		}
+	}
+	if err := validateCatalog(cat); err == nil {
+		t.Fatal("expected validateCatalog to reject non-local preset whose DefaultModel is missing from RecommendedModels()")
 	}
 }

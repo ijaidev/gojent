@@ -25,6 +25,7 @@ const (
 
 type formState struct {
 	editingID     string
+	savedBaseURL  string
 	pendingReload bool
 	apiKeySet     bool
 	clearAPIKey   bool
@@ -38,9 +39,10 @@ type formState struct {
 	baseURLInput textinput.Model
 	apiKeyInput  textinput.Model
 
-	models       []provider.ModelInfo
-	defaultModel string
-	headers      []provider.Header
+	models            []provider.ModelInfo
+	defaultModel      string
+	headers           []provider.Header
+	retainedHeaderSet map[string]bool
 }
 
 func newFormInputs() (nameInput, baseURLInput, apiKeyInput textinput.Model) {
@@ -139,20 +141,27 @@ func (m *Model) openEditForm(cfg provider.Config) {
 		matched = &p
 	}
 
+	retained := make(map[string]bool, len(cfg.Headers))
+	for _, h := range cfg.Headers {
+		retained[strings.ToLower(strings.TrimSpace(h.Name))] = true
+	}
+
 	m.invalidateDiscovery()
 	m.form = formState{
-		editingID:    cfg.ID,
-		apiKeySet:    cfg.APIKeySet,
-		disabled:     cfg.Disabled,
-		preset:       matched,
-		focus:        fieldName,
-		formatIdx:    formatIndex(cfg.Format),
-		nameInput:    nameIn,
-		baseURLInput: baseIn,
-		apiKeyInput:  keyIn,
-		models:       slices.Clone(cfg.Models),
-		defaultModel: cfg.DefaultModel,
-		headers:      slices.Clone(cfg.Headers),
+		editingID:         cfg.ID,
+		savedBaseURL:      cfg.BaseURL,
+		apiKeySet:         cfg.APIKeySet,
+		disabled:          cfg.Disabled,
+		preset:            matched,
+		focus:             fieldName,
+		formatIdx:         formatIndex(cfg.Format),
+		nameInput:         nameIn,
+		baseURLInput:      baseIn,
+		apiKeyInput:       keyIn,
+		models:            slices.Clone(cfg.Models),
+		defaultModel:      cfg.DefaultModel,
+		headers:           slices.Clone(cfg.Headers),
+		retainedHeaderSet: retained,
 	}
 	m.syncFormFocus()
 	m.mode = viewProviderForm
@@ -171,6 +180,27 @@ func (m *Model) syncFormFocus() {
 	case fieldAPIKey:
 		m.form.apiKeyInput.Focus()
 	}
+}
+
+func normalizeBaseURLForCompare(raw string) string {
+	return strings.TrimRight(strings.TrimSpace(raw), "/")
+}
+
+// effectiveDiscoveryHeaders excludes retained headers from an existing saved
+// provider if the operator edited the base URL without saving yet, preventing
+// unsaved-destination header egress during live model discovery.
+func (m *Model) effectiveDiscoveryHeaders() []provider.Header {
+	if m.form.editingID == "" || normalizeBaseURLForCompare(m.form.baseURLInput.Value()) == normalizeBaseURLForCompare(m.form.savedBaseURL) {
+		return slices.Clone(m.form.headers)
+	}
+	filtered := make([]provider.Header, 0, len(m.form.headers))
+	for _, h := range m.form.headers {
+		if m.form.retainedHeaderSet != nil && m.form.retainedHeaderSet[strings.ToLower(strings.TrimSpace(h.Name))] {
+			continue
+		}
+		filtered = append(filtered, h)
+	}
+	return filtered
 }
 
 func (m *Model) currentFormat() provider.Format {

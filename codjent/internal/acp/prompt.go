@@ -25,9 +25,6 @@ func (s *Server) prompt(ctx context.Context, raw json.RawMessage) (any, *rpcErro
 	if len(params.Prompt) == 0 {
 		return nil, invalidParams("prompt must not be empty")
 	}
-	if err := s.service.ReloadProviders(ctx); err != nil {
-		return nil, internalError(err)
-	}
 
 	key := ""
 	if params.IdempotencyKey != nil {
@@ -50,6 +47,9 @@ func (s *Server) prompt(ctx context.Context, raw json.RawMessage) (any, *rpcErro
 				return map[string]any{"messageId": messageID}, nil
 			}
 		}
+		if err := s.service.ReloadProviders(ctx); err != nil {
+			return nil, internalError(err)
+		}
 		result, rpcErr := s.compact(ctx, sess, instructions)
 		if rpcErr != nil {
 			return nil, rpcErr
@@ -67,6 +67,9 @@ func (s *Server) prompt(ctx context.Context, raw json.RawMessage) (any, *rpcErro
 		if messageID, ok := sess.lookupIdempotent(key); ok {
 			return map[string]any{"messageId": messageID}, nil
 		}
+	}
+	if err := s.service.ReloadProviders(ctx); err != nil {
+		return nil, internalError(err)
 	}
 
 	thread, err := s.service.GetThread(ctx, sess.id)

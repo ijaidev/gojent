@@ -304,14 +304,15 @@ func (c *Catalog) Upsert(ctx context.Context, id string, input provider.ConfigIn
 func applyConfigInput(config *provider.Config, input provider.ConfigInput) {
 	existingSecrets := make(map[string]string, len(config.Headers))
 	for _, h := range config.Headers {
-		if h.Secret && h.Value != "" {
+		if (h.Secret || provider.IsSensitiveHeaderName(h.Name)) && h.Value != "" {
 			existingSecrets[strings.ToLower(h.Name)] = h.Value
 		}
 	}
 
 	headers := slices.Clone(input.Headers)
 	for index := range headers {
-		if headers[index].Secret && headers[index].Value == "" {
+		isSecret := headers[index].Secret || provider.IsSensitiveHeaderName(headers[index].Name)
+		if isSecret && headers[index].Value == "" {
 			if prev, ok := existingSecrets[strings.ToLower(headers[index].Name)]; ok {
 				headers[index].Value = prev
 			}

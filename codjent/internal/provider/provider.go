@@ -169,14 +169,15 @@ func (in *ConfigInput) Normalize() error {
 func (c Config) Public() Config {
 	public := c
 	public.APIKey = ""
-	public.APIKeySet = c.APIKey != ""
+	public.APIKeySet = c.APIKeySet || c.APIKey != ""
 	public.Models = slices.Clone(c.Models)
 	public.Headers = slices.Clone(c.Headers)
 	if public.Headers == nil {
 		public.Headers = []Header{}
 	}
 	for index := range public.Headers {
-		if public.Headers[index].Secret {
+		if public.Headers[index].Secret || IsSensitiveHeaderName(public.Headers[index].Name) {
+			public.Headers[index].Secret = true
 			public.Headers[index].Value = ""
 		}
 	}

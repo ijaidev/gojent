@@ -37,10 +37,12 @@ func (m *Model) updateDashboard(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "up", "k":
 		if m.cursor > 0 {
 			m.cursor--
+			m.offset = clampOffset(m.cursor, m.offset, len(m.configs), m.dashboardPageSize())
 		}
 	case "down", "j":
 		if m.cursor < len(m.configs)-1 {
 			m.cursor++
+			m.offset = clampOffset(m.cursor, m.offset, len(m.configs), m.dashboardPageSize())
 		}
 	case "a":
 		m.openPresetPicker()
@@ -126,10 +128,16 @@ func (m *Model) viewDashboard() string {
 		list.WriteString("or press " + m.styles.accent.Render("c") + " to add a custom provider.")
 	} else {
 		list.WriteString(m.styles.section.Render(fmt.Sprintf("Configured Providers (%d)", len(m.configs))) + "\n")
-		for index := range m.configs {
+		pageSize := m.dashboardPageSize()
+		m.offset = clampOffset(m.cursor, m.offset, len(m.configs), pageSize)
+		end := min(len(m.configs), m.offset+pageSize)
+		for index := m.offset; index < end; index++ {
 			cfg := m.configs[index]
 			line := m.renderProviderRow(cfg, index == m.cursor)
 			list.WriteString(line + "\n")
+		}
+		if len(m.configs) > pageSize {
+			list.WriteString("\n" + m.styles.muted.Render(fmt.Sprintf("Showing %d–%d of %d providers", m.offset+1, end, len(m.configs))))
 		}
 	}
 	b.WriteString(m.styles.panel.Render(strings.TrimRight(list.String(), "\n")))
@@ -138,6 +146,10 @@ func (m *Model) viewDashboard() string {
 		"↑/↓ navigate · a add preset · c custom · Enter/e edit · m models · t enable/disable · d delete · r refresh catalog · q quit",
 	))
 	return b.String()
+}
+
+func (m *Model) dashboardPageSize() int {
+	return m.listPageSize(13, 18)
 }
 
 func (m *Model) renderProviderRow(cfg provider.Config, selected bool) string {

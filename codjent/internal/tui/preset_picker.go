@@ -18,6 +18,7 @@ func (m *Model) openPresetPicker() {
 	m.presetFilter.SetValue("")
 	m.presetFilter.Focus()
 	m.presetCursor = 0
+	m.presetOffset = 0
 	m.clearNotice()
 }
 
@@ -52,11 +53,13 @@ func (m *Model) updatePresetPicker(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "up":
 		if m.presetCursor > 0 {
 			m.presetCursor--
+			m.presetOffset = clampOffset(m.presetCursor, m.presetOffset, len(choices), m.presetPageSize())
 		}
 		return m, nil
 	case "down":
 		if m.presetCursor < len(choices)-1 {
 			m.presetCursor++
+			m.presetOffset = clampOffset(m.presetCursor, m.presetOffset, len(choices), m.presetPageSize())
 		}
 		return m, nil
 	case "enter":
@@ -88,7 +91,12 @@ func (m *Model) updatePresetPicker(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.presetCursor >= len(updatedChoices) {
 		m.presetCursor = max(0, len(updatedChoices)-1)
 	}
+	m.presetOffset = clampOffset(m.presetCursor, m.presetOffset, len(updatedChoices), m.presetPageSize())
 	return m, cmd
+}
+
+func (m *Model) presetPageSize() int {
+	return m.listPageSize(15, 16)
 }
 
 func (m *Model) viewPresetPicker() string {
@@ -101,10 +109,13 @@ func (m *Model) viewPresetPicker() string {
 	content.WriteString("Filter: " + m.presetFilter.View() + "\n\n")
 
 	choices := m.filteredPresets()
+	pageSize := m.presetPageSize()
 	if len(choices) == 0 {
 		content.WriteString(m.styles.muted.Render("No presets match your filter."))
 	} else {
-		for index := range choices {
+		m.presetOffset = clampOffset(m.presetCursor, m.presetOffset, len(choices), pageSize)
+		end := min(len(choices), m.presetOffset+pageSize)
+		for index := m.presetOffset; index < end; index++ {
 			choice := &choices[index]
 			selected := index == m.presetCursor
 			var line string
@@ -131,6 +142,9 @@ func (m *Model) viewPresetPicker() string {
 			} else {
 				content.WriteString(m.styles.normal.Render("  "+line) + "\n")
 			}
+		}
+		if len(choices) > pageSize {
+			content.WriteString("\n" + m.styles.muted.Render(fmt.Sprintf("Showing %d–%d of %d presets", m.presetOffset+1, end, len(choices))))
 		}
 	}
 
