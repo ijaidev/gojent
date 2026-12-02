@@ -9,6 +9,11 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 ## [Unreleased]
 
+Changes land here until a release. When cutting a version, move the entries
+under a new `## [x.y.z] - YYYY-MM-DD` heading.
+
+## [0.1.1] - 2026-12-02
+
 ### Fixed
 
 - Skip appending an extra `ToolResult.Structured` text block when
@@ -25,5 +30,6 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
   tool calls, thinking signature replay, hosted tool replay, static and dynamic
   HTTP headers, and canonical `llm.Error` classification.
 
-[Unreleased]: https://github.com/ijaidev/gojent/compare/providers/anthropic/v0.1.0...HEAD
+[Unreleased]: https://github.com/ijaidev/gojent/compare/providers/anthropic/v0.1.1...HEAD
+[0.1.1]: https://github.com/ijaidev/gojent/releases/tag/providers/anthropic/v0.1.1
 [0.1.0]: https://github.com/ijaidev/gojent/releases/tag/providers/anthropic/v0.1.0

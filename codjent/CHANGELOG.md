@@ -9,6 +9,11 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 ## [Unreleased]
 
+Changes land here until a release. When cutting a version, move the entries
+under a new `## [x.y.z] - YYYY-MM-DD` heading.
+
+## [0.3.0] - 2026-12-02
+
 ### Added
 
 - ACP v2 stdio server (`codjent acp`) supporting session lifecycle
@@ -81,7 +86,8 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
   persistence, runtime provider settings catalog, HTTP/SSE API, image
   attachments, and workspace tools.
 
-[Unreleased]: https://github.com/ijaidev/gojent/compare/codjent/v0.2.0...HEAD
+[Unreleased]: https://github.com/ijaidev/gojent/compare/codjent/v0.3.0...HEAD
+[0.3.0]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.3.0
 [0.2.0]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.2.0
 [0.1.3]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.1.3
 [0.1.2]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.1.2
