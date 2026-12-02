@@ -22,6 +22,8 @@ type toolCallRecord struct {
 	locations []map[string]any
 	file      *fileSnapshot
 	newText   *string
+	mcp       *mcpIdentity
+	arguments map[string]any
 }
 
 // toolArguments decodes raw tool arguments. Invalid JSON yields nil; the tool
@@ -223,8 +225,16 @@ func (sess *session) toolCallFields(callID, name, rawArguments, status string, s
 	if name != "" {
 		fields["name"] = name
 	}
-	if rawInput := toolArguments(rawArguments); rawInput != nil {
-		fields["rawInput"] = rawInput
+	arguments := toolArguments(rawArguments)
+	if identity, ok := sess.mcpIdentity(name); ok {
+		// External tools carry their original identity so clients can render
+		// them natively and never mistake them for a built-in tool.
+		fields["title"] = "Run MCP " + identity.server + "." + identity.tool
+		fields["kind"] = "other"
+		fields["_meta"] = mcpToolMeta(identity)
+		fields["rawInput"] = mcpToolRawInput(identity, arguments)
+	} else if arguments != nil {
+		fields["rawInput"] = arguments
 	}
 	if locations := sess.toolLocations(name, rawArguments, snapshot); len(locations) > 0 {
 		fields["locations"] = locations

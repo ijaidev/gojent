@@ -85,15 +85,23 @@ func (p *runPermissions) take(id string) *toolCallRecord {
 // denial, never a failed turn.
 func (s *Server) approveTool(ctx context.Context, sess *session, permissions *runPermissions, req app.ToolApprovalRequest) (app.ToolApprovalDecision, error) {
 	snapshot := sess.snapshotFile(req.Name, req.Arguments)
-	permissions.record(req.ToolCallID, &toolCallRecord{
+	identity, _ := sess.mcpIdentity(req.Name)
+	record := &toolCallRecord{
 		title:     toolTitle(req.Name, req.Arguments),
 		kind:      toolKind(req.Name),
 		locations: sess.toolLocations(req.Name, req.Arguments, snapshot),
 		file:      snapshot,
 		newText:   snapshottedText(snapshot, req.Name, toolArguments(req.Arguments)),
-	})
+		mcp:       identity,
+		arguments: toolArguments(req.Arguments),
+	}
+	if identity != nil {
+		record.title = "Run MCP " + identity.server + "." + identity.tool
+		record.kind = "other"
+	}
+	permissions.record(req.ToolCallID, record)
 
-	if !toolNeedsPermission(req.Name) {
+	if !sess.toolNeedsPermission(req.Name) {
 		return app.ToolApprovalDecision{Allow: true}, nil
 	}
 	switch sess.permissionFor(req.Name) {
@@ -137,6 +145,16 @@ func (s *Server) approveTool(ctx context.Context, sess *session, permissions *ru
 	default:
 		return app.ToolApprovalDecision{Allow: false, Note: "permission request returned no outcome"}, nil
 	}
+}
+
+// toolNeedsPermission applies the built-in mutating-tool policy and uses MCP
+// annotations for external tools. Missing or unrecognized MCP metadata is
+// treated as non-read-only, matching gojent/mcp's conservative default.
+func (sess *session) toolNeedsPermission(name string) bool {
+	if _, ok := sess.mcpIdentity(name); ok {
+		return !sess.mcpToolReadOnly(name)
+	}
+	return toolNeedsPermission(name)
 }
 
 // permissionFor returns the remembered session decision for a tool, if any.

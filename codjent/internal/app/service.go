@@ -566,6 +566,22 @@ func (s *Service) instructionsFor(workspace string) string {
 	return fmt.Sprintf(defaultInstructions, workspace)
 }
 
+// appendInstructions combines workspace instructions with transport-provided
+// system context. Empty segments are omitted so a run without extras produces
+// the same prompt as before.
+func appendInstructions(base string, extra []string) string {
+	segments := make([]string, 0, len(extra)+1)
+	if trimmed := strings.TrimSpace(base); trimmed != "" {
+		segments = append(segments, base)
+	}
+	for _, segment := range extra {
+		if trimmed := strings.TrimSpace(segment); trimmed != "" {
+			segments = append(segments, segment)
+		}
+	}
+	return strings.Join(segments, "\n\n")
+}
+
 // toolsFor returns the cached tool set for one session root set, building it on
 // first use. Each root set owns its exec manager so subprocesses stay contained.
 func (s *Service) toolsFor(workspace string, additionalDirs []string) ([]tool.Tool, error) {
