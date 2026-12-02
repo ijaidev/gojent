@@ -466,6 +466,7 @@ type UpdateThreadInput struct {
 	Model             *string             `json:"model,omitempty"`
 	AccessMode        *AccessMode         `json:"access_mode,omitempty"`
 	Cwd               *string             `json:"cwd,omitempty"`
+	AdditionalDirs    *[]string           `json:"additional_dirs,omitempty"`
 	ReasoningLevel    *llm.ReasoningLevel `json:"reasoning_level,omitempty"`
 	CollaborationMode *CollaborationMode  `json:"collaboration_mode,omitempty"`
 }

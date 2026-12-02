@@ -47,6 +47,7 @@ type ApprovalDecision struct {
 type RunInfo struct {
 	ID              string           `json:"id"`
 	ThreadID        string           `json:"thread_id"`
+	MessageID       string           `json:"message_id,omitempty"`
 	Status          RunStatus        `json:"status"`
 	Error           string           `json:"error,omitempty"`
 	PendingApproval *PendingApproval `json:"pending_approval,omitempty"`
@@ -120,6 +121,9 @@ func (r *run) info() *RunInfo {
 	if r.pending != nil {
 		pending := r.pending.request
 		info.PendingApproval = &pending
+	}
+	if r.user != nil {
+		info.MessageID = r.user.ID
 	}
 	return info
 }
