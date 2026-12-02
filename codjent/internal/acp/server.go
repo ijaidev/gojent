@@ -213,7 +213,15 @@ func (s *Server) handle(ctx context.Context, line []byte) {
 		s.writeError(request.ID, rpcErr)
 		return
 	}
+	var after func()
+	if deferred, ok := result.(deferredResult); ok {
+		result = deferred.value
+		after = deferred.after
+	}
 	s.writeResult(request.ID, result)
+	if after != nil {
+		after()
+	}
 }
 
 func (s *Server) dispatch(ctx context.Context, request rpcRequest) (any, *rpcError) {
@@ -373,15 +381,27 @@ func (s *Server) newSession(ctx context.Context, raw json.RawMessage) (any, *rpc
 	}
 	s.registerSession(sess)
 	s.logMCPStatuses("session/new", statuses)
-	s.emitMCPNotices(sess.id, statuses)
 	if mcpSession != nil && mcpSession.toolsErr != nil {
 		s.logger.Printf("session/new: MCP tools unavailable: %v", mcpSession.toolsErr)
 	}
 
-	return map[string]any{
-		"sessionId":         thread.ID,
-		"configOptions":     s.configOptions(thread),
-		"availableCommands": s.announceAvailableCommands(sess),
+	// A client cannot associate session updates with a new session until it
+	// reads the response's sessionId, so defer both notifications until after
+	// the response frame is written.
+	commands := sess.availableCommands()
+	return deferredResult{
+		value: map[string]any{
+			"sessionId":         thread.ID,
+			"configOptions":     s.configOptions(thread),
+			"availableCommands": commands,
+		},
+		after: func() {
+			s.notifySessionUpdate(sess.id, map[string]any{
+				"sessionUpdate":     "available_commands_update",
+				"availableCommands": commands,
+			})
+			s.emitMCPNotices(sess.id, statuses)
+		},
 	}, nil
 }
 
@@ -722,6 +742,14 @@ func (s *Server) notifySessionUpdate(sessionID string, update map[string]any) {
 		"sessionId": sessionID,
 		"update":    update,
 	})
+}
+
+// deferredResult lets a request handler run notifications after its response
+// frame. Handlers return it directly; handle unwraps value, writes the
+// response, then calls after.
+type deferredResult struct {
+	value any
+	after func()
 }
 
 // rpcResponse is a client response to a request this server sent.

@@ -398,8 +398,8 @@ func TestCompactIdempotencyKeyReturnsCachedCompaction(t *testing.T) {
 	if secondID != firstID {
 		t.Fatalf("duplicate /compact messageId = %q, want %q", secondID, firstID)
 	}
-	if len(notifications) != 0 {
-		t.Fatalf("duplicate /compact emitted updates: %+v", notifications)
+	if unexpected := notificationsExcept(notifications, "available_commands_update"); len(unexpected) != 0 {
+		t.Fatalf("duplicate /compact emitted updates: %+v", unexpected)
 	}
 	if got := model.CallCount(); got != calls {
 		t.Fatalf("duplicate /compact model calls = %d, want %d", got, calls)
@@ -472,8 +472,8 @@ func TestCompactWithoutHistoryIsInvalid(t *testing.T) {
 	if code := errorCode(t, response); code != codeInvalidParams {
 		t.Fatalf("error code = %d, want %d", code, codeInvalidParams)
 	}
-	if len(notifications) != 0 {
-		t.Fatalf("empty compaction emitted updates: %+v", notifications)
+	if unexpected := notificationsExcept(notifications, "available_commands_update"); len(unexpected) != 0 {
+		t.Fatalf("empty compaction emitted updates: %+v", unexpected)
 	}
 	if messages := threadMessages(t, h, sessionID); len(messages) != 0 {
 		t.Fatalf("empty compaction persisted messages: %+v", messages)

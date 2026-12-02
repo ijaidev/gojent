@@ -83,6 +83,10 @@ type run struct {
 	usage     llm.Usage
 	createdAt time.Time
 	updatedAt time.Time
+	// threadTitle and threadUpdatedAt are copied under mu so RunInfo never
+	// reads the shared thread pointer while StartMessageWith updates it.
+	threadTitle     string
+	threadUpdatedAt time.Time
 }
 
 type pendingApproval struct {
@@ -95,17 +99,19 @@ func newRun(ctx context.Context, thread *Thread, history []*Message, user *Messa
 	now := nowUTC()
 	id := newID("run")
 	return &run{
-		id:        id,
-		threadID:  thread.ID,
-		thread:    thread,
-		history:   history,
-		user:      user,
-		ctx:       cancelCtx,
-		cancel:    cancel,
-		bus:       newEventBus(id),
-		status:    RunStarting,
-		createdAt: now,
-		updatedAt: now,
+		id:              id,
+		threadID:        thread.ID,
+		thread:          thread,
+		history:         history,
+		user:            user,
+		ctx:             cancelCtx,
+		cancel:          cancel,
+		bus:             newEventBus(id),
+		status:          RunStarting,
+		createdAt:       now,
+		updatedAt:       now,
+		threadTitle:     thread.Title,
+		threadUpdatedAt: thread.UpdatedAt,
 	}
 }
 
@@ -120,8 +126,8 @@ func (r *run) info() *RunInfo {
 		Usage:           r.usage,
 		CreatedAt:       r.createdAt,
 		UpdatedAt:       r.updatedAt,
-		ThreadTitle:     r.thread.Title,
-		ThreadUpdatedAt: r.thread.UpdatedAt,
+		ThreadTitle:     r.threadTitle,
+		ThreadUpdatedAt: r.threadUpdatedAt,
 	}
 	if r.err != nil {
 		info.Error = r.err.Error()
@@ -351,11 +357,22 @@ func (s *Service) StartMessageWith(ctx context.Context, threadID string, input S
 	}
 
 	if thread.Title == defaultThreadTitle {
-		thread.Title = truncateTitle(messageTitle(content, images))
-		thread.UpdatedAt = nowUTC()
+		title := truncateTitle(messageTitle(content, images))
+		updatedAt := nowUTC()
+		r.mu.Lock()
+		thread.Title = title
+		thread.UpdatedAt = updatedAt
+		r.mu.Unlock()
 		if err := s.store.UpdateThread(ctx, thread); err != nil {
 			// A title is cosmetic; the run should still proceed.
+			r.mu.Lock()
 			thread.Title = defaultThreadTitle
+			r.mu.Unlock()
+		} else {
+			r.mu.Lock()
+			r.threadTitle = title
+			r.threadUpdatedAt = updatedAt
+			r.mu.Unlock()
 		}
 	}
 

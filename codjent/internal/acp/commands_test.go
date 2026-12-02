@@ -117,11 +117,13 @@ func TestSessionNewAdvertisesCommandsAndWorkspaceSkills(t *testing.T) {
 			t.Fatalf("availableCommands includes %q: %v", name, commands)
 		}
 	}
-
-	update := findUpdate(notifications, "available_commands_update")
-	if update == nil {
-		t.Fatalf("session/new emitted no available_commands_update: %v", notifications)
+	for _, kind := range []string{"available_commands_update", "notice"} {
+		if update := findUpdate(notifications, kind); update != nil {
+			t.Fatalf("session/new emitted %s before its response: %v", kind, notifications)
+		}
 	}
+
+	update := h.nextUpdate("available_commands_update")
 	for _, name := range []string{"compact", "$review", "$docs"} {
 		requireCommand(t, update["availableCommands"], name)
 	}
@@ -228,9 +230,14 @@ func TestSessionNewEmitsMCPNoticeForFailedServer(t *testing.T) {
 	})
 	resultOf(t, response)
 	update := findUpdate(notifications, "notice")
-	if update == nil {
-		t.Fatalf("session/new emitted no notice: %v", notifications)
+	if update != nil {
+		t.Fatalf("session/new emitted notice before its response: %v", notifications)
 	}
+	if update := findUpdate(notifications, "available_commands_update"); update != nil {
+		t.Fatalf("session/new emitted commands before its response: %v", notifications)
+	}
+	h.nextUpdate("available_commands_update")
+	update = h.nextUpdate("notice")
 	if update["severity"] != "warning" {
 		t.Fatalf("notice severity = %v", update["severity"])
 	}
@@ -242,9 +249,9 @@ func TestSessionNewEmitsMCPNoticeForFailedServer(t *testing.T) {
 		t.Fatalf("notice description = %v", update["description"])
 	}
 
-	encoded, err := json.Marshal(notifications)
+	encoded, err := json.Marshal(update)
 	if err != nil {
-		t.Fatalf("marshal notifications: %v", err)
+		t.Fatalf("marshal notice: %v", err)
 	}
 	for _, value := range []string{secret, "url-secret"} {
 		if strings.Contains(string(encoded), value) {
@@ -270,6 +277,16 @@ func TestSessionNewNoticeRequiresClientCapability(t *testing.T) {
 			map[string]any{"type": "http", "name": "remote", "url": server.URL},
 		},
 	})
+	result := resultOf(t, response)
+	sessionID, _ := result["sessionId"].(string)
+	if sessionID == "" {
+		t.Fatalf("session/new returned no sessionId: %v", result)
+	}
+	if update := findUpdate(notifications, "notice"); update != nil {
+		t.Fatalf("notice emitted without client capability: %v", update)
+	}
+	h.nextUpdate("available_commands_update")
+	response, notifications = h.call(3, "session/close", map[string]any{"sessionId": sessionID})
 	resultOf(t, response)
 	if update := findUpdate(notifications, "notice"); update != nil {
 		t.Fatalf("notice emitted without client capability: %v", update)

@@ -90,6 +90,106 @@ func TestThreadCRUD(t *testing.T) {
 	}
 }
 
+func TestStartMessageWithConcurrentTitleReads(t *testing.T) {
+	base := newFakeStore()
+	store := &blockingUpdateStore{
+		fakeStore: base,
+		started:   make(chan struct{}),
+		release:   make(chan struct{}),
+	}
+	models := &fakeModels{
+		info: provider.Info{
+			ID:           "google",
+			Name:         "Test Google",
+			DefaultModel: "test-model",
+			Models:       []provider.ModelInfo{{ID: "test-model", Name: "Test Model"}},
+		},
+		model: &scriptedModel{steps: []scriptedStep{{text: "hello"}}},
+	}
+	svc, err := New(Config{
+		Store:             store,
+		Models:            models,
+		Workspace:         t.TempDir(),
+		DefaultProvider:   "google",
+		DefaultModel:      "test-model",
+		DefaultAccessMode: AccessFull,
+		MaxSteps:          5,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := svc.Close(ctx); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	})
+
+	ctx := context.Background()
+	thread, err := svc.CreateThread(ctx, CreateThreadInput{})
+	if err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+
+	runErr := make(chan error, 1)
+	var startedInfo *RunInfo
+	var readers sync.WaitGroup
+	stop := make(chan struct{})
+	for range 16 {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				detail, err := svc.GetThread(ctx, thread.ID)
+				if err != nil {
+					t.Errorf("GetThread: %v", err)
+					return
+				}
+				if detail.ActiveRun == nil {
+					continue
+				}
+				if _, err := svc.GetRun(detail.ActiveRun.ID); err != nil {
+					t.Errorf("GetRun: %v", err)
+					return
+				}
+			}
+		}()
+	}
+
+	go func() {
+		info, err := svc.StartMessageWith(ctx, thread.ID, StartMessageInput{Content: "race title"})
+		startedInfo = info
+		runErr <- err
+	}()
+
+	select {
+	case <-store.started:
+	case <-time.After(5 * time.Second):
+		close(store.release)
+		close(stop)
+		readers.Wait()
+		t.Fatal("StartMessageWith never persisted the title update")
+	}
+
+	close(store.release)
+	if err := <-runErr; err != nil {
+		close(stop)
+		readers.Wait()
+		t.Fatalf("StartMessageWith: %v", err)
+	}
+	close(stop)
+	readers.Wait()
+	if startedInfo == nil || startedInfo.ThreadTitle != "race title" {
+		t.Fatalf("run title = %+v, want race title", startedInfo)
+	}
+}
+
 func TestReleaseWorkspaceClosesIdleToolsAndSkipsActiveRuns(t *testing.T) {
 	svc, _, _, workspace := newTestService(t, AccessAsk, scriptedStep{
 		stream: func(ctx context.Context) llm.Stream { return &scriptedStream{ctx: ctx} },
@@ -1258,6 +1358,21 @@ type fakeStore struct {
 	threads  map[string]*Thread
 	messages map[string][]*Message
 	closed   bool
+}
+
+// blockingUpdateStore pauses the first UpdateThread call so a test can read a
+// run concurrently with the in-memory title update.
+type blockingUpdateStore struct {
+	*fakeStore
+	once    sync.Once
+	started chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingUpdateStore) UpdateThread(ctx context.Context, thread *Thread) error {
+	s.once.Do(func() { close(s.started) })
+	<-s.release
+	return s.fakeStore.UpdateThread(ctx, thread)
 }
 
 func newFakeStore() *fakeStore {
