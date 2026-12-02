@@ -12,6 +12,7 @@ import (
 	"github.com/ijaidev/gojent/core/agent"
 	"github.com/ijaidev/gojent/core/llm"
 	"github.com/ijaidev/gojent/core/session"
+	"github.com/ijaidev/gojent/core/tool"
 )
 
 // RunStatus is the lifecycle state of an agent run.
@@ -55,13 +56,15 @@ type RunInfo struct {
 }
 
 type run struct {
-	id       string
-	threadID string
-	thread   *Thread
-	history  []*Message
-	user     *Message
-	approval ToolApprovalFunc
-	observer ProcessObserver
+	id           string
+	threadID     string
+	thread       *Thread
+	history      []*Message
+	user         *Message
+	approval     ToolApprovalFunc
+	observer     ProcessObserver
+	extraTools   []tool.Tool
+	instructions string
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -324,6 +327,8 @@ func (s *Service) StartMessageWith(ctx context.Context, threadID string, input S
 	r := newRun(s.ctx, thread, history, user)
 	r.approval = input.Approval
 	r.observer = input.Observer
+	r.extraTools = append([]tool.Tool(nil), input.Tools...)
+	r.instructions = appendInstructions(s.instructionsFor(thread.Cwd), input.Instructions)
 	s.runs[r.id] = r
 	s.activeByThread[threadID] = r.id
 	s.wg.Add(1)
@@ -627,13 +632,21 @@ func (s *Service) execute(r *run) {
 		s.failRun(r, fmt.Errorf("create tools for %q: %w", r.thread.Cwd, err))
 		return
 	}
+	if len(r.extraTools) > 0 {
+		// The workspace tool set is cached, so never append into its backing
+		// array.
+		combined := make([]tool.Tool, 0, len(tools)+len(r.extraTools))
+		combined = append(combined, tools...)
+		combined = append(combined, r.extraTools...)
+		tools = combined
+	}
 	tools = s.processes.wrap(tools, r.observer)
 	contextWindow := model.Info().Limits.ContextWindow
 
 	a, err := agent.New(agent.Config{
 		Name:         "codjent",
 		Description:  "A coding agent that inspects and edits the workspace.",
-		Instructions: s.instructionsFor(r.thread.Cwd),
+		Instructions: r.instructions,
 		Model:        model,
 		Tools:        tools,
 		Policy: agent.Hooks{
@@ -858,7 +871,7 @@ func (s *Service) persistInterrupted(r *run, transcript *transcriptSink, runErr 
 
 func (s *Service) persistResponse(r *run, resp *agent.Response) ([]string, error) {
 	offset := len(r.history) + 1
-	if s.instructionsFor(r.thread.Cwd) != "" {
+	if r.instructions != "" {
 		offset++
 	}
 	if len(resp.Messages) < offset {

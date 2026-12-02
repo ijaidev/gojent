@@ -42,8 +42,10 @@ func (s *Server) prompt(ctx context.Context, raw json.RawMessage) (any, *rpcErro
 	permissions := newRunPermissions()
 	terminals := newRunTerminals()
 	run, err := s.service.StartMessageWith(ctx, sess.id, app.StartMessageInput{
-		Content:     content,
-		Attachments: attachments,
+		Content:      content,
+		Attachments:  attachments,
+		Tools:        sess.mcpTools(),
+		Instructions: sess.mcpInstructions(),
 		Approval: func(ctx context.Context, req app.ToolApprovalRequest) (app.ToolApprovalDecision, error) {
 			return s.approveTool(ctx, sess, permissions, req)
 		},
@@ -459,6 +461,12 @@ func (s *runStreamState) toolResult(result app.ToolResultEvent) {
 		update["kind"] = record.kind
 		if len(record.locations) > 0 {
 			update["locations"] = record.locations
+		}
+		if record.mcp != nil {
+			// Keep the identity on every update: clients project an MCP call
+			// from the latest metadata they hold.
+			update["_meta"] = mcpToolMeta(record.mcp)
+			update["rawInput"] = mcpToolRawInput(record.mcp, record.arguments)
 		}
 	}
 	text := result.Output
