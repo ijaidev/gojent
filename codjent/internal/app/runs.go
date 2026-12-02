@@ -711,12 +711,17 @@ func (s *Service) execute(r *run) {
 	}
 	input = append(input, r.user.ToLLM())
 
+	effectiveReasoning := r.thread.ReasoningLevel
+	if effectiveReasoning != "" && !s.validReasoningLevelForModel(r.thread.Provider, r.thread.Model, effectiveReasoning) {
+		effectiveReasoning = ""
+	}
+
 	transcript := &transcriptSink{}
 	execution, err := a.StreamMessagesWith(r.ctx, input, agent.RunOptions{
 		Session:   &session.Session{ID: r.thread.ID},
 		Budget:    agent.Budget{MaxSteps: s.maxSteps},
 		Sink:      transcript,
-		Reasoning: reasoningConfig(r.thread.ReasoningLevel),
+		Reasoning: reasoningConfig(effectiveReasoning),
 	})
 	if err != nil {
 		s.failRun(r, fmt.Errorf("start run: %w", err))

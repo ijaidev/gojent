@@ -2019,6 +2019,78 @@ func TestThreadReasoningPassedToRun(t *testing.T) {
 	}
 }
 
+type mutableReasoningSource struct {
+	provider.ModelSource
+	mu     sync.RWMutex
+	levels []string
+}
+
+func (m *mutableReasoningSource) List() []provider.Info {
+	infos := m.ModelSource.List()
+	m.mu.RLock()
+	levels := append([]string(nil), m.levels...)
+	m.mu.RUnlock()
+	for i := range infos {
+		for j := range infos[i].Models {
+			infos[i].Models[j].ReasoningLevels = levels
+		}
+	}
+	return infos
+}
+
+func TestThreadReasoningFallsBackToDefaultWhenRemovedFromCatalog(t *testing.T) {
+	model := &scriptedModel{steps: []scriptedStep{{text: "ok"}}}
+	base := &fakeModels{
+		info: provider.Info{
+			ID:           "mock",
+			Name:         "Mock",
+			DefaultModel: "test-model",
+			Models:       []provider.ModelInfo{{ID: "test-model", Name: "Test Model"}},
+		},
+		model: model,
+	}
+	source := &mutableReasoningSource{
+		ModelSource: base,
+		levels:      []string{"low", "high"},
+	}
+	svc, err := New(Config{
+		Workspace: t.TempDir(),
+		Store:     newFakeStore(),
+		Models:    source,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close(context.Background()) })
+
+	ctx := context.Background()
+	thread, err := svc.CreateThread(ctx, CreateThreadInput{ReasoningLevel: llm.ReasoningLevelLow})
+	if err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+
+	// Simulate another process removing "low" from the model's supported reasoning levels.
+	source.mu.Lock()
+	source.levels = []string{"high"}
+	source.mu.Unlock()
+
+	run, err := svc.StartMessage(ctx, thread.ID, "hello")
+	if err != nil {
+		t.Fatalf("StartMessage: %v", err)
+	}
+	reader := subscribe(t, svc, run.ID)
+	reader.drain(t)
+	reader.cancel()
+
+	requests := model.snapshotRequests()
+	if len(requests) != 1 {
+		t.Fatalf("requests = %d, want 1", len(requests))
+	}
+	if requests[0].Reasoning != nil {
+		t.Fatalf("expected unsupported stored reasoning level to fall back to default (nil), got %+v", requests[0].Reasoning)
+	}
+}
+
 func TestForkThread(t *testing.T) {
 	svc, _, _, _ := newTestService(t, AccessFull,
 		scriptedStep{text: "source turn"},

@@ -753,12 +753,30 @@ func (c *Catalog) nextAvailableIDLocked(ctx context.Context, base string) (strin
 			used[cfg.ID] = struct{}{}
 		}
 	}
-	if _, exists := used[base]; !exists {
+	available := func(id string) (bool, error) {
+		if _, exists := used[id]; exists {
+			return false, nil
+		}
+		count, err := c.store.CountThreadsByProvider(ctx, id)
+		if err != nil {
+			return false, err
+		}
+		return count == 0, nil
+	}
+	ok, err := available(base)
+	if err != nil {
+		return "", err
+	}
+	if ok {
 		return base, nil
 	}
 	for n := 2; ; n++ {
 		candidate := fmt.Sprintf("%s-%d", base, n)
-		if _, exists := used[candidate]; !exists {
+		ok, err := available(candidate)
+		if err != nil {
+			return "", err
+		}
+		if ok {
 			return candidate, nil
 		}
 	}

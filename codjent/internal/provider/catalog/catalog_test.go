@@ -528,3 +528,42 @@ func TestCatalogCreateUsesReadableSlugIDsWithNumericSuffixOnConflict(t *testing.
 		t.Fatalf("renamed ID = %q, want stable %q", renamed.ID, firstID)
 	}
 }
+
+func TestCatalogCreateReservesProviderIDsReferencedByHistoricalThreads(t *testing.T) {
+	cat, store := newTestCatalog(t)
+	ctx := context.Background()
+
+	created, err := cat.Create(ctx, testProviderInput("Local"))
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if created.ID != "local" {
+		t.Fatalf("initial ID = %q, want local", created.ID)
+	}
+
+	now := time.Now().UTC()
+	if err := store.CreateThread(ctx, &app.Thread{
+		ID:         "th_hist",
+		Title:      "Historical",
+		Provider:   created.ID,
+		Model:      "llama3",
+		AccessMode: app.AccessAsk,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}); err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+
+	if err := cat.Delete(ctx, created.ID); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	// Re-creating "Local" must not hijack "local" while th_hist still references it.
+	recreated, err := cat.Create(ctx, testProviderInput("Local"))
+	if err != nil {
+		t.Fatalf("re-Create: %v", err)
+	}
+	if recreated.ID != "local-2" {
+		t.Fatalf("recreated ID = %q, want local-2 (reserved local for historical thread)", recreated.ID)
+	}
+}
