@@ -62,6 +62,7 @@ type run struct {
 	history      []*Message
 	user         *Message
 	approval     ToolApprovalFunc
+	observer     ProcessObserver
 	extraTools   []tool.Tool
 	instructions string
 
@@ -325,6 +326,7 @@ func (s *Service) StartMessageWith(ctx context.Context, threadID string, input S
 	user := userMessageWithParts(thread.ID, parts, nowUTC())
 	r := newRun(s.ctx, thread, history, user)
 	r.approval = input.Approval
+	r.observer = input.Observer
 	r.extraTools = append([]tool.Tool(nil), input.Tools...)
 	r.instructions = appendInstructions(s.instructionsFor(thread.Cwd), input.Instructions)
 	s.runs[r.id] = r
@@ -638,6 +640,7 @@ func (s *Service) execute(r *run) {
 		combined = append(combined, r.extraTools...)
 		tools = combined
 	}
+	tools = s.processes.wrap(tools, r.observer)
 	contextWindow := model.Info().Limits.ContextWindow
 
 	a, err := agent.New(agent.Config{

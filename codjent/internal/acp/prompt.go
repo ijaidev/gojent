@@ -51,6 +51,7 @@ func (s *Server) prompt(ctx context.Context, raw json.RawMessage) (any, *rpcErro
 	}
 
 	permissions := newRunPermissions(planMode)
+	terminals := newRunTerminals()
 	run, err := s.service.StartMessageWith(ctx, sess.id, app.StartMessageInput{
 		Content:      content,
 		Attachments:  attachments,
@@ -59,6 +60,7 @@ func (s *Server) prompt(ctx context.Context, raw json.RawMessage) (any, *rpcErro
 		Approval: func(ctx context.Context, req app.ToolApprovalRequest) (app.ToolApprovalDecision, error) {
 			return s.approveTool(ctx, sess, permissions, req)
 		},
+		Observer: terminals.observe,
 	})
 	if err != nil {
 		return nil, mapAppError(err, sess.id)
@@ -86,7 +88,7 @@ func (s *Server) prompt(ctx context.Context, raw json.RawMessage) (any, *rpcErro
 		},
 	})
 
-	go s.streamRun(ctx, sess, run.ID, permissions)
+	go s.streamRun(ctx, sess, run.ID, permissions, terminals)
 	return map[string]any{"messageId": messageID}, nil
 }
 
@@ -233,8 +235,23 @@ func (sess *session) runTools() []tool.Tool {
 	return tools
 }
 
-func (s *Server) streamRun(ctx context.Context, sess *session, runID string, permissions *runPermissions) {
+type runStreamState struct {
+	server        *Server
+	sess          *session
+	sessionID     string
+	runID         string
+	assistantID   string
+	thoughtID     string
+	contextWindow int
+	lastUsage     llm.Usage
+	permissions   *runPermissions
+	terminals     *runTerminals
+	liveTerminals map[string]*terminalStream
+}
+
+func (s *Server) streamRun(ctx context.Context, sess *session, runID string, permissions *runPermissions, terminals *runTerminals) {
 	defer sess.clearActive(runID)
+	defer terminals.close()
 
 	backlog, live, cancel, err := s.service.Subscribe(runID, 0)
 	if err != nil {
@@ -252,13 +269,17 @@ func (s *Server) streamRun(ctx context.Context, sess *session, runID string, per
 		thoughtID:     "thought-" + runID,
 		contextWindow: 0,
 		permissions:   permissions,
+		terminals:     terminals,
 	}
 	for _, event := range backlog {
-		if state.handle(event) {
+		if state.handleEvent(event) {
+			state.streamTerminalsAfterRun(ctx)
 			return
 		}
 	}
 	for {
+		// Run events take priority so a tool_call is sent before the terminal
+		// anchor and output that its process may already have produced.
 		select {
 		case <-ctx.Done():
 			return
@@ -267,23 +288,74 @@ func (s *Server) streamRun(ctx context.Context, sess *session, runID string, per
 				state.fail("run event stream closed")
 				return
 			}
-			if state.handle(event) {
+			if state.handleEvent(event) {
+				state.streamTerminalsAfterRun(ctx)
 				return
 			}
+			continue
+		default:
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case event, ok := <-live:
+			if !ok {
+				state.fail("run event stream closed")
+				return
+			}
+			if state.handleEvent(event) {
+				state.streamTerminalsAfterRun(ctx)
+				return
+			}
+		case <-terminals.wake:
+			state.emitTerminals(terminals.takeAnnounced())
 		}
 	}
 }
 
-type runStreamState struct {
-	server        *Server
-	sess          *session
-	sessionID     string
-	runID         string
-	assistantID   string
-	thoughtID     string
-	contextWindow int
-	lastUsage     llm.Usage
-	permissions   *runPermissions
+// streamTerminalsAfterRun keeps reporting started background or promoted
+// processes after the agent turn goes idle. It stops when every process exits,
+// the client connection closes, or the terminal tracker is closed.
+func (s *runStreamState) streamTerminalsAfterRun(ctx context.Context) {
+	s.terminals.finishRun()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.terminals.done:
+			s.emitTerminals(s.terminals.takeAll())
+			return
+		case <-s.terminals.wake:
+			s.emitTerminals(s.terminals.takeAnnounced())
+		}
+	}
+}
+
+// handleEvent flushes causally prior terminal events around one run event.
+func (s *runStreamState) handleEvent(event app.Event) bool {
+	if isTerminalRunEvent(event.Type) {
+		// Every process that already exited queued its exit event before this
+		// run event, so deliver those terminal updates before going idle.
+		s.emitTerminals(s.terminals.takeAll())
+	} else {
+		s.emitTerminals(s.terminals.takeAnnounced())
+	}
+	done := s.handle(event)
+	if done {
+		return true
+	}
+	s.emitTerminals(s.terminals.takeAnnounced())
+	return false
+}
+
+func isTerminalRunEvent(eventType string) bool {
+	switch eventType {
+	case app.EventRunCompleted, app.EventRunCanceled, app.EventRunFailed:
+		return true
+	default:
+		return false
+	}
 }
 
 // handle applies one app event. It reports whether the run reached its terminal
@@ -331,6 +403,7 @@ func (s *runStreamState) handle(event app.Event) bool {
 		}
 		s.toolCall(call, "pending")
 		s.toolCall(call, "in_progress")
+		s.terminals.announce(call.ID)
 	case app.EventToolResult:
 		result, ok := event.Data.(app.ToolResultEvent)
 		if !ok {
@@ -444,6 +517,9 @@ func (s *runStreamState) toolResult(result app.ToolResultEvent) {
 	content := make([]map[string]any, 0, 2)
 	if record != nil && result.Error == "" && !result.Skipped {
 		content = append(content, s.sess.completedDiff(record)...)
+	}
+	if terminal := s.terminalContent(result.ID); terminal != nil {
+		content = append(content, terminal)
 	}
 	if text != "" {
 		content = append(content, map[string]any{
