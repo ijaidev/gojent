@@ -64,8 +64,45 @@ type session struct {
 
 	mu          sync.Mutex
 	activeRun   string
+	idle        chan struct{}
 	idempotent  map[string]string
 	permissions map[string]string
+}
+
+// newSession builds the runtime state for one persisted thread. idle starts
+// closed because a session is idle until a prompt starts a run.
+func newSession(thread *app.Thread, mcpSession *sessionMCP) *session {
+	roots := sessionRoots(thread.Cwd, thread.AdditionalDirs)
+	idle := make(chan struct{})
+	close(idle)
+	return &session{
+		id:            thread.ID,
+		cwd:           thread.Cwd,
+		roots:         roots,
+		resolvedRoots: resolveSessionRoots(roots),
+		mcp:           mcpSession,
+		idle:          idle,
+		idempotent:    make(map[string]string),
+		permissions:   make(map[string]string),
+	}
+}
+
+// prepareSession attaches the per-session task tracker and the
+// capability-gated question tool to a runtime session.
+func (s *Server) prepareSession(sess *session) error {
+	tasks, err := newSessionTasks(s, sess)
+	if err != nil {
+		return err
+	}
+	sess.tasks = tasks
+	if s.formElicitation.Load() {
+		askUser, err := newAskUserTool(s, sess)
+		if err != nil {
+			return err
+		}
+		sess.askUser = askUser
+	}
+	return nil
 }
 
 // Option configures a Server.
@@ -180,6 +217,16 @@ func (s *Server) dispatch(ctx context.Context, request rpcRequest) (any, *rpcErr
 		return s.initialize(request.Params)
 	case "session/new":
 		return s.newSession(ctx, request.Params)
+	case "session/list":
+		return s.listSessions(ctx, request.Params)
+	case "session/resume":
+		return s.resumeSession(ctx, request.Params)
+	case "session/fork":
+		return s.forkSession(ctx, request.Params)
+	case "session/delete":
+		return s.deleteSession(ctx, request.Params)
+	case "session/close":
+		return s.closeSession(ctx, request.Params)
 	case "session/set_config_option":
 		return s.setConfigOption(request.Params)
 	case "session/prompt":
@@ -304,29 +351,7 @@ func (s *Server) newSession(ctx context.Context, raw json.RawMessage) (any, *rpc
 		return nil, mapAppError(err, "")
 	}
 
-	roots := sessionRoots(thread.Cwd, thread.AdditionalDirs)
-	sess := &session{
-		id:            thread.ID,
-		cwd:           thread.Cwd,
-		roots:         roots,
-		resolvedRoots: resolveSessionRoots(roots),
-		idempotent:    make(map[string]string),
-		permissions:   make(map[string]string),
-	}
-	sess.tasks, err = newSessionTasks(s, sess)
-	if err != nil {
-		s.discardNewSession(ctx, thread.ID)
-		return nil, internalError(err)
-	}
-	if s.formElicitation.Load() {
-		sess.askUser, err = newAskUserTool(s, sess)
-		if err != nil {
-			s.discardNewSession(ctx, thread.ID)
-			return nil, internalError(err)
-		}
-	}
-
-	mcpSession, statuses, mcpErr := connectSessionMCP(ctx, mcpConfigs, s.mcpElicitationHandler(sess))
+	mcpSession, statuses, mcpErr := connectSessionMCP(ctx, mcpConfigs, s.mcpElicitationHandler(thread.ID))
 	if mcpErr != nil {
 		_ = mcpSession.close()
 		s.discardNewSession(ctx, thread.ID)
@@ -335,12 +360,14 @@ func (s *Server) newSession(ctx context.Context, raw json.RawMessage) (any, *rpc
 		s.logger.Printf("session/new: mcp configuration: %v", mcpErr)
 		return nil, invalidParams("mcpServers: invalid configuration")
 	}
-	sess.mcp = mcpSession
-
-	s.mu.Lock()
-	s.sessions[thread.ID] = sess
-	s.mu.Unlock()
-	s.logMCPStatuses(statuses)
+	sess := newSession(thread, mcpSession)
+	if err := s.prepareSession(sess); err != nil {
+		_ = mcpSession.close()
+		s.discardNewSession(ctx, thread.ID)
+		return nil, internalError(err)
+	}
+	s.registerSession(sess)
+	s.logMCPStatuses("session/new", statuses)
 	if mcpSession != nil && mcpSession.toolsErr != nil {
 		s.logger.Printf("session/new: MCP tools unavailable: %v", mcpSession.toolsErr)
 	}
@@ -361,14 +388,14 @@ func (s *Server) discardNewSession(ctx context.Context, threadID string) {
 
 // logMCPStatuses reports failed servers without environment values, headers, or
 // endpoint credentials. Healthy servers stay quiet.
-func (s *Server) logMCPStatuses(statuses []mcp.ServerStatus) {
+func (s *Server) logMCPStatuses(label string, statuses []mcp.ServerStatus) {
 	for _, status := range statuses {
 		if status.Status == mcp.StatusConnected {
 			continue
 		}
-		s.logger.Printf("session/new: MCP server %q is %s", status.Name, status.Status)
+		s.logger.Printf("%s: MCP server %q is %s", label, status.Name, status.Status)
 		if status.Err != nil {
-			s.logger.Printf("session/new: MCP server %q: %v", status.Name, status.Err)
+			s.logger.Printf("%s: MCP server %q: %v", label, status.Name, status.Err)
 		}
 	}
 }
@@ -519,6 +546,9 @@ func (sess *session) active() string {
 func (sess *session) setActive(runID string) {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
+	if sess.activeRun == "" {
+		sess.idle = make(chan struct{})
+	}
 	sess.activeRun = runID
 }
 
@@ -527,6 +557,24 @@ func (sess *session) clearActive(runID string) {
 	defer sess.mu.Unlock()
 	if sess.activeRun == runID {
 		sess.activeRun = ""
+		close(sess.idle)
+	}
+}
+
+// waitIdle blocks until no run is active. It reports false when ctx ends first.
+func (sess *session) waitIdle(ctx context.Context) bool {
+	sess.mu.Lock()
+	idle := sess.idle
+	active := sess.activeRun != ""
+	sess.mu.Unlock()
+	if !active {
+		return true
+	}
+	select {
+	case <-idle:
+		return true
+	case <-ctx.Done():
+		return false
 	}
 }
 

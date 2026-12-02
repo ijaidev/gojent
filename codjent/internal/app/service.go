@@ -354,6 +354,13 @@ func (s *Service) UpdateThread(ctx context.Context, id string, input UpdateThrea
 		}
 		thread.Cwd = cwd
 	}
+	if input.AdditionalDirs != nil {
+		dirs, err := s.resolveAdditionalDirs(*input.AdditionalDirs, thread.Cwd)
+		if err != nil {
+			return nil, err
+		}
+		thread.AdditionalDirs = dirs
+	}
 	if input.ReasoningLevel != nil {
 		if !validReasoningLevel(*input.ReasoningLevel) {
 			return nil, fmt.Errorf("%w: reasoning level %q", ErrInvalidInput, *input.ReasoningLevel)
@@ -436,6 +443,50 @@ func (s *Service) DeleteThread(ctx context.Context, id string) error {
 		return ErrThreadBusy
 	}
 	return s.store.DeleteThread(ctx, id)
+}
+
+// ReleaseWorkspace closes and forgets the cached tool set for one root set
+// without touching persisted threads. It is a no-op while a run uses the same
+// roots, so closing one session cannot pull tools or managed processes out from
+// under another. A later run rebuilds the set on demand.
+func (s *Service) ReleaseWorkspace(ctx context.Context, workspace string, additionalDirs []string) error {
+	key := workspaceKey{
+		cwd:  filepath.Clean(workspace),
+		dirs: strings.Join(additionalDirs, "\x00"),
+	}
+
+	// Lock order matches toolsFor: workspaceMu, then mu.
+	s.workspaceMu.Lock()
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		s.workspaceMu.Unlock()
+		return ErrClosed
+	}
+	inUse := false
+	for _, r := range s.runs {
+		if r.terminal() {
+			continue
+		}
+		if r.thread.Cwd == key.cwd && strings.Join(r.thread.AdditionalDirs, "\x00") == key.dirs {
+			inUse = true
+			break
+		}
+	}
+	if inUse {
+		s.mu.Unlock()
+		s.workspaceMu.Unlock()
+		return nil
+	}
+	set := s.workspaces[key]
+	delete(s.workspaces, key)
+	s.mu.Unlock()
+	s.workspaceMu.Unlock()
+
+	if set == nil || set.execTools == nil {
+		return nil
+	}
+	return set.execTools.Close(ctx)
 }
 
 // Close cancels active runs, waits for them to stop, and closes the store.

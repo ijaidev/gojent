@@ -169,7 +169,7 @@ func questionOptions(index int, options []string) ([]string, error) {
 // mcpElicitationHandler bridges a session MCP client's input requests to ACP
 // form elicitation. URL requests and unsupported modes decline without
 // interrupting the turn.
-func (s *Server) mcpElicitationHandler(sess *session) mcp.ElicitationHandler {
+func (s *Server) mcpElicitationHandler(sessionID string) mcp.ElicitationHandler {
 	return func(ctx context.Context, request mcp.Elicitation) (mcp.ElicitationResponse, error) {
 		if request.Mode != mcp.ElicitationForm || !s.formElicitation.Load() {
 			return mcp.ElicitationResponse{Action: mcp.ElicitationDecline}, nil
@@ -183,7 +183,7 @@ func (s *Server) mcpElicitationHandler(sess *session) mcp.ElicitationHandler {
 			schema = map[string]any{"type": "object", "properties": map[string]any{}}
 		}
 		result, rpcErr := s.request(ctx, "elicitation/create", map[string]any{
-			"sessionId":       sess.id,
+			"sessionId":       sessionID,
 			"mode":            elicitationModeForm,
 			"message":         message,
 			"requestedSchema": schema,

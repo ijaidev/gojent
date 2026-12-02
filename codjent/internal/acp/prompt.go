@@ -66,7 +66,10 @@ func (s *Server) prompt(ctx context.Context, raw json.RawMessage) (any, *rpcErro
 		return nil, mapAppError(err, sess.id)
 	}
 
-	messageID := "user-" + run.ID
+	messageID := run.MessageID
+	if messageID == "" {
+		messageID = "user-" + run.ID
+	}
 	if key != "" {
 		sess.rememberIdempotent(key, messageID)
 	}
@@ -435,12 +438,14 @@ func (s *runStreamState) handle(event app.Event) bool {
 			completed = app.RunCompletedEvent{}
 		}
 		s.lastUsage = completed.Usage
-		s.sess.clearActive(s.runID)
+		// Announce idle before releasing waiters so a close that is waiting for
+		// this run observes the final state update already written.
 		s.server.notifyIdle(s.sessionID, stopReason(completed.FinishReason), "", &completed.Usage)
+		s.sess.clearActive(s.runID)
 		return true
 	case app.EventRunCanceled:
-		s.sess.clearActive(s.runID)
 		s.server.notifyIdle(s.sessionID, "cancelled", "", s.usagePointer()) //nolint:misspell // ACP defines the British spelling.
+		s.sess.clearActive(s.runID)
 		return true
 	case app.EventRunFailed:
 		failed, ok := event.Data.(app.RunFailedEvent)
@@ -448,8 +453,8 @@ func (s *runStreamState) handle(event app.Event) bool {
 		if ok && failed.Error != "" {
 			message = failed.Error
 		}
-		s.sess.clearActive(s.runID)
 		s.server.notifyIdle(s.sessionID, "error", message, s.usagePointer())
+		s.sess.clearActive(s.runID)
 		return true
 	}
 	return false
@@ -556,8 +561,8 @@ func (s *runStreamState) usage(event app.UsageEvent) {
 }
 
 func (s *runStreamState) fail(message string) {
-	s.sess.clearActive(s.runID)
 	s.server.notifyIdle(s.sessionID, "error", message, s.usagePointer())
+	s.sess.clearActive(s.runID)
 }
 
 func usageCounts(usage llm.Usage, contextWindow int) (used, size int) {
