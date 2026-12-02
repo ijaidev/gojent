@@ -119,7 +119,8 @@ func BuildCatalog(modelsDevJSON, openRouterJSON []byte, generatedAt time.Time) (
 
 	providers := make([]Preset, 0, len(presetDefinitions))
 	cloudModelCount := 0
-	for _, def := range presetDefinitions {
+	for index := range presetDefinitions {
+		def := &presetDefinitions[index]
 		preset := Preset{
 			ID:      def.id,
 			Name:    def.name,

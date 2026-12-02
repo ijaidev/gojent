@@ -322,7 +322,7 @@ func formatReasoningLevelOption(level string) configOptionValue {
 		return configOptionValue{Value: level, Name: "Max"}
 	default:
 		name := level
-		if len(name) > 0 && name[0] >= 'a' && name[0] <= 'z' {
+		if name != "" && name[0] >= 'a' && name[0] <= 'z' {
 			name = strings.ToUpper(name[:1]) + name[1:]
 		}
 		return configOptionValue{Value: level, Name: name}
