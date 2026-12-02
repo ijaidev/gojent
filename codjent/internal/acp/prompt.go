@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/ijaidev/gojent/codjent/internal/app"
 	"github.com/ijaidev/gojent/core/llm"
@@ -115,6 +116,13 @@ func (s *Server) prompt(ctx context.Context, raw json.RawMessage) (any, *rpcErro
 			"content":       params.Prompt,
 		},
 	})
+	if run.ThreadTitle != "" && run.ThreadTitle != thread.Thread.Title {
+		s.notifySessionUpdate(sess.id, map[string]any{
+			"sessionUpdate": "session_info_update",
+			"title":         run.ThreadTitle,
+			"updatedAt":     run.ThreadUpdatedAt.UTC().Format(time.RFC3339Nano),
+		})
+	}
 
 	go s.streamRun(ctx, sess, run.ID, permissions, terminals)
 	return map[string]any{"messageId": messageID}, nil

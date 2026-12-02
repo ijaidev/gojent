@@ -51,6 +51,9 @@ type Server struct {
 	// formElicitation records the client's advertised form elicitation mode
 	// from initialize. It gates ask_user and the MCP elicitation bridge.
 	formElicitation atomic.Bool
+	// sessionNotices records whether the client advertised session notices.
+	// Notices stay omitted for clients that do not advertise them.
+	sessionNotices atomic.Bool
 }
 
 type session struct {
@@ -210,7 +213,15 @@ func (s *Server) handle(ctx context.Context, line []byte) {
 		s.writeError(request.ID, rpcErr)
 		return
 	}
+	var after func()
+	if deferred, ok := result.(deferredResult); ok {
+		result = deferred.value
+		after = deferred.after
+	}
 	s.writeResult(request.ID, result)
+	if after != nil {
+		after()
+	}
 }
 
 func (s *Server) dispatch(ctx context.Context, request rpcRequest) (any, *rpcError) {
@@ -374,9 +385,23 @@ func (s *Server) newSession(ctx context.Context, raw json.RawMessage) (any, *rpc
 		s.logger.Printf("session/new: MCP tools unavailable: %v", mcpSession.toolsErr)
 	}
 
-	return map[string]any{
-		"sessionId":     thread.ID,
-		"configOptions": s.configOptions(thread),
+	// A client cannot associate session updates with a new session until it
+	// reads the response's sessionId, so defer both notifications until after
+	// the response frame is written.
+	commands := sess.availableCommands()
+	return deferredResult{
+		value: map[string]any{
+			"sessionId":         thread.ID,
+			"configOptions":     s.configOptions(thread),
+			"availableCommands": commands,
+		},
+		after: func() {
+			s.notifySessionUpdate(sess.id, map[string]any{
+				"sessionUpdate":     "available_commands_update",
+				"availableCommands": commands,
+			})
+			s.emitMCPNotices(sess.id, statuses)
+		},
 	}, nil
 }
 
@@ -385,6 +410,30 @@ func (s *Server) newSession(ctx context.Context, raw json.RawMessage) (any, *rpc
 func (s *Server) discardNewSession(ctx context.Context, threadID string) {
 	if err := s.service.DeleteThread(context.WithoutCancel(ctx), threadID); err != nil {
 		s.logger.Printf("session/new: discard thread %s: %v", threadID, err)
+	}
+}
+
+// emitMCPNotices reports failed optional MCP servers to clients that
+// advertised session notices. Notice text names the server and never includes
+// endpoints, environment values, or headers.
+func (s *Server) emitMCPNotices(sessionID string, statuses []mcp.ServerStatus) {
+	if !s.sessionNotices.Load() {
+		return
+	}
+	for _, status := range statuses {
+		if status.Status == mcp.StatusConnected {
+			continue
+		}
+		description := "Codjent continued without this server's tools."
+		if status.Status == mcp.StatusAuthRequired {
+			description = "Authentication is required. Codjent continued without this server's tools."
+		}
+		s.notifySessionUpdate(sessionID, map[string]any{
+			"sessionUpdate": "notice",
+			"severity":      "warning",
+			"title":         mcpUnavailableTitle(status.Name),
+			"description":   description,
+		})
 	}
 }
 
@@ -685,6 +734,22 @@ func (s *Server) notify(method string, params any) {
 		"method":  method,
 		"params":  params,
 	})
+}
+
+// notifySessionUpdate sends one ACP session/update notification.
+func (s *Server) notifySessionUpdate(sessionID string, update map[string]any) {
+	s.notify("session/update", map[string]any{
+		"sessionId": sessionID,
+		"update":    update,
+	})
+}
+
+// deferredResult lets a request handler run notifications after its response
+// frame. Handlers return it directly; handle unwraps value, writes the
+// response, then calls after.
+type deferredResult struct {
+	value any
+	after func()
 }
 
 // rpcResponse is a client response to a request this server sent.

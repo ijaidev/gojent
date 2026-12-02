@@ -287,6 +287,28 @@ func (h *harness) nextUpdate(kind string) map[string]any {
 	}
 }
 
+// notificationsExcept returns setup notifications whose sessionUpdate is not
+// in allowed, so a test can ignore expected session setup frames.
+func notificationsExcept(notifications []map[string]any, allowed ...string) []map[string]any {
+	allowedSet := make(map[string]struct{}, len(allowed))
+	for _, kind := range allowed {
+		allowedSet[kind] = struct{}{}
+	}
+	rest := make([]map[string]any, 0, len(notifications))
+	for _, message := range notifications {
+		if message["method"] == "session/update" {
+			params, _ := message["params"].(map[string]any)
+			update, _ := params["update"].(map[string]any)
+			kind, _ := update["sessionUpdate"].(string)
+			if _, ok := allowedSet[kind]; ok {
+				continue
+			}
+		}
+		rest = append(rest, message)
+	}
+	return rest
+}
+
 func resultOf(t *testing.T, response map[string]any) map[string]any {
 	t.Helper()
 	if rpcErr, ok := response["error"]; ok {
@@ -334,6 +356,9 @@ func createSession(t *testing.T, h *harness, id int, cwd string, additional []st
 		"additionalDirectories": additional,
 	})
 	result := resultOf(t, response)
+	// Setup notifications describe the new session; tests that need them call
+	// session/new directly.
+	h.pending = nil
 	sessionID, _ := result["sessionId"].(string)
 	if sessionID == "" {
 		t.Fatalf("session/new returned no sessionId: %v", result)

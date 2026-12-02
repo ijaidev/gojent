@@ -54,6 +54,11 @@ type RunInfo struct {
 	Usage           llm.Usage        `json:"usage"`
 	CreatedAt       time.Time        `json:"created_at"`
 	UpdatedAt       time.Time        `json:"updated_at"`
+	// ThreadTitle and ThreadUpdatedAt mirror the persisted thread when the run
+	// starts. They are transport-internal so ACP can announce an auto-generated
+	// title without a second store read, and are not part of the HTTP JSON.
+	ThreadTitle     string    `json:"-"`
+	ThreadUpdatedAt time.Time `json:"-"`
 }
 
 type run struct {
@@ -78,6 +83,10 @@ type run struct {
 	usage     llm.Usage
 	createdAt time.Time
 	updatedAt time.Time
+	// threadTitle and threadUpdatedAt are copied under mu so RunInfo never
+	// reads the shared thread pointer while StartMessageWith updates it.
+	threadTitle     string
+	threadUpdatedAt time.Time
 }
 
 type pendingApproval struct {
@@ -90,17 +99,19 @@ func newRun(ctx context.Context, thread *Thread, history []*Message, user *Messa
 	now := nowUTC()
 	id := newID("run")
 	return &run{
-		id:        id,
-		threadID:  thread.ID,
-		thread:    thread,
-		history:   history,
-		user:      user,
-		ctx:       cancelCtx,
-		cancel:    cancel,
-		bus:       newEventBus(id),
-		status:    RunStarting,
-		createdAt: now,
-		updatedAt: now,
+		id:              id,
+		threadID:        thread.ID,
+		thread:          thread,
+		history:         history,
+		user:            user,
+		ctx:             cancelCtx,
+		cancel:          cancel,
+		bus:             newEventBus(id),
+		status:          RunStarting,
+		createdAt:       now,
+		updatedAt:       now,
+		threadTitle:     thread.Title,
+		threadUpdatedAt: thread.UpdatedAt,
 	}
 }
 
@@ -109,12 +120,14 @@ func (r *run) info() *RunInfo {
 	defer r.mu.Unlock()
 
 	info := &RunInfo{
-		ID:        r.id,
-		ThreadID:  r.threadID,
-		Status:    r.status,
-		Usage:     r.usage,
-		CreatedAt: r.createdAt,
-		UpdatedAt: r.updatedAt,
+		ID:              r.id,
+		ThreadID:        r.threadID,
+		Status:          r.status,
+		Usage:           r.usage,
+		CreatedAt:       r.createdAt,
+		UpdatedAt:       r.updatedAt,
+		ThreadTitle:     r.threadTitle,
+		ThreadUpdatedAt: r.threadUpdatedAt,
 	}
 	if r.err != nil {
 		info.Error = r.err.Error()
@@ -344,11 +357,22 @@ func (s *Service) StartMessageWith(ctx context.Context, threadID string, input S
 	}
 
 	if thread.Title == defaultThreadTitle {
-		thread.Title = truncateTitle(messageTitle(content, images))
-		thread.UpdatedAt = nowUTC()
+		title := truncateTitle(messageTitle(content, images))
+		updatedAt := nowUTC()
+		r.mu.Lock()
+		thread.Title = title
+		thread.UpdatedAt = updatedAt
+		r.mu.Unlock()
 		if err := s.store.UpdateThread(ctx, thread); err != nil {
 			// A title is cosmetic; the run should still proceed.
+			r.mu.Lock()
 			thread.Title = defaultThreadTitle
+			r.mu.Unlock()
+		} else {
+			r.mu.Lock()
+			r.threadTitle = title
+			r.threadUpdatedAt = updatedAt
+			r.mu.Unlock()
 		}
 	}
 

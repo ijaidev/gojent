@@ -216,29 +216,35 @@ func (s *Server) mcpElicitationHandler(sessionID string) mcp.ElicitationHandler 
 	}
 }
 
-// setClientCapabilities records the elicitation mode the ACP client
-// advertised. ACP requires the form field to be explicitly present and
+// setClientCapabilities records the capabilities that gate optional ACP
+// features. ACP requires capability objects to be explicitly present and
 // non-null.
 func (s *Server) setClientCapabilities(raw json.RawMessage) {
 	var capabilities struct {
 		Elicitation struct {
 			Form json.RawMessage `json:"form"`
 		} `json:"elicitation"`
+		Session struct {
+			Notices json.RawMessage `json:"notices"`
+		} `json:"session"`
 	}
 	if len(raw) == 0 || string(raw) == "null" {
 		s.formElicitation.Store(false)
+		s.sessionNotices.Store(false)
 		return
 	}
 	if err := json.Unmarshal(raw, &capabilities); err != nil {
 		s.formElicitation.Store(false)
+		s.sessionNotices.Store(false)
 		return
 	}
-	s.formElicitation.Store(formElicitationEnabled(capabilities.Elicitation.Form))
+	s.formElicitation.Store(capabilityObjectEnabled(capabilities.Elicitation.Form))
+	s.sessionNotices.Store(capabilityObjectEnabled(capabilities.Session.Notices))
 }
 
-// formElicitationEnabled accepts only an explicit capability object or true.
+// capabilityObjectEnabled accepts only an explicit capability object or true.
 // False, null, missing, and malformed values stay disabled.
-func formElicitationEnabled(raw json.RawMessage) bool {
+func capabilityObjectEnabled(raw json.RawMessage) bool {
 	if len(raw) == 0 {
 		return false
 	}
