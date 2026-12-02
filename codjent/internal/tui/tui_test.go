@@ -160,7 +160,8 @@ func TestOfflineLaunchPresetsAndOpenRouterFlowWithMaskedSecret(t *testing.T) {
 	pressRunes(model, "{{session.id}}")
 	pressSpecial(model, tea.KeyEnter)
 	pressKey(model, tea.KeyMsg{Type: tea.KeySpace}) // toggle dynamic = true
-	pressSpecial(model, tea.KeyEnter)
+	pressSpecial(model, tea.KeyEnter)               // -> Secret field
+	pressSpecial(model, tea.KeyEnter)               // confirm add
 	pressSpecial(model, tea.KeyEsc)
 
 	// Save provider.
@@ -361,5 +362,145 @@ func TestInUseProviderBlocksDeleteAndDisable(t *testing.T) {
 	pressRunes(model, "y")
 	if len(model.Configs()) != 1 || model.Configs()[0].ID != inUseCfg.ID {
 		t.Fatalf("remaining configs = %+v, want only pinned provider", model.Configs())
+	}
+
+	// Verify atomic SQLite enforcement even when the TUI's cached inUse map is stale.
+	if _, err := cat.SetDisabled(context.Background(), inUseCfg.ID, true); !errors.Is(err, provider.ErrConfigInUse) {
+		t.Fatalf("SetDisabled on referenced provider = %v, want ErrConfigInUse", err)
+	}
+}
+
+func TestSensitiveHeaderMaskedInInputAndList(t *testing.T) {
+	model, _, _ := newTestModel(t, nil, nil)
+	pressRunes(model, "c")
+	for range 5 {
+		pressSpecial(model, tea.KeyTab)
+	}
+	pressSpecial(model, tea.KeyEnter) // open Headers editor
+
+	headerSecret := "Bearer sk-header-secret-999"
+	pressRunes(model, "a")
+	pressRunes(model, "Authorization")
+	pressSpecial(model, tea.KeyEnter)
+	pressRunes(model, headerSecret)
+	if strings.Contains(model.View(), headerSecret) {
+		t.Fatal("sensitive header value leaked while typing")
+	}
+	pressSpecial(model, tea.KeyEnter) // -> Dynamic
+	pressSpecial(model, tea.KeyEnter) // -> Secret
+	pressSpecial(model, tea.KeyEnter) // add header
+	if strings.Contains(model.View(), headerSecret) {
+		t.Fatal("sensitive header value leaked in headers list")
+	}
+	if !strings.Contains(model.View(), "••••••••") {
+		t.Fatalf("expected masked dots in headers list:\n%s", model.View())
+	}
+}
+
+func TestStaleDiscoveryResultDiscardedAfterDraftSwitch(t *testing.T) {
+	discover := func(_ context.Context, _ presets.DiscoveryRequest) ([]provider.ModelInfo, error) {
+		return []provider.ModelInfo{{ID: "provider-a-model", Name: "Provider A Model"}}, nil
+	}
+	model, _, _ := newTestModel(t, nil, discover)
+
+	// Start discovery on draft A.
+	pressRunes(model, "c")
+	pressRunes(model, "Provider A")
+	cmd := pressSpecial(model, tea.KeyCtrlF)
+
+	// Leave picker, cancel draft A, and open draft B before discovery completes.
+	pressSpecial(model, tea.KeyEsc)
+	pressSpecial(model, tea.KeyEsc)
+	pressRunes(model, "c")
+	pressRunes(model, "Provider B")
+
+	// Late completion from draft A must not pollute draft B.
+	runCmd(model, cmd)
+	if len(model.form.models) != 0 {
+		t.Fatalf("stale discovery polluted draft B: %+v", model.form.models)
+	}
+}
+
+func TestLongBaseURLPreservedOnEdit(t *testing.T) {
+	model, cat, _ := newTestModel(t, nil, nil)
+	longURL := "https://gateway.example.com/" + strings.Repeat("segment/", 36) + "v1"
+	if len(longURL) <= 256 {
+		t.Fatalf("test URL too short: %d", len(longURL))
+	}
+	created, err := cat.Create(context.Background(), provider.ConfigInput{
+		Name:    "Long Gateway",
+		Format:  provider.FormatOpenAICompletion,
+		BaseURL: longURL,
+		Models:  []provider.ModelInfo{{ID: "m1", Name: "m1"}},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	model.reloadConfigs()
+
+	// Reopen, edit name only, save -> full URL must be preserved.
+	pressSpecial(model, tea.KeyEnter)
+	pressRunes(model, " v2")
+	pressSpecial(model, tea.KeyCtrlS)
+	if model.mode != viewDashboard {
+		t.Fatalf("save failed: %q", model.notice.text)
+	}
+	if got := model.Configs()[0].BaseURL; got != longURL {
+		t.Fatalf("BaseURL truncated: len=%d want len=%d (id=%s)", len(got), len(longURL), created.ID)
+	}
+}
+
+type reloadFailCatalog struct {
+	Catalog
+	createCalls   int
+	failNextLoad  bool
+	committedItem provider.Config
+}
+
+func (r *reloadFailCatalog) Create(ctx context.Context, input provider.ConfigInput) (provider.Config, error) {
+	r.createCalls++
+	saved, err := r.Catalog.Create(ctx, input)
+	if err != nil {
+		return saved, err
+	}
+	if r.failNextLoad {
+		r.failNextLoad = false
+		r.committedItem = saved
+		return saved, errors.New("transient reload failure")
+	}
+	return saved, nil
+}
+
+func TestCommittedCreateWithReloadFailureDoesNotDuplicateOnRetry(t *testing.T) {
+	_, realCat, _ := newTestModel(t, nil, nil)
+	wrapped := &reloadFailCatalog{Catalog: realCat, failNextLoad: true}
+	model, err := NewModel(context.Background(), Options{
+		Catalog: wrapped,
+		Presets: presets.NewManager(filepath.Join(t.TempDir(), "preset-catalog.json")),
+	})
+	if err != nil {
+		t.Fatalf("NewModel: %v", err)
+	}
+
+	pressRunes(model, "a")
+	pressRunes(model, "openai")
+	pressSpecial(model, tea.KeyEnter)
+	pressRunes(model, "sk-retry-test")
+	pressSpecial(model, tea.KeyCtrlS)
+
+	if model.mode != viewProviderForm || !model.form.pendingReload {
+		t.Fatalf("expected pendingReload after reload failure: mode=%v pending=%v notice=%q", model.mode, model.form.pendingReload, model.notice.text)
+	}
+
+	// Retrying Ctrl+S must reload instead of calling Create a second time.
+	pressSpecial(model, tea.KeyCtrlS)
+	if model.mode != viewDashboard {
+		t.Fatalf("retry failed: mode=%v notice=%q", model.mode, model.notice.text)
+	}
+	if wrapped.createCalls != 1 {
+		t.Fatalf("Create called %d times, want 1", wrapped.createCalls)
+	}
+	if len(realCat.Configs()) != 1 {
+		t.Fatalf("persisted provider count = %d, want 1", len(realCat.Configs()))
 	}
 }

@@ -24,10 +24,11 @@ const (
 )
 
 type formState struct {
-	editingID   string
-	apiKeySet   bool
-	clearAPIKey bool
-	disabled    bool
+	editingID     string
+	pendingReload bool
+	apiKeySet     bool
+	clearAPIKey   bool
+	disabled      bool
 
 	preset    *presets.Preset
 	focus     formField
@@ -37,9 +38,10 @@ type formState struct {
 	baseURLInput textinput.Model
 	apiKeyInput  textinput.Model
 
-	models       []provider.ModelInfo
-	defaultModel string
-	headers      []provider.Header
+	models        []provider.ModelInfo
+	defaultModel  string
+	headers       []provider.Header
+	maskedHeaders map[string]bool
 }
 
 func newFormInputs() (nameInput, baseURLInput, apiKeyInput textinput.Model) {
@@ -50,14 +52,14 @@ func newFormInputs() (nameInput, baseURLInput, apiKeyInput textinput.Model) {
 
 	baseURLInput = textinput.New()
 	baseURLInput.Placeholder = "https://api.openai.com/v1"
-	baseURLInput.CharLimit = 256
+	baseURLInput.CharLimit = 0
 	baseURLInput.Width = 52
 
 	apiKeyInput = textinput.New()
 	apiKeyInput.Placeholder = "paste API key (write-only, masked)"
 	apiKeyInput.EchoMode = textinput.EchoPassword
 	apiKeyInput.EchoCharacter = '•'
-	apiKeyInput.CharLimit = 512
+	apiKeyInput.CharLimit = 0
 	apiKeyInput.Width = 52
 	return nameInput, baseURLInput, apiKeyInput
 }
@@ -88,16 +90,18 @@ func (m *Model) openNewPresetForm(preset presets.Preset) {
 		defaultModel = defaults[0].ID
 	}
 
+	m.invalidateDiscovery()
 	m.form = formState{
-		preset:       &cloned,
-		focus:        fieldAPIKey,
-		formatIdx:    formatIndex(cloned.Format),
-		nameInput:    nameIn,
-		baseURLInput: baseIn,
-		apiKeyInput:  keyIn,
-		models:       defaults,
-		defaultModel: defaultModel,
-		headers:      []provider.Header{},
+		preset:        &cloned,
+		focus:         fieldAPIKey,
+		formatIdx:     formatIndex(cloned.Format),
+		nameInput:     nameIn,
+		baseURLInput:  baseIn,
+		apiKeyInput:   keyIn,
+		models:        defaults,
+		defaultModel:  defaultModel,
+		headers:       []provider.Header{},
+		maskedHeaders: make(map[string]bool),
 	}
 	if cloned.Local {
 		m.form.focus = fieldModels
@@ -109,14 +113,16 @@ func (m *Model) openNewPresetForm(preset presets.Preset) {
 
 func (m *Model) openNewCustomForm() {
 	nameIn, baseIn, keyIn := newFormInputs()
+	m.invalidateDiscovery()
 	m.form = formState{
-		focus:        fieldName,
-		formatIdx:    formatIndex(provider.FormatOpenAICompletion),
-		nameInput:    nameIn,
-		baseURLInput: baseIn,
-		apiKeyInput:  keyIn,
-		models:       []provider.ModelInfo{},
-		headers:      []provider.Header{},
+		focus:         fieldName,
+		formatIdx:     formatIndex(provider.FormatOpenAICompletion),
+		nameInput:     nameIn,
+		baseURLInput:  baseIn,
+		apiKeyInput:   keyIn,
+		models:        []provider.ModelInfo{},
+		headers:       []provider.Header{},
+		maskedHeaders: make(map[string]bool),
 	}
 	m.syncFormFocus()
 	m.mode = viewProviderForm
@@ -136,19 +142,21 @@ func (m *Model) openEditForm(cfg provider.Config) {
 		matched = &p
 	}
 
+	m.invalidateDiscovery()
 	m.form = formState{
-		editingID:    cfg.ID,
-		apiKeySet:    cfg.APIKeySet,
-		disabled:     cfg.Disabled,
-		preset:       matched,
-		focus:        fieldName,
-		formatIdx:    formatIndex(cfg.Format),
-		nameInput:    nameIn,
-		baseURLInput: baseIn,
-		apiKeyInput:  keyIn,
-		models:       slices.Clone(cfg.Models),
-		defaultModel: cfg.DefaultModel,
-		headers:      slices.Clone(cfg.Headers),
+		editingID:     cfg.ID,
+		apiKeySet:     cfg.APIKeySet,
+		disabled:      cfg.Disabled,
+		preset:        matched,
+		focus:         fieldName,
+		formatIdx:     formatIndex(cfg.Format),
+		nameInput:     nameIn,
+		baseURLInput:  baseIn,
+		apiKeyInput:   keyIn,
+		models:        slices.Clone(cfg.Models),
+		defaultModel:  cfg.DefaultModel,
+		headers:       slices.Clone(cfg.Headers),
+		maskedHeaders: make(map[string]bool),
 	}
 	m.syncFormFocus()
 	m.mode = viewProviderForm
@@ -180,6 +188,7 @@ func (m *Model) currentFormat() provider.Format {
 func (m *Model) updateProviderForm(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc":
+		m.invalidateDiscovery()
 		m.mode = viewDashboard
 		m.clearNotice()
 		return m, nil
@@ -196,12 +205,14 @@ func (m *Model) updateProviderForm(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+k":
 		if m.form.apiKeySet {
 			m.form.clearAPIKey = !m.form.clearAPIKey
+			m.form.pendingReload = false
 			if m.form.clearAPIKey {
 				m.form.apiKeyInput.SetValue("")
 			}
 			return m, nil
 		}
 	case "ctrl+f":
+		m.form.pendingReload = false
 		m.openModelPicker()
 		cmd := m.triggerModelDiscovery()
 		return m, cmd
@@ -214,16 +225,22 @@ func (m *Model) updateProviderForm(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.syncFormFocus()
 			return m, nil
 		}
+		prev := m.form.nameInput.Value()
 		var cmd tea.Cmd
 		m.form.nameInput, cmd = m.form.nameInput.Update(msg)
+		if m.form.nameInput.Value() != prev {
+			m.form.pendingReload = false
+		}
 		return m, cmd
 	case fieldFormat:
 		formats := provider.Formats()
 		switch msg.String() {
 		case "left", "h":
 			m.form.formatIdx = (m.form.formatIdx - 1 + len(formats)) % len(formats)
+			m.form.pendingReload = false
 		case "right", "l", " ":
 			m.form.formatIdx = (m.form.formatIdx + 1) % len(formats)
+			m.form.pendingReload = false
 		case "enter":
 			m.form.focus = fieldBaseURL
 			m.syncFormFocus()
@@ -235,8 +252,12 @@ func (m *Model) updateProviderForm(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.syncFormFocus()
 			return m, nil
 		}
+		prev := m.form.baseURLInput.Value()
 		var cmd tea.Cmd
 		m.form.baseURLInput, cmd = m.form.baseURLInput.Update(msg)
+		if m.form.baseURLInput.Value() != prev {
+			m.form.pendingReload = false
+		}
 		return m, cmd
 	case fieldAPIKey:
 		if msg.String() == "enter" {
@@ -244,19 +265,25 @@ func (m *Model) updateProviderForm(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.syncFormFocus()
 			return m, nil
 		}
+		prev := m.form.apiKeyInput.Value()
 		var cmd tea.Cmd
 		m.form.apiKeyInput, cmd = m.form.apiKeyInput.Update(msg)
+		if m.form.apiKeyInput.Value() != prev {
+			m.form.pendingReload = false
+		}
 		if strings.TrimSpace(m.form.apiKeyInput.Value()) != "" {
 			m.form.clearAPIKey = false
 		}
 		return m, cmd
 	case fieldModels:
 		if msg.String() == "enter" || msg.String() == " " {
+			m.form.pendingReload = false
 			m.openModelPicker()
 			return m, nil
 		}
 	case fieldHeaders:
 		if msg.String() == "enter" || msg.String() == " " {
+			m.form.pendingReload = false
 			m.openHeadersEditor()
 			return m, nil
 		}
@@ -265,6 +292,25 @@ func (m *Model) updateProviderForm(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) saveProviderForm() (tea.Model, tea.Cmd) {
+	if m.form.pendingReload && m.form.editingID != "" {
+		if err := m.catalog.Reload(m.ctx); err != nil {
+			m.setNotice(noticeErr, fmt.Sprintf("Provider saved, but catalog reload failed (press Ctrl+S to retry): %v", err))
+			return m, nil
+		}
+		savedID := m.form.editingID
+		m.form.pendingReload = false
+		m.reloadConfigs()
+		for index := range m.configs {
+			if m.configs[index].ID == savedID {
+				m.cursor = index
+				break
+			}
+		}
+		m.mode = viewDashboard
+		m.setNotice(noticeOK, fmt.Sprintf("Saved provider %q.", strings.TrimSpace(m.form.nameInput.Value())))
+		return m, nil
+	}
+
 	apiKey := strings.TrimSpace(m.form.apiKeyInput.Value())
 	clearKey := m.form.clearAPIKey && apiKey == ""
 	input := provider.ConfigInput{
@@ -278,16 +324,28 @@ func (m *Model) saveProviderForm() (tea.Model, tea.Cmd) {
 		ClearAPIKey:  clearKey,
 	}
 
+	creating := m.form.editingID == ""
 	var (
 		saved provider.Config
 		err   error
 	)
-	if m.form.editingID == "" {
+	if creating {
 		saved, err = m.catalog.Create(m.ctx, input)
 	} else {
 		saved, err = m.catalog.Update(m.ctx, m.form.editingID, input)
 	}
 	if err != nil {
+		if creating && saved.ID != "" {
+			// Persistence committed before snapshot reload failed: retain the
+			// committed ID so retrying reloads instead of creating a duplicate.
+			m.form.editingID = saved.ID
+			m.form.apiKeySet = saved.APIKeySet
+			m.form.clearAPIKey = false
+			m.form.apiKeyInput.SetValue("")
+			m.form.pendingReload = true
+			m.setNotice(noticeErr, fmt.Sprintf("Provider saved, but catalog reload failed (press Ctrl+S to retry): %v", err))
+			return m, nil
+		}
 		m.setNotice(noticeErr, fmt.Sprintf("Cannot save provider: %v", err))
 		return m, nil
 	}
@@ -300,7 +358,7 @@ func (m *Model) saveProviderForm() (tea.Model, tea.Cmd) {
 		}
 	}
 	m.mode = viewDashboard
-	if m.form.editingID == "" {
+	if creating {
 		m.setNotice(noticeOK, fmt.Sprintf("Created provider %q with %d model(s).", saved.Name, len(saved.Models)))
 	} else {
 		m.setNotice(noticeOK, fmt.Sprintf("Updated provider %q (%d model(s)).", saved.Name, len(saved.Models)))

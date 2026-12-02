@@ -113,6 +113,9 @@ func (m *Manager) Refresh(ctx context.Context) (Catalog, error) {
 	if err != nil {
 		return Catalog{}, err
 	}
+	if baseline, _, loadErr := m.Load(); loadErr == nil {
+		catalog = mergeMissingPresets(catalog, baseline)
+	}
 	if err := validateCatalog(catalog); err != nil {
 		return Catalog{}, err
 	}
@@ -123,6 +126,23 @@ func (m *Manager) Refresh(ctx context.Context) (Catalog, error) {
 		}
 	}
 	return catalog, nil
+}
+
+// mergeMissingPresets preserves models and defaults from baseline for any
+// non-local preset that an incomplete upstream refresh could not populate.
+func mergeMissingPresets(rebuilt, baseline Catalog) Catalog {
+	out := rebuilt.Clone()
+	for index := range out.Providers {
+		p := &out.Providers[index]
+		if p.Local || len(p.Models) > 0 {
+			continue
+		}
+		if prev, ok := baseline.Find(p.ID); ok && len(prev.Models) > 0 {
+			p.Models = prev.Models
+			p.DefaultModel = prev.DefaultModel
+		}
+	}
+	return out
 }
 
 func fetchJSON(ctx context.Context, client *http.Client, targetURL string, limit int64) ([]byte, error) {

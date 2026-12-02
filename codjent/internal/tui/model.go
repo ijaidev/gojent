@@ -44,8 +44,9 @@ type catalogRefreshMsg struct {
 }
 
 type discoverModelsMsg struct {
-	models []provider.ModelInfo
-	err    error
+	requestID uint64
+	models    []provider.ModelInfo
+	err       error
 }
 
 // Model is the Bubble Tea state machine for Codjent's provider manager.
@@ -86,7 +87,8 @@ type Model struct {
 	form formState
 
 	// Searchable model multi-select state.
-	modelPicker modelPickerState
+	discoverySeq uint64
+	modelPicker  modelPickerState
 
 	// Custom headers editor state.
 	headers headerEditorState
@@ -176,7 +178,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.setNotice(noticeOK, fmt.Sprintf("Catalog refreshed: %d presets, %d models cached.", len(m.presetCatalog.Providers), total))
 		return m, nil
 	case discoverModelsMsg:
+		if m.mode != viewModelPicker || typed.requestID == 0 || typed.requestID != m.modelPicker.activeDiscoveryID {
+			return m, nil
+		}
 		m.modelPicker.discovering = false
+		m.modelPicker.activeDiscoveryID = 0
 		if typed.err != nil {
 			m.setNotice(noticeErr, fmt.Sprintf("Live discovery failed: %v — press Ctrl+A to add model IDs manually.", typed.err))
 			return m, nil

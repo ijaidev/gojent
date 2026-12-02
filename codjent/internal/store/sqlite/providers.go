@@ -122,6 +122,17 @@ func (s *Store) UpdateProviderConfig(ctx context.Context, config *provider.Confi
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if config.Disabled {
+		var count int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM threads WHERE provider = ?`, config.ID).Scan(&count); err != nil {
+			return fmt.Errorf("sqlite: count provider threads: %w", err)
+		}
+		if count > 0 {
+			return fmt.Errorf("%w: %d thread(s) still use it", provider.ErrConfigInUse, count)
+		}
+	}
+
 	result, err := tx.ExecContext(ctx, `
 		UPDATE providers
 		SET name = ?, format = ?, base_url = ?, default_model = ?, api_key = ?, disabled = ?, updated_at = ?

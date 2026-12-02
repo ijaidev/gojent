@@ -140,7 +140,10 @@ func (c *Catalog) Configs() []provider.Config {
 	return configs
 }
 
-// Create validates and persists a new provider configuration.
+// Create validates and persists a new provider configuration. If persistence
+// commits but reloading the in-memory snapshot fails, the committed public
+// configuration (including its ID) is returned alongside the reload error so
+// callers can retry Reload without inserting a duplicate row.
 func (c *Catalog) Create(ctx context.Context, input provider.ConfigInput) (provider.Config, error) {
 	if err := input.Normalize(); err != nil {
 		return provider.Config{}, err
@@ -167,7 +170,7 @@ func (c *Catalog) Create(ctx context.Context, input provider.ConfigInput) (provi
 		return provider.Config{}, err
 	}
 	if err := c.reloadLocked(ctx); err != nil {
-		return provider.Config{}, err
+		return config.Public(), err
 	}
 	return config.Public(), nil
 }

@@ -392,3 +392,100 @@ func TestDiscoverModelsOpenAIAnthropicGoogleAndErrors(t *testing.T) {
 		t.Fatalf("error leaked secret: %v", err)
 	}
 }
+
+func TestRefreshPreservesMissingCloudPresetsFromBaseline(t *testing.T) {
+	// sampleModelsDevJSON has openai, anthropic, google — but omits groq, deepseek, xai, mistral.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/models.dev":
+			_, _ = w.Write([]byte(sampleModelsDevJSON))
+		case "/openrouter":
+			_, _ = w.Write([]byte(sampleOpenRouterJSON))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cachePath := filepath.Join(t.TempDir(), "preset-catalog.json")
+	mgr := &Manager{
+		CachePath:     cachePath,
+		ModelsDevURL:  srv.URL + "/models.dev",
+		OpenRouterURL: srv.URL + "/openrouter",
+		HTTPClient:    srv.Client(),
+		Timeout:       2 * time.Second,
+	}
+
+	refreshed, err := mgr.Refresh(context.Background())
+	if err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	groq, ok := refreshed.Find("groq")
+	if !ok {
+		t.Fatal("missing groq preset after partial refresh")
+	}
+	if len(groq.Models) == 0 || groq.DefaultModel == "" {
+		t.Fatalf("groq lost baseline models after partial refresh: %+v", groq)
+	}
+	ollama, ok := refreshed.Find("ollama")
+	if !ok || !ollama.Local || len(ollama.Models) != 0 {
+		t.Fatalf("local preset ollama unexpected: %+v", ollama)
+	}
+}
+
+func TestDiscoverModelsSecurityAndEmbeddingOnlyRejection(t *testing.T) {
+	// Remote plaintext HTTP with credentials must be rejected before any request.
+	if _, err := DiscoverModels(context.Background(), DiscoveryRequest{
+		Format:  provider.FormatOpenAICompletion,
+		BaseURL: "http://api.example.invalid/v1",
+		APIKey:  "sk-plaintext-test",
+	}); err == nil {
+		t.Fatal("expected error for credentialed non-loopback HTTP endpoint")
+	}
+	if _, err := DiscoverModels(context.Background(), DiscoveryRequest{
+		Format:  provider.FormatOpenAICompletion,
+		BaseURL: "http://api.example.invalid/v1",
+		Headers: []provider.Header{{Name: "Authorization", Value: "Bearer secret"}},
+	}); err == nil {
+		t.Fatal("expected error for sensitive static header over non-loopback HTTP")
+	}
+
+	// Cross-origin redirect from credentialed HTTPS endpoint must be blocked.
+	targetHit := false
+	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHit = true
+		_, _ = w.Write([]byte(`{"data":[{"id":"claude-sonnet-4-5"}]}`))
+	}))
+	defer target.Close()
+
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/v1/models", http.StatusFound)
+	}))
+	defer origin.Close()
+
+	if _, err := DiscoverModels(context.Background(), DiscoveryRequest{
+		Format:     provider.FormatAnthropic,
+		BaseURL:    origin.URL,
+		APIKey:     "ant-secret-key",
+		HTTPClient: origin.Client(),
+	}); err == nil {
+		t.Fatal("expected error for cross-origin redirect on credentialed discovery")
+	}
+	if targetHit {
+		t.Fatal("cross-origin redirect target received credentialed request")
+	}
+
+	// Embedding-only OpenAI-compatible endpoint must return error instead of restoring rejected models.
+	embedOnly := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[{"id":"nomic-embed-text"}]}`))
+	}))
+	defer embedOnly.Close()
+
+	if _, err := DiscoverModels(context.Background(), DiscoveryRequest{
+		Format:     provider.FormatOpenAICompletion,
+		BaseURL:    embedOnly.URL + "/v1",
+		HTTPClient: embedOnly.Client(),
+	}); err == nil {
+		t.Fatal("expected no-selectable-models error for embedding-only endpoint")
+	}
+}

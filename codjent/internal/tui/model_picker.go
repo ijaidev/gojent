@@ -22,15 +22,22 @@ type modelOption struct {
 }
 
 type modelPickerState struct {
-	search       textinput.Model
-	customInput  textinput.Model
-	addingCustom bool
-	discovering  bool
+	search            textinput.Model
+	customInput       textinput.Model
+	addingCustom      bool
+	discovering       bool
+	activeDiscoveryID uint64
 
 	options  []modelOption
 	selected map[string]bool
 	cursor   int
 	offset   int
+}
+
+func (m *Model) invalidateDiscovery() {
+	m.discoverySeq++
+	m.modelPicker.activeDiscoveryID = 0
+	m.modelPicker.discovering = false
 }
 
 func (m *Model) openModelPicker() {
@@ -171,6 +178,9 @@ func (m *Model) syncModelPickerToForm() {
 }
 
 func (m *Model) triggerModelDiscovery() tea.Cmd {
+	m.discoverySeq++
+	reqID := m.discoverySeq
+	m.modelPicker.activeDiscoveryID = reqID
 	m.modelPicker.discovering = true
 	m.setNotice(noticeInfo, "Querying endpoint for available models...")
 
@@ -186,7 +196,7 @@ func (m *Model) triggerModelDiscovery() tea.Cmd {
 		m.spinner.Tick,
 		func() tea.Msg {
 			models, err := discover(ctx, req)
-			return discoverModelsMsg{models: models, err: err}
+			return discoverModelsMsg{requestID: reqID, models: models, err: err}
 		},
 	)
 }
@@ -234,6 +244,7 @@ func (m *Model) updateModelPicker(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	switch msg.String() {
 	case "esc", "ctrl+d":
+		m.invalidateDiscovery()
 		m.syncModelPickerToForm()
 		m.modelPicker.search.Blur()
 		m.mode = viewProviderForm

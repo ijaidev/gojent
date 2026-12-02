@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -43,6 +44,16 @@ func DiscoverModels(ctx context.Context, req DiscoveryRequest) ([]provider.Model
 	if err != nil {
 		return nil, err
 	}
+	parsedEndpoint, err := url.Parse(endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("discover: parse endpoint: %w", err)
+	}
+
+	apiKey := strings.TrimSpace(req.APIKey)
+	hasCredentials := apiKey != "" || hasSensitiveStaticHeader(req.Headers)
+	if hasCredentials && parsedEndpoint.Scheme != "https" && !isLoopbackHost(parsedEndpoint.Hostname()) {
+		return nil, errors.New("discover: credentials require an https base URL (except loopback endpoints)")
+	}
 
 	timeout := req.Timeout
 	if timeout <= 0 {
@@ -51,10 +62,7 @@ func DiscoverModels(ctx context.Context, req DiscoveryRequest) ([]provider.Model
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	client := req.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: timeout}
-	}
+	client := discoveryHTTPClient(req.HTTPClient, timeout, parsedEndpoint, hasCredentials)
 
 	httpReq, err := http.NewRequestWithContext(probeCtx, http.MethodGet, endpoint, http.NoBody)
 	if err != nil {
@@ -72,7 +80,6 @@ func DiscoverModels(ctx context.Context, req DiscoveryRequest) ([]provider.Model
 		}
 	}
 
-	apiKey := strings.TrimSpace(req.APIKey)
 	switch req.Format {
 	case provider.FormatOpenAIResponses, provider.FormatOpenAICompletion:
 		if apiKey != "" && httpReq.Header.Get("Authorization") == "" {
@@ -191,7 +198,6 @@ func parseOpenAIDiscovery(body []byte) ([]provider.ModelInfo, error) {
 	}
 
 	filtered := make([]provider.ModelInfo, 0, len(payload.Data))
-	raw := make([]provider.ModelInfo, 0, len(payload.Data))
 	seen := make(map[string]struct{}, len(payload.Data))
 	for _, item := range payload.Data {
 		id := strings.TrimSpace(item.ID)
@@ -202,24 +208,19 @@ func parseOpenAIDiscovery(body []byte) ([]provider.ModelInfo, error) {
 			continue
 		}
 		seen[id] = struct{}{}
-		name := strings.TrimSpace(item.Name)
-		if name == "" {
-			name = id
-		}
-		info := provider.ModelInfo{ID: id, Name: name}
-		raw = append(raw, info)
 		if isNonChatModelID(id) {
 			continue
 		}
 		if len(item.SupportedParameters) > 0 && !slices.Contains(item.SupportedParameters, "tools") {
 			continue
 		}
-		filtered = append(filtered, info)
+		name := strings.TrimSpace(item.Name)
+		if name == "" {
+			name = id
+		}
+		filtered = append(filtered, provider.ModelInfo{ID: id, Name: name})
 	}
-	if len(filtered) > 0 {
-		return filtered, nil
-	}
-	return raw, nil
+	return filtered, nil
 }
 
 func parseAnthropicDiscovery(body []byte) ([]provider.ModelInfo, error) {
@@ -303,4 +304,103 @@ func sanitizeDiscoveryError(err error, secret string) error {
 		msg = strings.ReplaceAll(msg, secret, "[redacted]")
 	}
 	return fmt.Errorf("discover: request failed: %s", msg)
+}
+
+func discoveryHTTPClient(base *http.Client, timeout time.Duration, initial *url.URL, hasCredentials bool) *http.Client {
+	cloned := &http.Client{Timeout: timeout}
+	if base != nil {
+		copyVal := *base
+		if copyVal.Timeout <= 0 {
+			copyVal.Timeout = timeout
+		}
+		cloned = &copyVal
+	}
+	if !hasCredentials {
+		return cloned
+	}
+
+	baseCheck := cloned.CheckRedirect
+	cloned.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if req.URL == nil {
+			return errors.New("redirect target is missing")
+		}
+		if !sameOrigin(initial, req.URL) {
+			return errors.New("refusing cross-origin redirect for credentialed discovery")
+		}
+		if req.URL.Scheme != "https" && !isLoopbackHost(req.URL.Hostname()) {
+			return errors.New("refusing plaintext redirect for credentialed discovery")
+		}
+		if baseCheck != nil {
+			return baseCheck(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return cloned
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		effectivePort(a) == effectivePort(b)
+}
+
+func effectivePort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
+	}
+}
+
+func isLoopbackHost(host string) bool {
+	host = strings.TrimSpace(strings.ToLower(host))
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func hasSensitiveStaticHeader(headers []provider.Header) bool {
+	for _, h := range headers {
+		if h.Dynamic || strings.TrimSpace(h.Value) == "" {
+			continue
+		}
+		if IsSensitiveHeaderName(h.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsSensitiveHeaderName reports whether an HTTP header name commonly carries
+// credentials or authentication tokens and must be masked and kept on HTTPS.
+func IsSensitiveHeaderName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	switch lower {
+	case "authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key", "api-key", "x-goog-api-key":
+		return true
+	}
+	sensitiveTokens := []string{"auth", "token", "secret", "password", "passwd", "api-key", "apikey", "credential", "session-key"}
+	for _, token := range sensitiveTokens {
+		if strings.Contains(lower, token) {
+			return true
+		}
+	}
+	return false
 }
