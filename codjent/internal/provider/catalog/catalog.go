@@ -37,12 +37,18 @@ type Store interface {
 	CountThreadsByProvider(ctx context.Context, providerID string) (int, error)
 }
 
+type versionedStore interface {
+	DataVersion(ctx context.Context) (int64, error)
+}
+
 // Catalog is a SQLite-backed provider.ModelSource.
 type Catalog struct {
 	store Store
 
-	mu      sync.RWMutex
-	configs []provider.Config
+	mu              sync.RWMutex
+	configs         []provider.Config
+	hasDataVersion  bool
+	lastDataVersion int64
 }
 
 var _ provider.ModelSource = (*Catalog)(nil)
@@ -64,6 +70,31 @@ func (c *Catalog) Reload(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.reloadLocked(ctx)
+}
+
+// Sync refreshes the in-memory snapshot if another process has committed writes
+// to the underlying store. Stores without a version probe reload unconditionally.
+func (c *Catalog) Sync(ctx context.Context) error {
+	versioned, ok := c.store.(versionedStore)
+	if !ok {
+		return c.Reload(ctx)
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	version, err := versioned.DataVersion(ctx)
+	if err != nil {
+		return err
+	}
+	if c.hasDataVersion && version == c.lastDataVersion {
+		return nil
+	}
+	if err := c.reloadLocked(ctx); err != nil {
+		return err
+	}
+	c.lastDataVersion = version
+	c.hasDataVersion = true
+	return nil
 }
 
 // List implements provider.ModelSource. Providers without models are omitted
@@ -369,6 +400,12 @@ func (c *Catalog) reloadLocked(ctx context.Context) error {
 		}
 	}
 	c.configs = snapshot
+	if versioned, ok := c.store.(versionedStore); ok {
+		if version, err := versioned.DataVersion(ctx); err == nil {
+			c.lastDataVersion = version
+			c.hasDataVersion = true
+		}
+	}
 	return nil
 }
 

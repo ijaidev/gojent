@@ -178,6 +178,19 @@ func (s *Service) Providers() []provider.Info {
 	return s.models.List()
 }
 
+// ReloadProviders refreshes the model source when backed by a persisted store
+// so external writes (such as from the TUI) become visible without restarting.
+func (s *Service) ReloadProviders(ctx context.Context) error {
+	switch source := s.models.(type) {
+	case interface{ Sync(context.Context) error }:
+		return source.Sync(ctx)
+	case interface{ Reload(context.Context) error }:
+		return source.Reload(ctx)
+	default:
+		return nil
+	}
+}
+
 // Workspace returns the absolute workspace root used by tools.
 func (s *Service) Workspace() string {
 	return s.workspace
@@ -701,7 +714,7 @@ func (s *Service) resolveSelection(providerID, modelID string) (selectedProvider
 	info, ok := findProvider(infos, providerID)
 	if !ok {
 		if providerID == "" && len(infos) == 0 {
-			return "", "", fmt.Errorf("%w: no model provider configured; configure a provider in Settings", provider.ErrUnknownProvider)
+			return "", "", fmt.Errorf("%w: no model provider configured; run codjent to configure a provider", provider.ErrUnknownProvider)
 		}
 		return "", "", fmt.Errorf("%w: %s", provider.ErrUnknownProvider, providerID)
 	}

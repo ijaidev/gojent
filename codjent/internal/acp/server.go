@@ -32,11 +32,10 @@ const defaultMaxMessageBytes = 32 << 20
 
 // Server handles one ACP connection over a reader and writer.
 type Server struct {
-	service   *app.Service
-	providers ProviderCatalog
-	in        io.Reader
-	out       io.Writer
-	logger    *log.Logger
+	service *app.Service
+	in      io.Reader
+	out     io.Writer
+	logger  *log.Logger
 
 	maxMessageBytes int
 	writeMu         sync.Mutex
@@ -120,15 +119,6 @@ func WithLogger(logger *log.Logger) Option {
 		if logger != nil {
 			s.logger = logger
 		}
-	}
-}
-
-// WithProviderCatalog enables ACP provider configuration methods. Without it
-// the server does not advertise capabilities.providers and rejects the
-// providers/* methods.
-func WithProviderCatalog(catalog ProviderCatalog) Option {
-	return func(s *Server) {
-		s.providers = catalog
 	}
 }
 
@@ -241,44 +231,14 @@ func (s *Server) dispatch(ctx context.Context, request rpcRequest) (any, *rpcErr
 	case "session/close":
 		return s.closeSession(ctx, request.Params)
 	case "session/set_config_option":
-		return s.setConfigOption(request.Params)
+		return s.setConfigOption(ctx, request.Params)
 	case "session/prompt":
 		return s.prompt(ctx, request.Params)
 	case "session/cancel":
 		return s.cancelSession(request.Params)
-	case "providers/list":
-		if s.providers == nil {
-			return nil, providerMethodNotFound(request.Method)
-		}
-		if err := decodeParams(request.Params, &struct{}{}); err != nil {
-			return nil, err
-		}
-		return s.listProviders(ctx)
-	case "providers/set":
-		if s.providers == nil {
-			return nil, providerMethodNotFound(request.Method)
-		}
-		var params setProviderParams
-		if err := decodeParams(request.Params, &params); err != nil {
-			return nil, err
-		}
-		return s.setProvider(ctx, params)
-	case "providers/disable":
-		if s.providers == nil {
-			return nil, providerMethodNotFound(request.Method)
-		}
-		var params disableProviderParams
-		if err := decodeParams(request.Params, &params); err != nil {
-			return nil, err
-		}
-		return s.disableProvider(ctx, params)
 	default:
 		return nil, &rpcError{Code: codeMethodNotFound, Message: fmt.Sprintf("method %q not found", request.Method)}
 	}
-}
-
-func providerMethodNotFound(method string) *rpcError {
-	return &rpcError{Code: codeMethodNotFound, Message: fmt.Sprintf("method %q not found", method)}
 }
 
 func (s *Server) initialize(raw json.RawMessage) (any, *rpcError) {
@@ -317,9 +277,6 @@ func (s *Server) initialize(raw json.RawMessage) (any, *rpcError) {
 			"additionalDirectories": map[string]any{},
 		},
 	}
-	if s.providers != nil {
-		capabilities["providers"] = map[string]any{}
-	}
 
 	return map[string]any{
 		"protocolVersion": ProtocolVersion,
@@ -354,6 +311,9 @@ func (s *Server) newSession(ctx context.Context, raw json.RawMessage) (any, *rpc
 			// ACP asks agents to launch stdio servers with the session cwd.
 			mcpConfigs[index].Dir = cwd
 		}
+	}
+	if err := s.service.ReloadProviders(ctx); err != nil {
+		return nil, internalError(err)
 	}
 
 	thread, err := s.service.CreateThread(ctx, app.CreateThreadInput{
@@ -468,7 +428,7 @@ func (s *Server) closeMCPClients() {
 	}
 }
 
-func (s *Server) setConfigOption(raw json.RawMessage) (any, *rpcError) {
+func (s *Server) setConfigOption(ctx context.Context, raw json.RawMessage) (any, *rpcError) {
 	var params setConfigOptionParams
 	if err := decodeParams(raw, &params); err != nil {
 		return nil, err
@@ -486,7 +446,11 @@ func (s *Server) setConfigOption(raw json.RawMessage) (any, *rpcError) {
 		return nil, invalidParams("value must be a string")
 	}
 
-	thread, err := s.service.GetThread(context.Background(), sess.id)
+	if err := s.service.ReloadProviders(ctx); err != nil {
+		return nil, internalError(err)
+	}
+
+	thread, err := s.service.GetThread(ctx, sess.id)
 	if err != nil {
 		return nil, mapAppError(err, sess.id)
 	}

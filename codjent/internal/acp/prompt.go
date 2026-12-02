@@ -25,6 +25,9 @@ func (s *Server) prompt(ctx context.Context, raw json.RawMessage) (any, *rpcErro
 	if len(params.Prompt) == 0 {
 		return nil, invalidParams("prompt must not be empty")
 	}
+	if err := s.service.ReloadProviders(ctx); err != nil {
+		return nil, internalError(err)
+	}
 
 	key := ""
 	if params.IdempotencyKey != nil {

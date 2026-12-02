@@ -205,6 +205,16 @@ func (s *Store) CountThreadsByProvider(ctx context.Context, providerID string) (
 	return count, nil
 }
 
+// DataVersion returns SQLite's PRAGMA data_version for this connection, which
+// increments whenever another connection commits a write to the database file.
+func (s *Store) DataVersion(ctx context.Context) (int64, error) {
+	var version int64
+	if err := s.db.QueryRowContext(ctx, `PRAGMA data_version`).Scan(&version); err != nil {
+		return 0, fmt.Errorf("sqlite: read data_version: %w", err)
+	}
+	return version, nil
+}
+
 func (s *Store) listProviderModels(ctx context.Context, providerID string) ([]provider.ModelInfo, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT model_id, name FROM provider_models

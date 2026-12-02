@@ -135,7 +135,7 @@ func newCatalogHarness(t *testing.T) (*harness, *catalog.Catalog, *sqlite.Store)
 	if err != nil {
 		t.Fatalf("app.New: %v", err)
 	}
-	return newHarnessForService(t, service, WithProviderCatalog(cat)), cat, store
+	return newHarnessForService(t, service), cat, store
 }
 
 func newHarnessForService(t *testing.T, service *app.Service, options ...Option) *harness {
@@ -829,5 +829,168 @@ func TestCancelStopsTurnAndSessionStaysUsable(t *testing.T) {
 			}
 			break
 		}
+	}
+}
+
+func TestProvidersMethodsRemovedAndModelsRemainExposed(t *testing.T) {
+	h, cat, _ := newCatalogHarness(t)
+	initResp, _ := h.call(1, "initialize", map[string]any{"protocolVersion": ProtocolVersion})
+	initResult := resultOf(t, initResp)
+	capabilities, _ := initResult["capabilities"].(map[string]any)
+	if _, exists := capabilities["providers"]; exists {
+		t.Fatalf("initialize unexpectedly advertised capabilities.providers: %v", capabilities)
+	}
+
+	for index, method := range []string{"providers/list", "providers/set", "providers/disable"} {
+		resp, _ := h.call(index+2, method, map[string]any{})
+		errObj, _ := resp["error"].(map[string]any)
+		if errObj == nil || int(errObj["code"].(float64)) != codeMethodNotFound {
+			t.Fatalf("%s response = %v, want method-not-found (%d)", method, resp, codeMethodNotFound)
+		}
+	}
+
+	// Zero-provider session still opens without a model option.
+	cwd := t.TempDir()
+	emptyResp, _ := h.call(10, "session/new", map[string]any{"cwd": cwd})
+	emptySession := resultOf(t, emptyResp)
+	emptyOptions, _ := emptySession["configOptions"].([]any)
+	for _, item := range emptyOptions {
+		option, _ := item.(map[string]any)
+		if option["configId"] == "model" {
+			t.Fatalf("unconfigured session unexpectedly exposed model option: %v", option)
+		}
+	}
+
+	// Configuring a provider in the catalog exposes its models via configOptions.
+	created, err := cat.Create(context.Background(), provider.ConfigInput{
+		Name:         "OpenRouter",
+		Format:       provider.FormatOpenAICompletion,
+		BaseURL:      "https://openrouter.ai/api/v1",
+		DefaultModel: "openai/gpt-5",
+		Models: []provider.ModelInfo{
+			{ID: "openai/gpt-5", Name: "GPT-5"},
+			{ID: "anthropic/claude-sonnet-4.5", Name: "Claude Sonnet 4.5"},
+		},
+		APIKey: "sk-test",
+	})
+	if err != nil {
+		t.Fatalf("cat.Create: %v", err)
+	}
+
+	newResp, _ := h.call(11, "session/new", map[string]any{"cwd": cwd})
+	newSession := resultOf(t, newResp)
+	sessionID, _ := newSession["sessionId"].(string)
+	modelOpt := findConfigOption(t, newSession["configOptions"], "model")
+	if modelOpt["currentValue"] != created.ID+"/openai/gpt-5" {
+		t.Fatalf("initial model currentValue = %v", modelOpt["currentValue"])
+	}
+
+	switchResp, _ := h.call(12, "session/set_config_option", map[string]any{
+		"sessionId": sessionID,
+		"configId":  "model",
+		"type":      "id",
+		"value":     created.ID + "/anthropic/claude-sonnet-4.5",
+	})
+	switchResult := resultOf(t, switchResp)
+	switched := findConfigOption(t, switchResult["configOptions"], "model")
+	if switched["currentValue"] != created.ID+"/anthropic/claude-sonnet-4.5" {
+		t.Fatalf("switched model currentValue = %v", switched["currentValue"])
+	}
+}
+
+func TestCrossProcessCatalogReloadObservedByACP(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "codjent.db")
+	acpStore, err := sqlite.New(context.Background(), dbPath)
+	if err != nil {
+		t.Fatalf("sqlite.New (acp): %v", err)
+	}
+	t.Cleanup(func() { _ = acpStore.Close() })
+	acpCatalog, err := catalog.New(context.Background(), acpStore)
+	if err != nil {
+		t.Fatalf("catalog.New (acp): %v", err)
+	}
+	service, err := app.New(app.Config{
+		Store:             acpStore,
+		Models:            acpCatalog,
+		Workspace:         t.TempDir(),
+		DefaultAccessMode: app.AccessFull,
+		MaxSteps:          10,
+	})
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
+	h := newHarnessForService(t, service)
+	initializeHarness(t, h)
+
+	cwd := t.TempDir()
+	firstResp, _ := h.call(2, "session/new", map[string]any{"cwd": cwd})
+	firstSession := resultOf(t, firstResp)
+	firstSessionID, _ := firstSession["sessionId"].(string)
+
+	// Open a second independent SQLite connection simulating the TUI process.
+	tuiStore, err := sqlite.New(context.Background(), dbPath)
+	if err != nil {
+		t.Fatalf("sqlite.New (tui): %v", err)
+	}
+	t.Cleanup(func() { _ = tuiStore.Close() })
+	tuiCatalog, err := catalog.New(context.Background(), tuiStore)
+	if err != nil {
+		t.Fatalf("catalog.New (tui): %v", err)
+	}
+
+	added, err := tuiCatalog.Create(context.Background(), provider.ConfigInput{
+		Name:         "OpenAI",
+		Format:       provider.FormatOpenAIResponses,
+		BaseURL:      "https://api.openai.com/v1",
+		DefaultModel: "gpt-5",
+		Models: []provider.ModelInfo{
+			{ID: "gpt-5", Name: "GPT-5"},
+		},
+		APIKey: "sk-tui-key",
+	})
+	if err != nil {
+		t.Fatalf("tuiCatalog.Create: %v", err)
+	}
+
+	// Without restarting ACP, a subsequent session/new observes the new provider.
+	secondResp, _ := h.call(3, "session/new", map[string]any{"cwd": cwd})
+	secondSession := resultOf(t, secondResp)
+	modelOpt := findConfigOption(t, secondSession["configOptions"], "model")
+	if modelOpt["currentValue"] != added.ID+"/gpt-5" {
+		t.Fatalf("session/new after external write currentValue = %v, want %s/gpt-5", modelOpt["currentValue"], added.ID)
+	}
+
+	// Updating models via the TUI connection is also observed on session/resume and set_config_option.
+	if _, err := tuiCatalog.Update(context.Background(), added.ID, provider.ConfigInput{
+		Name:         "OpenAI",
+		Format:       provider.FormatOpenAIResponses,
+		BaseURL:      "https://api.openai.com/v1",
+		DefaultModel: "gpt-5",
+		Models: []provider.ModelInfo{
+			{ID: "gpt-5", Name: "GPT-5"},
+			{ID: "gpt-5-mini", Name: "GPT-5 Mini"},
+		},
+	}); err != nil {
+		t.Fatalf("tuiCatalog.Update: %v", err)
+	}
+
+	resumeResp, _ := h.call(4, "session/resume", map[string]any{"sessionId": firstSessionID})
+	resumeResult := resultOf(t, resumeResp)
+	resumedOpt := findConfigOption(t, resumeResult["configOptions"], "model")
+	rawOptions, _ := resumedOpt["options"].([]any)
+	if len(rawOptions) != 2 {
+		t.Fatalf("resumed model options = %v, want 2 models", rawOptions)
+	}
+
+	setResp, _ := h.call(5, "session/set_config_option", map[string]any{
+		"sessionId": firstSessionID,
+		"configId":  "model",
+		"type":      "id",
+		"value":     added.ID + "/gpt-5-mini",
+	})
+	setResult := resultOf(t, setResp)
+	updatedOpt := findConfigOption(t, setResult["configOptions"], "model")
+	if updatedOpt["currentValue"] != added.ID+"/gpt-5-mini" {
+		t.Fatalf("set_config_option after external update = %v", updatedOpt["currentValue"])
 	}
 }
