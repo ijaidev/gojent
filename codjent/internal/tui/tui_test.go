@@ -910,3 +910,75 @@ func TestSavedProviderDiscoveryHydratesStoredCredentialsWithoutLeaking(t *testin
 		t.Fatalf("retained headers sent to modified BaseURL: %+v", captured[3].Headers)
 	}
 }
+
+func TestOpenCodePresetSeedsHeadersAndPersistsModelReasoningLevels(t *testing.T) {
+	model, _, store := newTestModel(t, nil, nil)
+
+	// Open preset picker and choose OpenCode Go.
+	pressRunes(model, "a")
+	pressRunes(model, "opencode-go")
+	pressSpecial(model, tea.KeyEnter)
+	if model.mode != viewProviderForm {
+		t.Fatalf("mode = %v, want provider form", model.mode)
+	}
+
+	// Verify OpenCode default headers are pre-populated.
+	if len(model.form.headers) < 3 {
+		t.Fatalf("expected prebuilt OpenCode headers, got %+v", model.form.headers)
+	}
+	hasSession := false
+	hasUserAgent := false
+	for _, h := range model.form.headers {
+		if strings.EqualFold(h.Name, "X-Opencode-Session") && h.Dynamic && h.Value == "{{session.id}}" {
+			hasSession = true
+		}
+		if strings.EqualFold(h.Name, "User-Agent") && !h.Dynamic && h.Value == "codjent" {
+			hasUserAgent = true
+		}
+	}
+	if !hasSession || !hasUserAgent {
+		t.Fatalf("prebuilt OpenCode headers missing session/user-agent: %+v", model.form.headers)
+	}
+
+	// Save with an API key and verify headers and model reasoning_levels persisted in SQLite.
+	pressRunes(model, "sk-opencode-test")
+	pressSpecial(model, tea.KeyCtrlS)
+	if model.mode != viewDashboard {
+		t.Fatalf("save failed: mode=%v notice=%q", model.mode, model.notice.text)
+	}
+
+	configs := model.Configs()
+	if len(configs) != 1 {
+		t.Fatalf("configs len = %d, want 1", len(configs))
+	}
+	stored, err := store.GetProviderConfig(context.Background(), configs[0].ID)
+	if err != nil {
+		t.Fatalf("GetProviderConfig: %v", err)
+	}
+	if len(stored.Headers) < 3 {
+		t.Fatalf("stored headers = %+v, want >= 3", stored.Headers)
+	}
+	hasLevels := false
+	for _, m := range stored.Models {
+		if len(m.ReasoningLevels) > 0 {
+			hasLevels = true
+			break
+		}
+	}
+	if !hasLevels {
+		t.Fatalf("expected persisted models to retain catalog reasoning_levels: %+v", stored.Models)
+	}
+
+	// Reopen edit form -> model picker -> verify reasoning summary renders and persists.
+	pressSpecial(model, tea.KeyEnter)
+	for range 6 {
+		if model.form.focus == fieldModels {
+			break
+		}
+		pressSpecial(model, tea.KeyTab)
+	}
+	pressSpecial(model, tea.KeyEnter)
+	if !strings.Contains(model.View(), "reasoning:") {
+		t.Fatalf("expected model picker to render reasoning level range:\n%s", model.View())
+	}
+}

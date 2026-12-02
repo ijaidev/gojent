@@ -114,7 +114,7 @@ func (c *Catalog) List() []provider.Info {
 			ID:           config.ID,
 			Name:         config.Name,
 			DefaultModel: config.DefaultModel,
-			Models:       slices.Clone(config.Models),
+			Models:       provider.CloneModelInfos(config.Models),
 		})
 	}
 	return infos
@@ -157,7 +157,7 @@ func (c *Catalog) Create(ctx context.Context, input provider.ConfigInput) (provi
 		Format:       input.Format,
 		BaseURL:      input.BaseURL,
 		DefaultModel: input.DefaultModel,
-		Models:       slices.Clone(input.Models),
+		Models:       provider.CloneModelInfos(input.Models),
 		Headers:      slices.Clone(input.Headers),
 		APIKey:       input.APIKey,
 		Disabled:     input.Disabled != nil && *input.Disabled,
@@ -206,7 +206,7 @@ func (c *Catalog) Seed(ctx context.Context, id string, input provider.ConfigInpu
 		Format:       input.Format,
 		BaseURL:      input.BaseURL,
 		DefaultModel: input.DefaultModel,
-		Models:       slices.Clone(input.Models),
+		Models:       provider.CloneModelInfos(input.Models),
 		Headers:      slices.Clone(input.Headers),
 		APIKey:       input.APIKey,
 		Disabled:     input.Disabled != nil && *input.Disabled,
@@ -283,7 +283,7 @@ func (c *Catalog) Upsert(ctx context.Context, id string, input provider.ConfigIn
 			Format:       input.Format,
 			BaseURL:      input.BaseURL,
 			DefaultModel: input.DefaultModel,
-			Models:       slices.Clone(input.Models),
+			Models:       provider.CloneModelInfos(input.Models),
 			Headers:      slices.Clone(input.Headers),
 			APIKey:       input.APIKey,
 			Disabled:     input.Disabled != nil && *input.Disabled,
@@ -324,7 +324,7 @@ func applyConfigInput(config *provider.Config, input provider.ConfigInput) {
 	config.Format = input.Format
 	config.BaseURL = input.BaseURL
 	config.DefaultModel = input.DefaultModel
-	config.Models = slices.Clone(input.Models)
+	config.Models = provider.CloneModelInfos(input.Models)
 	config.Headers = headers
 	switch {
 	case input.ClearAPIKey:
@@ -497,7 +497,7 @@ func (c *Catalog) reloadLocked(ctx context.Context) error {
 			return errors.New("catalog: store returned a nil provider configuration")
 		}
 		snapshot[index] = *config
-		snapshot[index].Models = slices.Clone(config.Models)
+		snapshot[index].Models = provider.CloneModelInfos(config.Models)
 		snapshot[index].Headers = slices.Clone(config.Headers)
 		if snapshot[index].Headers == nil {
 			snapshot[index].Headers = []provider.Header{}
@@ -549,7 +549,7 @@ func (c *Catalog) resolve(providerID, modelID string) (provider.Config, string, 
 	if !hasModel(config.Models, modelID) {
 		return provider.Config{}, "", fmt.Errorf("%w: %s/%s", provider.ErrUnknownModel, providerID, modelID)
 	}
-	config.Models = slices.Clone(config.Models)
+	config.Models = provider.CloneModelInfos(config.Models)
 	return config, modelID, nil
 }
 
@@ -559,9 +559,10 @@ func newModel(ctx context.Context, config provider.Config, modelID string) (llm.
 		return nil, err
 	}
 
+	var model llm.Model
 	switch config.Format {
 	case provider.FormatOpenAIResponses:
-		return openai.New(ctx, openai.Config{
+		model, err = openai.New(ctx, openai.Config{
 			Model:      modelID,
 			APIKey:     config.APIKey,
 			BaseURL:    config.BaseURL,
@@ -569,7 +570,7 @@ func newModel(ctx context.Context, config provider.Config, modelID string) (llm.
 			HeaderFunc: headerFunc,
 		})
 	case provider.FormatOpenAICompletion:
-		return openai.NewChatCompletion(ctx, openai.ChatCompletionConfig{
+		model, err = openai.NewChatCompletion(ctx, openai.ChatCompletionConfig{
 			Model:      modelID,
 			APIKey:     config.APIKey,
 			BaseURL:    config.BaseURL,
@@ -577,7 +578,7 @@ func newModel(ctx context.Context, config provider.Config, modelID string) (llm.
 			HeaderFunc: headerFunc,
 		})
 	case provider.FormatAnthropic:
-		return anthropic.New(ctx, anthropic.Config{
+		model, err = anthropic.New(ctx, anthropic.Config{
 			Model:      modelID,
 			APIKey:     config.APIKey,
 			BaseURL:    config.BaseURL,
@@ -596,9 +597,83 @@ func newModel(ctx context.Context, config provider.Config, modelID string) (llm.
 				HTTPOptions: genai.HTTPOptions{BaseURL: config.BaseURL},
 			}
 		}
-		return google.New(ctx, googleConfig)
+		model, err = google.New(ctx, googleConfig)
 	default:
 		return nil, fmt.Errorf("%w: format %q", provider.ErrInvalidConfig, config.Format)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return wrapReasoningCompat(model), nil
+}
+
+func wrapReasoningCompat(model llm.Model) llm.Model {
+	if model == nil {
+		return nil
+	}
+	if streamer, ok := model.(llm.Streamer); ok {
+		return &reasoningCompatStreamer{
+			reasoningCompatModel: reasoningCompatModel{inner: model},
+			streamer:             streamer,
+		}
+	}
+	return &reasoningCompatModel{inner: model}
+}
+
+type reasoningCompatModel struct {
+	inner llm.Model
+}
+
+func (m *reasoningCompatModel) ModelID() string { return m.inner.ModelID() }
+func (m *reasoningCompatModel) Info() llm.Info  { return m.inner.Info() }
+
+func (m *reasoningCompatModel) Generate(ctx context.Context, req *llm.Request) (*llm.Response, error) {
+	resp, err := m.inner.Generate(ctx, req)
+	if err == nil || !errors.Is(err, llm.ErrUnsupported) {
+		return resp, err
+	}
+	fallback, ok := fallbackReasoningRequest(req)
+	if !ok {
+		return resp, err
+	}
+	return m.inner.Generate(ctx, fallback)
+}
+
+type reasoningCompatStreamer struct {
+	reasoningCompatModel
+	streamer llm.Streamer
+}
+
+func (m *reasoningCompatStreamer) Stream(ctx context.Context, req *llm.Request) (llm.Stream, error) {
+	stream, err := m.streamer.Stream(ctx, req)
+	if err == nil || !errors.Is(err, llm.ErrUnsupported) {
+		return stream, err
+	}
+	fallback, ok := fallbackReasoningRequest(req)
+	if !ok {
+		return stream, err
+	}
+	return m.streamer.Stream(ctx, fallback)
+}
+
+// fallbackReasoningRequest degrades catalog-advertised effort levels (such as
+// "xhigh", "max", or OpenAI "none") only when the underlying provider adapter
+// rejects them with llm.ErrUnsupported before sending a request.
+func fallbackReasoningRequest(req *llm.Request) (*llm.Request, bool) {
+	if req == nil || req.Reasoning == nil || req.Reasoning.Level == "" {
+		return nil, false
+	}
+	cloned := req.Clone()
+	switch cloned.Reasoning.Level {
+	case llm.ReasoningLevelNone:
+		cloned.Reasoning = nil
+		return cloned, true
+	case llm.ReasoningLevelMinimal, llm.ReasoningLevelLow,
+		llm.ReasoningLevelMedium, llm.ReasoningLevelHigh:
+		return nil, false
+	default:
+		cloned.Reasoning.Level = llm.ReasoningLevelHigh
+		return cloned, true
 	}
 }
 

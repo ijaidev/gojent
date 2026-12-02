@@ -92,6 +92,11 @@ func (m *Model) openNewPresetForm(preset presets.Preset) {
 		defaultModel = defaults[0].ID
 	}
 
+	defaultHeaders := slices.Clone(cloned.Headers)
+	if defaultHeaders == nil {
+		defaultHeaders = []provider.Header{}
+	}
+
 	m.invalidateDiscovery()
 	m.form = formState{
 		preset:       &cloned,
@@ -102,7 +107,7 @@ func (m *Model) openNewPresetForm(preset presets.Preset) {
 		apiKeyInput:  keyIn,
 		models:       defaults,
 		defaultModel: defaultModel,
-		headers:      []provider.Header{},
+		headers:      defaultHeaders,
 	}
 	if cloned.Local {
 		m.form.focus = fieldModels
@@ -160,7 +165,7 @@ func (m *Model) openEditForm(cfg provider.Config) {
 		nameInput:         nameIn,
 		baseURLInput:      baseIn,
 		apiKeyInput:       keyIn,
-		models:            slices.Clone(cfg.Models),
+		models:            provider.CloneModelInfos(cfg.Models),
 		defaultModel:      cfg.DefaultModel,
 		headers:           slices.Clone(cfg.Headers),
 		retainedHeaderSet: retained,
@@ -349,7 +354,7 @@ func (m *Model) saveProviderForm() (tea.Model, tea.Cmd) {
 		Format:       m.currentFormat(),
 		BaseURL:      m.form.baseURLInput.Value(),
 		DefaultModel: m.form.defaultModel,
-		Models:       slices.Clone(m.form.models),
+		Models:       provider.CloneModelInfos(m.form.models),
 		Headers:      slices.Clone(m.form.headers),
 		APIKey:       apiKey,
 		ClearAPIKey:  clearKey,

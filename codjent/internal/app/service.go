@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ijaidev/gojent/codjent/internal/provider"
+	"github.com/ijaidev/gojent/core/llm"
 	"github.com/ijaidev/gojent/core/tool"
 	"github.com/ijaidev/gojent/tools/exec"
 	"github.com/ijaidev/gojent/tools/fs"
@@ -241,7 +242,7 @@ func (s *Service) CreateThread(ctx context.Context, input CreateThreadInput) (*T
 	if !mode.Valid() {
 		return nil, fmt.Errorf("%w: collaboration mode %q", ErrInvalidInput, mode)
 	}
-	if !validReasoningLevel(input.ReasoningLevel) {
+	if !s.validReasoningLevelForModel(providerID, modelID, input.ReasoningLevel) {
 		return nil, fmt.Errorf("%w: reasoning level %q", ErrInvalidInput, input.ReasoningLevel)
 	}
 
@@ -380,9 +381,6 @@ func (s *Service) UpdateThread(ctx context.Context, id string, input UpdateThrea
 		thread.AdditionalDirs = dirs
 	}
 	if input.ReasoningLevel != nil {
-		if !validReasoningLevel(*input.ReasoningLevel) {
-			return nil, fmt.Errorf("%w: reasoning level %q", ErrInvalidInput, *input.ReasoningLevel)
-		}
 		thread.ReasoningLevel = *input.ReasoningLevel
 	}
 	if input.CollaborationMode != nil {
@@ -415,12 +413,41 @@ func (s *Service) UpdateThread(ctx context.Context, id string, input UpdateThrea
 		thread.Provider = providerID
 		thread.Model = modelID
 	}
+	if input.ReasoningLevel != nil {
+		if !s.validReasoningLevelForModel(thread.Provider, thread.Model, thread.ReasoningLevel) {
+			return nil, fmt.Errorf("%w: reasoning level %q", ErrInvalidInput, thread.ReasoningLevel)
+		}
+	} else if (input.Provider != nil || input.Model != nil) && thread.ReasoningLevel != "" &&
+		!s.validReasoningLevelForModel(thread.Provider, thread.Model, thread.ReasoningLevel) {
+		// Switching to a model that does not support the previous reasoning level
+		// resets to the model default rather than keeping an unsupported level.
+		thread.ReasoningLevel = ""
+	}
 
 	thread.UpdatedAt = nowUTC()
 	if err := s.store.UpdateThread(ctx, thread); err != nil {
 		return nil, err
 	}
 	return thread, nil
+}
+
+func (s *Service) validReasoningLevelForModel(providerID, modelID string, level llm.ReasoningLevel) bool {
+	if level == "" {
+		return true
+	}
+	if s.models != nil && providerID != "" && modelID != "" {
+		for _, info := range s.models.List() {
+			if info.ID != providerID {
+				continue
+			}
+			for _, model := range info.Models {
+				if model.ID == modelID && len(model.ReasoningLevels) > 0 {
+					return slices.Contains(model.ReasoningLevels, string(level))
+				}
+			}
+		}
+	}
+	return validReasoningLevel(level)
 }
 
 // ForkThread clones a thread and its messages into a new thread. The clone is

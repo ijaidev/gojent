@@ -810,3 +810,205 @@ func TestValidateCatalogRejectsDefaultMissingFromRecommended(t *testing.T) {
 		t.Fatal("expected validateCatalog to reject non-local preset whose DefaultModel is missing from RecommendedModels()")
 	}
 }
+
+func TestBuildCatalogRankingOpenCodeHeadersAndDynamicReasoningLevels(t *testing.T) {
+	modelsDev := `{
+  "openai": {
+    "name": "OpenAI",
+    "models": {
+      "gpt-6-astra-healthcare": {
+        "id": "gpt-6-astra-healthcare",
+        "name": "GPT-6 Astra Healthcare",
+        "family": "gpt-astra",
+        "tool_call": true,
+        "reasoning": true,
+        "reasoning_options": [{"type": "effort", "values": ["low", "medium", "high", "xhigh", "max"]}],
+        "release_date": "2026-11-24",
+        "modalities": {"input": ["text"], "output": ["text"]}
+      },
+      "gpt-6.2-astra": {
+        "id": "gpt-6.2-astra",
+        "name": "GPT-6.2 Astra",
+        "family": "gpt-astra",
+        "tool_call": true,
+        "reasoning": true,
+        "reasoning_options": [{"type": "effort", "values": ["low", "medium", "high", "xhigh", "max"]}],
+        "release_date": "2026-11-17",
+        "modalities": {"input": ["text"], "output": ["text"]}
+      },
+      "gpt-6.2-sol": {
+        "id": "gpt-6.2-sol",
+        "name": "GPT-6.2 Sol",
+        "family": "gpt-sol",
+        "tool_call": true,
+        "reasoning": true,
+        "reasoning_options": [{"type": "effort", "values": ["low", "medium", "high", "xhigh", "ultra"]}],
+        "release_date": "2026-11-17",
+        "modalities": {"input": ["text"], "output": ["text"]}
+      },
+      "gpt-5.5": {
+        "id": "gpt-5.5",
+        "name": "GPT-5.5",
+        "family": "gpt",
+        "tool_call": true,
+        "reasoning": true,
+        "reasoning_options": [{"type": "effort", "values": ["none", "low", "medium", "high"]}],
+        "release_date": "2026-04-23",
+        "modalities": {"input": ["text"], "output": ["text"]}
+      }
+    }
+  },
+  "google": {
+    "name": "Google",
+    "models": {
+      "gemini-4-neon": {
+        "id": "gemini-4-neon",
+        "name": "Gemini 4 Neon",
+        "family": "gemini",
+        "tool_call": true,
+        "reasoning": true,
+        "reasoning_options": [{"type": "effort", "values": ["low", "medium", "high", "xhigh"]}],
+        "release_date": "2026-11-18",
+        "modalities": {"input": ["text"], "output": ["text"]}
+      },
+      "gemini-4-hydrogen": {
+        "id": "gemini-4-hydrogen",
+        "name": "Gemini 4 Hydrogen",
+        "family": "gemini",
+        "tool_call": true,
+        "reasoning": true,
+        "reasoning_options": [{"type": "effort", "values": ["low", "medium", "high", "xhigh"]}],
+        "release_date": "2026-11-12",
+        "modalities": {"input": ["text"], "output": ["text"]}
+      },
+      "gemini-3.5-flash-lite": {
+        "id": "gemini-3.5-flash-lite",
+        "name": "Gemini 3.5 Flash Lite",
+        "family": "gemini-flash-lite",
+        "tool_call": true,
+        "reasoning": true,
+        "reasoning_options": [{"type": "toggle"}, {"type": "budget_tokens", "min": 0, "max": 24576}],
+        "release_date": "2026-07-21",
+        "modalities": {"input": ["text"], "output": ["text"]}
+      }
+    }
+  },
+  "opencode": {
+    "name": "OpenCode",
+    "api": "https://opencode.ai/inference/openai/v1",
+    "models": {
+      "gpt-6.2-astra": {
+        "id": "gpt-6.2-astra",
+        "name": "GPT-6.2 Astra",
+        "tool_call": true,
+        "reasoning": true,
+        "reasoning_options": [{"type": "effort", "values": ["low", "medium", "high", "xhigh"]}],
+        "release_date": "2026-11-17",
+        "provider": {"api": "https://opencode.ai/inference/openai/v1"},
+        "modalities": {"input": ["text"], "output": ["text"]}
+      },
+      "claude-anthropic-only": {
+        "id": "claude-anthropic-only",
+        "name": "Claude Anthropic Only",
+        "tool_call": true,
+        "release_date": "2026-11-20",
+        "provider": {"api": "https://opencode.ai/inference/anthropic/v1"},
+        "modalities": {"input": ["text"], "output": ["text"]}
+      }
+    }
+  },
+  "opencode-go": {
+    "name": "OpenCode Go",
+    "api": "https://opencode.ai/inference/go/openai/v1",
+    "models": {
+      "hy4-flash": {
+        "id": "hy4-flash",
+        "name": "HY4 Flash",
+        "tool_call": true,
+        "reasoning": true,
+        "reasoning_options": [{"type": "effort", "values": ["none", "high"]}],
+        "release_date": "2026-11-30",
+        "provider": {"api": "https://opencode.ai/inference/go/openai/v1"},
+        "modalities": {"input": ["text"], "output": ["text"]}
+      }
+    }
+  }
+}`
+	openRouter := `{
+  "data": [
+    {
+      "id": "openai/gpt-6.2-astra",
+      "name": "OpenAI: GPT-6.2 Astra",
+      "context_length": 1050000,
+      "created": 1794873600,
+      "supported_parameters": ["tools", "reasoning", "reasoning_effort"],
+      "reasoning": {"supported_efforts": ["max", "xhigh", "high", "medium", "low"]},
+      "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}
+    }
+  ]
+}`
+
+	cat, err := BuildCatalog([]byte(modelsDev), []byte(openRouter), time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("BuildCatalog: %v", err)
+	}
+
+	// OpenAI default must pick canonical gpt-6.2-astra over -healthcare variant,
+	// and preserve dynamic API reasoning levels including unknown future tokens ("ultra").
+	openai, ok := cat.Find("openai")
+	if !ok {
+		t.Fatal("missing openai preset")
+	}
+	if openai.DefaultModel != "gpt-6.2-astra" {
+		t.Fatalf("openai DefaultModel = %q, want gpt-6.2-astra", openai.DefaultModel)
+	}
+	var solLevels []string
+	for _, rec := range openai.RecommendedModels() {
+		if rec.ID == "gpt-6.2-sol" {
+			solLevels = rec.ReasoningLevels
+		}
+	}
+	wantSol := []string{"low", "medium", "high", "xhigh", "ultra"}
+	if strings.Join(solLevels, ",") != strings.Join(wantSol, ",") {
+		t.Fatalf("gpt-6.2-sol reasoning_levels = %v, want %v", solLevels, wantSol)
+	}
+
+	// Google must preselect both Gemini 4 siblings instead of skipping same-family flagships.
+	google, ok := cat.Find("google")
+	if !ok {
+		t.Fatal("missing google preset")
+	}
+	recs := google.RecommendedModels()
+	if len(recs) < 2 || recs[0].ID != "gemini-4-neon" || recs[1].ID != "gemini-4-hydrogen" {
+		t.Fatalf("google recommended = %+v, want gemini-4-neon then gemini-4-hydrogen", recs)
+	}
+	if strings.Join(recs[2].ReasoningLevels, ",") != "none,low,medium,high" {
+		t.Fatalf("toggle/budget derived reasoning_levels = %v, want [none low medium high]", recs[2].ReasoningLevels)
+	}
+
+	// OpenRouter must reorder descending supported_efforts into low->high order.
+	or, ok := cat.Find("openrouter")
+	if !ok {
+		t.Fatal("missing openrouter preset")
+	}
+	if got := strings.Join(or.Models[0].ReasoningLevels, ","); got != "low,medium,high,xhigh,max" {
+		t.Fatalf("openrouter reasoning_levels = %q, want low,medium,high,xhigh,max", got)
+	}
+
+	// OpenCode & OpenCode Go must seed session + client + User-Agent headers and
+	// filter out non-OpenAI protocol endpoints.
+	oc, ok := cat.Find("opencode")
+	if !ok {
+		t.Fatal("missing opencode preset")
+	}
+	if len(oc.Headers) != 3 || oc.Headers[0].Name != "X-Opencode-Session" || !oc.Headers[0].Dynamic || oc.Headers[0].Value != "{{session.id}}" {
+		t.Fatalf("opencode default headers = %+v", oc.Headers)
+	}
+	if len(oc.Models) != 1 || oc.Models[0].ID != "gpt-6.2-astra" {
+		t.Fatalf("opencode models = %+v, want only openai/v1 compatible model", oc.Models)
+	}
+	ocGo, ok := cat.Find("opencode-go")
+	if !ok || len(ocGo.Headers) != 3 || len(ocGo.Models) != 1 || ocGo.Models[0].ID != "hy4-flash" {
+		t.Fatalf("opencode-go preset unexpected: %+v", ocGo)
+	}
+}

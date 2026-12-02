@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ijaidev/gojent/codjent/internal/provider"
 )
 
 const (
@@ -26,15 +29,29 @@ type modelsDevProvider struct {
 }
 
 type modelsDevModel struct {
-	ID          string              `json:"id"`
-	Name        string              `json:"name"`
-	Family      string              `json:"family"`
-	Reasoning   bool                `json:"reasoning"`
-	ToolCall    bool                `json:"tool_call"`
-	ReleaseDate string              `json:"release_date"`
-	Status      string              `json:"status"`
-	Modalities  modelsDevModalities `json:"modalities"`
-	Limit       modelsDevLimit      `json:"limit"`
+	ID               string                     `json:"id"`
+	Name             string                     `json:"name"`
+	Family           string                     `json:"family"`
+	Reasoning        bool                       `json:"reasoning"`
+	ReasoningOptions []modelsDevReasoningOption `json:"reasoning_options"`
+	ToolCall         bool                       `json:"tool_call"`
+	ReleaseDate      string                     `json:"release_date"`
+	Status           string                     `json:"status"`
+	Provider         *modelsDevModelProvider    `json:"provider"`
+	Modalities       modelsDevModalities        `json:"modalities"`
+	Limit            modelsDevLimit             `json:"limit"`
+}
+
+type modelsDevModelProvider struct {
+	API string `json:"api"`
+	NPM string `json:"npm"`
+}
+
+type modelsDevReasoningOption struct {
+	Type   string   `json:"type"`
+	Values []string `json:"values"`
+	Min    *int     `json:"min"`
+	Max    *int     `json:"max"`
 }
 
 type modelsDevModalities struct {
@@ -57,7 +74,15 @@ type openRouterModel struct {
 	ContextLength       int                    `json:"context_length"`
 	Created             int64                  `json:"created"`
 	SupportedParameters []string               `json:"supported_parameters"`
+	Reasoning           *openRouterReasoning   `json:"reasoning"`
 	Architecture        openRouterArchitecture `json:"architecture"`
+}
+
+type openRouterReasoning struct {
+	Mandatory        bool     `json:"mandatory"`
+	DefaultEnabled   bool     `json:"default_enabled"`
+	SupportedEfforts []string `json:"supported_efforts"`
+	DefaultEffort    string   `json:"default_effort"`
 }
 
 type openRouterArchitecture struct {
@@ -101,6 +126,7 @@ func BuildCatalog(modelsDevJSON, openRouterJSON []byte, generatedAt time.Time) (
 			Format:  def.format,
 			BaseURL: def.baseURL,
 			EnvVars: slices.Clone(def.envVars),
+			Headers: slices.Clone(def.headers),
 			Local:   def.local,
 			Models:  []Model{},
 		}
@@ -109,10 +135,18 @@ func BuildCatalog(modelsDevJSON, openRouterJSON []byte, generatedAt time.Time) (
 			var models []Model
 			switch {
 			case def.openRouter && len(orModels) > 0:
-				models = slices.Clone(orModels)
+				models = make([]Model, len(orModels))
+				for index := range orModels {
+					models[index] = orModels[index]
+					models[index].ReasoningLevels = slices.Clone(orModels[index].ReasoningLevels)
+				}
 			case def.modelsDevKey != "":
 				if mdProv, ok := mdProviders[def.modelsDevKey]; ok {
-					models = parseModelsDevProvider(&mdProv)
+					expectedAPI := ""
+					if def.filterByBaseURL {
+						expectedAPI = def.baseURL
+					}
+					models = parseModelsDevProvider(&mdProv, expectedAPI)
 				}
 			}
 			if len(models) > 0 {
@@ -142,9 +176,11 @@ func BuildCatalog(modelsDevJSON, openRouterJSON []byte, generatedAt time.Time) (
 	}, nil
 }
 
-func parseModelsDevProvider(p *modelsDevProvider) []Model {
+func parseModelsDevProvider(p *modelsDevProvider, expectedAPI string) []Model {
 	models := make([]Model, 0, len(p.Models))
 	seen := make(map[string]struct{}, len(p.Models))
+	expectedAPI = strings.TrimRight(strings.TrimSpace(expectedAPI), "/")
+	defaultAPI := strings.TrimRight(strings.TrimSpace(p.API), "/")
 	for key := range p.Models {
 		item := p.Models[key]
 		id := strings.TrimSpace(item.ID)
@@ -157,6 +193,15 @@ func parseModelsDevProvider(p *modelsDevProvider) []Model {
 		if _, dup := seen[id]; dup {
 			continue
 		}
+		if expectedAPI != "" {
+			modelAPI := defaultAPI
+			if item.Provider != nil && strings.TrimSpace(item.Provider.API) != "" {
+				modelAPI = strings.TrimRight(strings.TrimSpace(item.Provider.API), "/")
+			}
+			if modelAPI != "" && !strings.EqualFold(modelAPI, expectedAPI) {
+				continue
+			}
+		}
 		if !isUsableModelsDevModel(id, &item) {
 			continue
 		}
@@ -165,13 +210,15 @@ func parseModelsDevProvider(p *modelsDevProvider) []Model {
 		if name == "" {
 			name = id
 		}
+		reasoningLevels := extractModelsDevReasoningLevels(&item)
 		models = append(models, Model{
-			ID:            id,
-			Name:          name,
-			Family:        strings.TrimSpace(item.Family),
-			ReleaseDate:   normalizeReleaseDate(item.ReleaseDate),
-			ContextWindow: item.Limit.Context,
-			Reasoning:     item.Reasoning,
+			ID:              id,
+			Name:            name,
+			Family:          strings.TrimSpace(item.Family),
+			ReleaseDate:     normalizeReleaseDate(item.ReleaseDate),
+			ContextWindow:   item.Limit.Context,
+			Reasoning:       item.Reasoning || len(reasoningLevels) > 0,
+			ReasoningLevels: reasoningLevels,
 		})
 	}
 	return models
@@ -221,13 +268,15 @@ func parseOpenRouterModels(items []openRouterModel) []Model {
 			releaseDate = time.Unix(item.Created, 0).UTC().Format("2006-01-02")
 		}
 		vendor, _, _ := strings.Cut(id, "/")
+		reasoningLevels := extractOpenRouterReasoningLevels(item)
 		models = append(models, Model{
-			ID:            id,
-			Name:          name,
-			Family:        vendor,
-			ReleaseDate:   releaseDate,
-			ContextWindow: item.ContextLength,
-			Reasoning:     slices.Contains(item.SupportedParameters, "reasoning") || slices.Contains(item.SupportedParameters, "include_reasoning"),
+			ID:              id,
+			Name:            name,
+			Family:          vendor,
+			ReleaseDate:     releaseDate,
+			ContextWindow:   item.ContextLength,
+			Reasoning:       item.Reasoning != nil || len(reasoningLevels) > 0 || slices.Contains(item.SupportedParameters, "reasoning") || slices.Contains(item.SupportedParameters, "include_reasoning"),
+			ReasoningLevels: reasoningLevels,
 		})
 	}
 	return models
@@ -254,6 +303,14 @@ func sortCatalogModels(models []Model) {
 		if models[i].ReleaseDate != models[j].ReleaseDate {
 			return models[i].ReleaseDate > models[j].ReleaseDate
 		}
+		iVar := isVariantOrNicheModel(models[i].ID)
+		jVar := isVariantOrNicheModel(models[j].ID)
+		if iVar != jVar {
+			return !iVar
+		}
+		if cmp := compareModelIDsNewestFirst(models[i].ID, models[j].ID); cmp != 0 {
+			return cmp < 0
+		}
 		if models[i].ContextWindow != models[j].ContextWindow {
 			return models[i].ContextWindow > models[j].ContextWindow
 		}
@@ -261,41 +318,46 @@ func sortCatalogModels(models []Model) {
 	})
 }
 
-// markRecommendedStandard selects up to limit recent models, preferring
-// distinct model families first so one provider's dated snapshots do not crowd
-// out sibling families.
+// markRecommendedStandard selects up to limit newest canonical models, skipping
+// variant/niche suffixes (such as -healthcare, -free, :free, -latest, and dated
+// snapshots) so flagship siblings are not crowded out or replaced by older
+// families.
 func markRecommendedStandard(models []Model, limit int) {
 	if len(models) == 0 || limit <= 0 {
 		return
 	}
 	picked := 0
-	seenFamily := make(map[string]struct{}, limit)
+	seenCanonical := make(map[string]struct{}, limit)
 
 	for index := range models {
 		if picked >= limit {
 			break
 		}
-		if hasVariantSuffix(models[index].ID) {
+		if isVariantOrNicheModel(models[index].ID) {
 			continue
 		}
-		family := normalizedFamily(models[index])
-		if _, exists := seenFamily[family]; exists {
+		key := canonicalModelKey(models[index].ID)
+		if _, exists := seenCanonical[key]; exists {
 			continue
 		}
-		seenFamily[family] = struct{}{}
+		seenCanonical[key] = struct{}{}
 		models[index].Recommended = true
 		picked++
 	}
 
-	for index := range models {
-		if picked >= limit {
-			break
+	if picked == 0 {
+		for index := range models {
+			if picked >= limit {
+				break
+			}
+			key := canonicalModelKey(models[index].ID)
+			if _, exists := seenCanonical[key]; exists {
+				continue
+			}
+			seenCanonical[key] = struct{}{}
+			models[index].Recommended = true
+			picked++
 		}
-		if models[index].Recommended || hasVariantSuffix(models[index].ID) {
-			continue
-		}
-		models[index].Recommended = true
-		picked++
 	}
 
 	if picked == 0 {
@@ -329,7 +391,7 @@ func markRecommendedAggregator(models []Model, limit int) {
 			break
 		}
 		for index := range models {
-			if models[index].Recommended || hasVariantSuffix(models[index].ID) {
+			if models[index].Recommended || isVariantOrNicheModel(models[index].ID) {
 				continue
 			}
 			prefix, _, _ := strings.Cut(models[index].ID, "/")
@@ -349,7 +411,7 @@ func markRecommendedAggregator(models []Model, limit int) {
 		if picked >= limit {
 			break
 		}
-		if models[index].Recommended || hasVariantSuffix(models[index].ID) {
+		if models[index].Recommended || isVariantOrNicheModel(models[index].ID) {
 			continue
 		}
 		vendor, _, _ := strings.Cut(models[index].ID, "/")
@@ -365,7 +427,7 @@ func markRecommendedAggregator(models []Model, limit int) {
 		if picked >= limit {
 			break
 		}
-		if models[index].Recommended || hasVariantSuffix(models[index].ID) {
+		if models[index].Recommended || isVariantOrNicheModel(models[index].ID) {
 			continue
 		}
 		models[index].Recommended = true
@@ -379,6 +441,11 @@ func markRecommendedAggregator(models []Model, limit int) {
 
 func firstRecommendedID(models []Model) string {
 	for index := range models {
+		if models[index].Recommended && !isVariantOrNicheModel(models[index].ID) {
+			return models[index].ID
+		}
+	}
+	for index := range models {
 		if models[index].Recommended {
 			return models[index].ID
 		}
@@ -389,21 +456,244 @@ func firstRecommendedID(models []Model) string {
 	return ""
 }
 
-func normalizedFamily(model Model) string {
-	if family := strings.ToLower(strings.TrimSpace(model.Family)); family != "" {
-		return family
+func extractModelsDevReasoningLevels(item *modelsDevModel) []string {
+	if item == nil {
+		return nil
 	}
-	return strings.ToLower(model.ID)
+	var efforts []string
+	hasToggle := false
+	hasBudget := false
+	budgetAllowsZero := false
+	for _, opt := range item.ReasoningOptions {
+		switch strings.ToLower(strings.TrimSpace(opt.Type)) {
+		case "effort":
+			efforts = append(efforts, opt.Values...)
+		case "toggle":
+			hasToggle = true
+		case "budget_tokens":
+			hasBudget = true
+			if opt.Min != nil && *opt.Min == 0 {
+				budgetAllowsZero = true
+			}
+		}
+	}
+	if len(efforts) > 0 {
+		return orderReasoningLevels(efforts)
+	}
+	if hasToggle || hasBudget {
+		derived := make([]string, 0, 4)
+		if hasToggle || budgetAllowsZero {
+			derived = append(derived, "none")
+		}
+		derived = append(derived, "low", "medium", "high")
+		return orderReasoningLevels(derived)
+	}
+	return nil
 }
 
-func hasVariantSuffix(id string) bool {
-	lower := strings.ToLower(id)
-	return strings.Contains(lower, ":free") ||
+func extractOpenRouterReasoningLevels(item *openRouterModel) []string {
+	if item == nil || item.Reasoning == nil || len(item.Reasoning.SupportedEfforts) == 0 {
+		return nil
+	}
+	return orderReasoningLevels(item.Reasoning.SupportedEfforts)
+}
+
+var reasoningLevelRank = map[string]int{
+	"none":    0,
+	"minimal": 1,
+	"low":     2,
+	"medium":  3,
+	"high":    4,
+	"xhigh":   5,
+	"max":     6,
+}
+
+func orderReasoningLevels(raw []string) []string {
+	valid := make([]string, 0, len(raw))
+	for _, entry := range raw {
+		norm, err := provider.NormalizeReasoningLevels([]string{entry})
+		if err != nil || len(norm) == 0 {
+			continue
+		}
+		valid = append(valid, norm...)
+	}
+	deduped, err := provider.NormalizeReasoningLevels(valid)
+	if err != nil || len(deduped) == 0 {
+		return nil
+	}
+	sort.SliceStable(deduped, func(i, j int) bool {
+		ri, oki := reasoningLevelRank[deduped[i]]
+		rj, okj := reasoningLevelRank[deduped[j]]
+		switch {
+		case oki && okj:
+			return ri < rj
+		case oki:
+			return true
+		case okj:
+			return false
+		default:
+			return false
+		}
+	})
+	return deduped
+}
+
+func isVariantOrNicheModel(id string) bool {
+	lower := strings.ToLower(strings.TrimSpace(id))
+	if strings.Contains(lower, ":free") ||
+		strings.Contains(lower, ":beta") ||
 		strings.Contains(lower, ":extended") ||
 		strings.Contains(lower, ":nitro") ||
 		strings.Contains(lower, ":floor") ||
 		strings.Contains(lower, ":exacto") ||
-		strings.HasSuffix(lower, "-preview-tts")
+		strings.Contains(lower, ":thinking") ||
+		strings.HasSuffix(lower, "-free") ||
+		strings.HasSuffix(lower, "-healthcare") ||
+		strings.HasSuffix(lower, "-customtools") ||
+		strings.HasSuffix(lower, "-contributor") ||
+		strings.HasSuffix(lower, "-latest") ||
+		strings.HasSuffix(lower, "-preview-tts") {
+		return true
+	}
+	return hasDatedSnapshotSuffix(lower)
+}
+
+func hasDatedSnapshotSuffix(lower string) bool {
+	if idx := strings.LastIndexByte(lower, '-'); idx >= 0 {
+		tail := lower[idx+1:]
+		if len(tail) == 8 && allASCII(tail, isDigit) && (strings.HasPrefix(tail, "20") || strings.HasPrefix(tail, "19")) {
+			return true
+		}
+	}
+	// Match trailing -YYYY-MM-DD (11 bytes) or -MM-YYYY (8 bytes).
+	if len(lower) > 11 && lower[len(lower)-11] == '-' && lower[len(lower)-6] == '-' && lower[len(lower)-3] == '-' {
+		y := lower[len(lower)-10 : len(lower)-6]
+		m := lower[len(lower)-5 : len(lower)-3]
+		d := lower[len(lower)-2:]
+		if allASCII(y, isDigit) && allASCII(m, isDigit) && allASCII(d, isDigit) {
+			return true
+		}
+	}
+	if len(lower) > 8 && lower[len(lower)-8] == '-' && lower[len(lower)-5] == '-' {
+		m := lower[len(lower)-7 : len(lower)-5]
+		y := lower[len(lower)-4:]
+		if allASCII(m, isDigit) && allASCII(y, isDigit) && strings.HasPrefix(y, "20") {
+			return true
+		}
+	}
+	return false
+}
+
+func canonicalModelKey(id string) string {
+	lower := strings.ToLower(strings.TrimSpace(id))
+	if idx := strings.IndexByte(lower, ':'); idx >= 0 {
+		lower = lower[:idx]
+	}
+	if hasDatedSnapshotSuffix(lower) {
+		switch {
+		case len(lower) > 11 && lower[len(lower)-11] == '-' && lower[len(lower)-6] == '-' && lower[len(lower)-3] == '-':
+			return lower[:len(lower)-11]
+		case len(lower) > 9 && lower[len(lower)-9] == '-' && allASCII(lower[len(lower)-8:], isDigit):
+			return lower[:len(lower)-9]
+		case len(lower) > 8 && lower[len(lower)-8] == '-' && lower[len(lower)-5] == '-':
+			return lower[:len(lower)-8]
+		}
+	}
+	return lower
+}
+
+func compareModelIDsNewestFirst(a, b string) int {
+	aTokens := splitVersionTokens(strings.ToLower(a))
+	bTokens := splitVersionTokens(strings.ToLower(b))
+	limit := min(len(aTokens), len(bTokens))
+	for i := range limit {
+		at, bt := aTokens[i], bTokens[i]
+		if at == bt {
+			continue
+		}
+		an, aNum := parseIntToken(at)
+		bn, bNum := parseIntToken(bt)
+		if aNum && bNum {
+			if an > bn {
+				return -1
+			}
+			if an < bn {
+				return 1
+			}
+		}
+		if at < bt {
+			return -1
+		}
+		return 1
+	}
+	if len(aTokens) != len(bTokens) {
+		// Longer versioned suffix like "6.2" vs "6" sorts newer when the next token is numeric.
+		if len(aTokens) > len(bTokens) {
+			if _, ok := parseIntToken(aTokens[limit]); ok {
+				return -1
+			}
+			return 1
+		}
+		if _, ok := parseIntToken(bTokens[limit]); ok {
+			return 1
+		}
+		return -1
+	}
+	return strings.Compare(a, b)
+}
+
+func splitVersionTokens(s string) []string {
+	var tokens []string
+	start := 0
+	inNum := false
+	for i := range len(s) {
+		ch := s[i]
+		if ch == '-' || ch == '.' || ch == '/' || ch == '_' || ch == ':' {
+			if i > start {
+				tokens = append(tokens, s[start:i])
+			}
+			start = i + 1
+			inNum = false
+			continue
+		}
+		digit := isDigit(ch)
+		if i > start && digit != inNum {
+			tokens = append(tokens, s[start:i])
+			start = i
+		}
+		inNum = digit
+	}
+	if start < len(s) {
+		tokens = append(tokens, s[start:])
+	}
+	return tokens
+}
+
+func parseIntToken(tok string) (int, bool) {
+	if tok == "" || !allASCII(tok, isDigit) {
+		return 0, false
+	}
+	v, err := strconv.Atoi(tok)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+func isDigit(b byte) bool {
+	return b >= '0' && b <= '9'
+}
+
+func allASCII(s string, pred func(byte) bool) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if !pred(s[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func normalizeReleaseDate(raw string) string {

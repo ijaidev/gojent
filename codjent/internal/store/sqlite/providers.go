@@ -3,8 +3,10 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/ijaidev/gojent/codjent/internal/app"
 	"github.com/ijaidev/gojent/codjent/internal/provider"
@@ -246,7 +248,7 @@ func (s *Store) DataVersion(ctx context.Context) (int64, error) {
 
 func listProviderModels(ctx context.Context, tx *sql.Tx, providerID string) ([]provider.ModelInfo, error) {
 	rows, err := tx.QueryContext(ctx, `
-		SELECT model_id, name FROM provider_models
+		SELECT model_id, name, reasoning_levels FROM provider_models
 		WHERE provider_id = ? ORDER BY position ASC`, providerID)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: list provider models: %w", err)
@@ -255,9 +257,19 @@ func listProviderModels(ctx context.Context, tx *sql.Tx, providerID string) ([]p
 
 	models := make([]provider.ModelInfo, 0)
 	for rows.Next() {
-		var model provider.ModelInfo
-		if err := rows.Scan(&model.ID, &model.Name); err != nil {
+		var (
+			model        provider.ModelInfo
+			reasoningRaw string
+		)
+		if err := rows.Scan(&model.ID, &model.Name, &reasoningRaw); err != nil {
 			return nil, fmt.Errorf("sqlite: scan provider model: %w", err)
+		}
+		if strings.TrimSpace(reasoningRaw) != "" {
+			var levels []string
+			if err := json.Unmarshal([]byte(reasoningRaw), &levels); err != nil {
+				return nil, fmt.Errorf("sqlite: decode model %q reasoning_levels: %w", model.ID, err)
+			}
+			model.ReasoningLevels = levels
 		}
 		models = append(models, model)
 	}
@@ -269,10 +281,18 @@ func listProviderModels(ctx context.Context, tx *sql.Tx, providerID string) ([]p
 
 func insertProviderModels(ctx context.Context, tx *sql.Tx, config *provider.Config) error {
 	for position, model := range config.Models {
+		reasoningJSON := ""
+		if len(model.ReasoningLevels) > 0 {
+			encoded, err := json.Marshal(model.ReasoningLevels)
+			if err != nil {
+				return fmt.Errorf("sqlite: encode model %q reasoning_levels: %w", model.ID, err)
+			}
+			reasoningJSON = string(encoded)
+		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO provider_models (provider_id, position, model_id, name)
-			VALUES (?, ?, ?, ?)`,
-			config.ID, position, model.ID, model.Name,
+			INSERT INTO provider_models (provider_id, position, model_id, name, reasoning_levels)
+			VALUES (?, ?, ?, ?, ?)`,
+			config.ID, position, model.ID, model.Name, reasoningJSON,
 		); err != nil {
 			return fmt.Errorf("sqlite: create provider model: %w", err)
 		}

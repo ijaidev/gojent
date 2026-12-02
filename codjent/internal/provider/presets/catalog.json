@@ -1,6 +1,6 @@
 {
-  "version": 1,
-  "generated_at": "2026-12-02T15:57:39Z",
+  "version": 2,
+  "generated_at": "2026-12-02T16:39:39Z",
   "providers": [
     {
       "id": "openai",
@@ -10,16 +10,37 @@
       "env_vars": [
         "OPENAI_API_KEY"
       ],
-      "default_model": "gpt-6-astra-healthcare",
+      "default_model": "gpt-6.2-astra",
       "models": [
         {
-          "id": "gpt-6-astra-healthcare",
-          "name": "GPT-6 Astra Healthcare",
+          "id": "gpt-6.2-astra-healthcare",
+          "name": "GPT-6.2 Astra Healthcare",
           "family": "gpt-astra",
           "release_date": "2026-11-24",
           "context_window": 1050000,
           "reasoning": true,
-          "recommended": true
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "gpt-6.2-sol-healthcare",
+          "name": "GPT-6.2 Sol Healthcare",
+          "family": "gpt-sol",
+          "release_date": "2026-11-24",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "gpt-6.1-sol-healthcare",
@@ -28,23 +49,28 @@
           "release_date": "2026-11-24",
           "context_window": 1050000,
           "reasoning": true,
-          "recommended": true
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
-          "id": "gpt-6.2-astra-healthcare",
-          "name": "GPT-6.2 Astra Healthcare",
+          "id": "gpt-6-astra-healthcare",
+          "name": "GPT-6 Astra Healthcare",
           "family": "gpt-astra",
           "release_date": "2026-11-24",
           "context_window": 1050000,
-          "reasoning": true
-        },
-        {
-          "id": "gpt-6.2-sol-healthcare",
-          "name": "GPT-6.2 Sol Healthcare",
-          "family": "gpt-sol",
-          "release_date": "2026-11-24",
-          "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "gpt-6.2-astra",
@@ -52,7 +78,15 @@
           "family": "gpt-astra",
           "release_date": "2026-11-17",
           "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "recommended": true
         },
         {
           "id": "gpt-6.2-sol",
@@ -60,7 +94,15 @@
           "family": "gpt-sol",
           "release_date": "2026-11-17",
           "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "recommended": true
         },
         {
           "id": "gpt-6.1-terra",
@@ -69,6 +111,14 @@
           "release_date": "2026-10-26",
           "context_window": 1050000,
           "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
           "recommended": true
         },
         {
@@ -77,7 +127,15 @@
           "family": "gpt-sol",
           "release_date": "2026-09-29",
           "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "recommended": true
         },
         {
           "id": "gpt-6-luna",
@@ -86,6 +144,14 @@
           "release_date": "2026-09-22",
           "context_window": 1050000,
           "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
           "recommended": true
         },
         {
@@ -94,7 +160,16 @@
           "family": "gpt-sol",
           "release_date": "2026-09-22",
           "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "recommended": true
         },
         {
           "id": "gpt-6-astra",
@@ -102,7 +177,14 @@
           "family": "gpt-astra",
           "release_date": "2026-09-04",
           "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "gpt-5.6",
@@ -110,7 +192,15 @@
           "family": "gpt-sol",
           "release_date": "2026-07-09",
           "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "gpt-5.6-luna",
@@ -118,7 +208,15 @@
           "family": "gpt-luna",
           "release_date": "2026-07-09",
           "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "gpt-5.6-sol",
@@ -126,7 +224,15 @@
           "family": "gpt-sol",
           "release_date": "2026-07-09",
           "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "gpt-5.6-terra",
@@ -134,7 +240,15 @@
           "family": "gpt-terra",
           "release_date": "2026-07-09",
           "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "gpt-5.5",
@@ -143,7 +257,13 @@
           "release_date": "2026-04-23",
           "context_window": 1050000,
           "reasoning": true,
-          "recommended": true
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "gpt-5.5-pro",
@@ -152,7 +272,11 @@
           "release_date": "2026-04-23",
           "context_window": 1050000,
           "reasoning": true,
-          "recommended": true
+          "reasoning_levels": [
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "gpt-5.4-mini",
@@ -160,7 +284,14 @@
           "family": "gpt-mini",
           "release_date": "2026-03-17",
           "context_window": 400000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "gpt-5.4",
@@ -168,7 +299,14 @@
           "family": "gpt",
           "release_date": "2026-03-05",
           "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "gpt-5.4-pro",
@@ -176,7 +314,12 @@
           "family": "gpt-pro",
           "release_date": "2026-03-05",
           "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "gpt-5.2",
@@ -184,7 +327,14 @@
           "family": "gpt",
           "release_date": "2025-12-11",
           "context_window": 400000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "gpt-5.2-pro",
@@ -192,7 +342,12 @@
           "family": "gpt-pro",
           "release_date": "2025-12-11",
           "context_window": 400000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "medium",
+            "high",
+            "xhigh"
+          ]
         }
       ]
     },
@@ -204,16 +359,37 @@
       "env_vars": [
         "OPENAI_API_KEY"
       ],
-      "default_model": "gpt-6-astra-healthcare",
+      "default_model": "gpt-6.2-astra",
       "models": [
         {
-          "id": "gpt-6-astra-healthcare",
-          "name": "GPT-6 Astra Healthcare",
+          "id": "gpt-6.2-astra-healthcare",
+          "name": "GPT-6.2 Astra Healthcare",
           "family": "gpt-astra",
           "release_date": "2026-11-24",
           "context_window": 1050000,
           "reasoning": true,
-          "recommended": true
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "gpt-6.2-sol-healthcare",
+          "name": "GPT-6.2 Sol Healthcare",
+          "family": "gpt-sol",
+          "release_date": "2026-11-24",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "gpt-6.1-sol-healthcare",
@@ -222,23 +398,28 @@
           "release_date": "2026-11-24",
           "context_window": 1050000,
           "reasoning": true,
-          "recommended": true
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
-          "id": "gpt-6.2-astra-healthcare",
-          "name": "GPT-6.2 Astra Healthcare",
+          "id": "gpt-6-astra-healthcare",
+          "name": "GPT-6 Astra Healthcare",
           "family": "gpt-astra",
           "release_date": "2026-11-24",
           "context_window": 1050000,
-          "reasoning": true
-        },
-        {
-          "id": "gpt-6.2-sol-healthcare",
-          "name": "GPT-6.2 Sol Healthcare",
-          "family": "gpt-sol",
-          "release_date": "2026-11-24",
-          "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "gpt-6.2-astra",
@@ -246,7 +427,15 @@
           "family": "gpt-astra",
           "release_date": "2026-11-17",
           "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "recommended": true
         },
         {
           "id": "gpt-6.2-sol",
@@ -254,7 +443,15 @@
           "family": "gpt-sol",
           "release_date": "2026-11-17",
           "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "recommended": true
         },
         {
           "id": "gpt-6.1-terra",
@@ -263,6 +460,14 @@
           "release_date": "2026-10-26",
           "context_window": 1050000,
           "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
           "recommended": true
         },
         {
@@ -271,7 +476,15 @@
           "family": "gpt-sol",
           "release_date": "2026-09-29",
           "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "recommended": true
         },
         {
           "id": "gpt-6-luna",
@@ -280,6 +493,14 @@
           "release_date": "2026-09-22",
           "context_window": 1050000,
           "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
           "recommended": true
         },
         {
@@ -288,7 +509,16 @@
           "family": "gpt-sol",
           "release_date": "2026-09-22",
           "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "recommended": true
         },
         {
           "id": "gpt-6-astra",
@@ -296,7 +526,14 @@
           "family": "gpt-astra",
           "release_date": "2026-09-04",
           "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "gpt-5.6",
@@ -304,7 +541,15 @@
           "family": "gpt-sol",
           "release_date": "2026-07-09",
           "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "gpt-5.6-luna",
@@ -312,7 +557,15 @@
           "family": "gpt-luna",
           "release_date": "2026-07-09",
           "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "gpt-5.6-sol",
@@ -320,7 +573,15 @@
           "family": "gpt-sol",
           "release_date": "2026-07-09",
           "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "gpt-5.6-terra",
@@ -328,7 +589,15 @@
           "family": "gpt-terra",
           "release_date": "2026-07-09",
           "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "gpt-5.5",
@@ -337,7 +606,13 @@
           "release_date": "2026-04-23",
           "context_window": 1050000,
           "reasoning": true,
-          "recommended": true
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "gpt-5.5-pro",
@@ -346,7 +621,11 @@
           "release_date": "2026-04-23",
           "context_window": 1050000,
           "reasoning": true,
-          "recommended": true
+          "reasoning_levels": [
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "gpt-5.4-mini",
@@ -354,7 +633,14 @@
           "family": "gpt-mini",
           "release_date": "2026-03-17",
           "context_window": 400000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "gpt-5.4",
@@ -362,7 +648,14 @@
           "family": "gpt",
           "release_date": "2026-03-05",
           "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "gpt-5.4-pro",
@@ -370,7 +663,12 @@
           "family": "gpt-pro",
           "release_date": "2026-03-05",
           "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "gpt-5.2",
@@ -378,7 +676,14 @@
           "family": "gpt",
           "release_date": "2025-12-11",
           "context_window": 400000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "gpt-5.2-pro",
@@ -386,7 +691,12 @@
           "family": "gpt-pro",
           "release_date": "2025-12-11",
           "context_window": 400000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "medium",
+            "high",
+            "xhigh"
+          ]
         }
       ]
     },
@@ -407,6 +717,13 @@
           "release_date": "2026-11-09",
           "context_window": 1000000,
           "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
           "recommended": true
         },
         {
@@ -416,6 +733,13 @@
           "release_date": "2026-10-07",
           "context_window": 1000000,
           "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
           "recommended": true
         },
         {
@@ -425,6 +749,13 @@
           "release_date": "2026-09-28",
           "context_window": 1000000,
           "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
           "recommended": true
         },
         {
@@ -434,6 +765,13 @@
           "release_date": "2026-09-22",
           "context_window": 1000000,
           "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
           "recommended": true
         },
         {
@@ -443,6 +781,13 @@
           "release_date": "2026-09-01",
           "context_window": 1000000,
           "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
           "recommended": true
         },
         {
@@ -452,6 +797,13 @@
           "release_date": "2026-07-24",
           "context_window": 1000000,
           "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
           "recommended": true
         },
         {
@@ -460,7 +812,14 @@
           "family": "claude-sonnet",
           "release_date": "2026-06-29",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "claude-fable-5",
@@ -468,7 +827,14 @@
           "family": "claude-fable",
           "release_date": "2026-06-07",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "claude-opus-4-8",
@@ -476,7 +842,14 @@
           "family": "claude-opus",
           "release_date": "2026-05-28",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "claude-opus-4-7",
@@ -484,7 +857,14 @@
           "family": "claude-opus",
           "release_date": "2026-04-14",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "claude-sonnet-4-6",
@@ -492,7 +872,13 @@
           "family": "claude-sonnet",
           "release_date": "2026-02-17",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "claude-opus-4-6",
@@ -500,7 +886,13 @@
           "family": "claude-opus",
           "release_date": "2026-02-04",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "claude-haiku-4-5",
@@ -508,7 +900,13 @@
           "family": "claude-haiku",
           "release_date": "2025-10-15",
           "context_window": 200000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "claude-haiku-4-5-20251001",
@@ -516,7 +914,13 @@
           "family": "claude-haiku",
           "release_date": "2025-10-15",
           "context_window": 200000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high"
+          ]
         }
       ]
     },
@@ -538,6 +942,12 @@
           "release_date": "2026-11-18",
           "context_window": 1048576,
           "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ],
           "recommended": true
         },
         {
@@ -547,6 +957,12 @@
           "release_date": "2026-11-12",
           "context_window": 1048576,
           "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ],
           "recommended": true
         },
         {
@@ -555,7 +971,13 @@
           "family": "gemini",
           "release_date": "2026-11-10",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "recommended": true
         },
         {
           "id": "gemini-4-argon",
@@ -563,7 +985,13 @@
           "family": "gemini",
           "release_date": "2026-10-13",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "recommended": true
         },
         {
           "id": "gemini-3.8-flash",
@@ -572,6 +1000,11 @@
           "release_date": "2026-09-02",
           "context_window": 1048576,
           "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ],
           "recommended": true
         },
         {
@@ -580,7 +1013,27 @@
           "family": "gemini-flash",
           "release_date": "2026-09-02",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "gemini-3.6-flash",
+          "name": "Gemini 3.6 Flash",
+          "family": "gemini-flash",
+          "release_date": "2026-07-21",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high"
+          ],
+          "recommended": true
         },
         {
           "id": "gemini-3.5-flash-lite",
@@ -589,15 +1042,12 @@
           "release_date": "2026-07-21",
           "context_window": 1048576,
           "reasoning": true,
-          "recommended": true
-        },
-        {
-          "id": "gemini-3.6-flash",
-          "name": "Gemini 3.6 Flash",
-          "family": "gemini-flash",
-          "release_date": "2026-07-21",
-          "context_window": 1048576,
-          "reasoning": true
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "gemini-flash-lite-latest",
@@ -605,7 +1055,27 @@
           "family": "gemini-flash-lite",
           "release_date": "2026-07-21",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "gemma-4-31b-it",
+          "name": "Gemma 4 31B IT",
+          "family": "gemma",
+          "release_date": "2026-04-02",
+          "context_window": 262144,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "gemma-4-26b-a4b-it",
@@ -614,15 +1084,12 @@
           "release_date": "2026-04-02",
           "context_window": 262144,
           "reasoning": true,
-          "recommended": true
-        },
-        {
-          "id": "gemma-4-31b-it",
-          "name": "Gemma 4 31B IT",
-          "family": "gemma",
-          "release_date": "2026-04-02",
-          "context_window": 262144,
-          "reasoning": true
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "gemini-3.1-pro-preview",
@@ -631,7 +1098,11 @@
           "release_date": "2026-02-19",
           "context_window": 1048576,
           "reasoning": true,
-          "recommended": true
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "gemini-3.1-pro-preview-customtools",
@@ -639,7 +1110,12 @@
           "family": "gemini-pro",
           "release_date": "2026-02-19",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "gemini-pro-latest",
@@ -647,7 +1123,12 @@
           "family": "gemini-pro",
           "release_date": "2026-02-19",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "gemini-3-flash-preview",
@@ -655,7 +1136,13 @@
           "family": "gemini-flash",
           "release_date": "2025-12-17",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "gemini-2.5-flash-lite",
@@ -663,7 +1150,13 @@
           "family": "gemini-flash-lite",
           "release_date": "2025-07-22",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high"
+          ]
         }
       ]
     },
@@ -683,7 +1176,12 @@
           "family": "z-ai",
           "release_date": "2026-12-02",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "amazon/ergo-1.0",
@@ -701,12 +1199,32 @@
           "context_window": 1000000
         },
         {
+          "id": "stepfun/step-5",
+          "name": "StepFun: Step 5",
+          "family": "stepfun",
+          "release_date": "2026-11-30",
+          "context_window": 1000000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
           "id": "~google/gemini-carbon-latest",
           "name": "Google: Gemini Carbon Latest",
           "family": "~google",
           "release_date": "2026-11-30",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "~google/gemini-hydrogen-latest",
@@ -714,7 +1232,13 @@
           "family": "~google",
           "release_date": "2026-11-30",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "~google/gemini-neon-latest",
@@ -722,7 +1246,13 @@
           "family": "~google",
           "release_date": "2026-11-30",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "~moonshotai/kimi-pro-latest",
@@ -730,15 +1260,13 @@
           "family": "~moonshotai",
           "release_date": "2026-11-30",
           "context_window": 1048576,
-          "reasoning": true
-        },
-        {
-          "id": "stepfun/step-5",
-          "name": "StepFun: Step 5",
-          "family": "stepfun",
-          "release_date": "2026-11-30",
-          "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "inclusionai/lingsante-3.1-air-vl",
@@ -762,7 +1290,16 @@
           "family": "upstage",
           "release_date": "2026-11-24",
           "context_window": 524288,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "upstage/solar-pro-4-contributor",
@@ -770,7 +1307,16 @@
           "family": "upstage",
           "release_date": "2026-11-24",
           "context_window": 524288,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "xiaomi/mimo-v2.6-flash-mopd",
@@ -781,20 +1327,34 @@
           "reasoning": true
         },
         {
-          "id": "thinkingmachines/inkling-2-mini",
-          "name": "Thinking Machines: Inkling 2 Mini",
-          "family": "thinkingmachines",
-          "release_date": "2026-11-21",
-          "context_window": 1048576,
-          "reasoning": true
-        },
-        {
           "id": "radixark/daisyrose-27b",
           "name": "RadixArk: DaisyRose 27B",
           "family": "radixark",
           "release_date": "2026-11-21",
           "context_window": 262144,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "xhigh"
+          ]
+        },
+        {
+          "id": "thinkingmachines/inkling-2-mini",
+          "name": "Thinking Machines: Inkling 2 Mini",
+          "family": "thinkingmachines",
+          "release_date": "2026-11-21",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "google/gemini-4-neon",
@@ -803,6 +1363,12 @@
           "release_date": "2026-11-18",
           "context_window": 1048576,
           "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ],
           "recommended": true
         },
         {
@@ -811,7 +1377,13 @@
           "family": "google",
           "release_date": "2026-11-18",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "openai/gpt-6.2-astra",
@@ -820,23 +1392,14 @@
           "release_date": "2026-11-17",
           "context_window": 1050000,
           "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
           "recommended": true
-        },
-        {
-          "id": "openai/gpt-6.2-astra-pro",
-          "name": "OpenAI: GPT-6.2 Astra Pro",
-          "family": "openai",
-          "release_date": "2026-11-17",
-          "context_window": 1050000,
-          "reasoning": true
-        },
-        {
-          "id": "openai/gpt-6.2-astra-pro:batch",
-          "name": "OpenAI: GPT-6.2 Astra Pro (batch)",
-          "family": "openai",
-          "release_date": "2026-11-17",
-          "context_window": 1050000,
-          "reasoning": true
         },
         {
           "id": "openai/gpt-6.2-astra:batch",
@@ -844,7 +1407,44 @@
           "family": "openai",
           "release_date": "2026-11-17",
           "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "openai/gpt-6.2-astra-pro",
+          "name": "OpenAI: GPT-6.2 Astra Pro",
+          "family": "openai",
+          "release_date": "2026-11-17",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "openai/gpt-6.2-astra-pro:batch",
+          "name": "OpenAI: GPT-6.2 Astra Pro (batch)",
+          "family": "openai",
+          "release_date": "2026-11-17",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "openai/gpt-6.2-sol",
@@ -852,23 +1452,14 @@
           "family": "openai",
           "release_date": "2026-11-17",
           "context_window": 1050000,
-          "reasoning": true
-        },
-        {
-          "id": "openai/gpt-6.2-sol-pro",
-          "name": "OpenAI: GPT-6.2 Sol Pro",
-          "family": "openai",
-          "release_date": "2026-11-17",
-          "context_window": 1050000,
-          "reasoning": true
-        },
-        {
-          "id": "openai/gpt-6.2-sol-pro:batch",
-          "name": "OpenAI: GPT-6.2 Sol Pro (batch)",
-          "family": "openai",
-          "release_date": "2026-11-17",
-          "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "openai/gpt-6.2-sol:batch",
@@ -876,7 +1467,59 @@
           "family": "openai",
           "release_date": "2026-11-17",
           "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "openai/gpt-6.2-sol-pro",
+          "name": "OpenAI: GPT-6.2 Sol Pro",
+          "family": "openai",
+          "release_date": "2026-11-17",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "openai/gpt-6.2-sol-pro:batch",
+          "name": "OpenAI: GPT-6.2 Sol Pro (batch)",
+          "family": "openai",
+          "release_date": "2026-11-17",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "qwen/qwen4-max",
+          "name": "Qwen: Qwen4 Max",
+          "family": "qwen",
+          "release_date": "2026-11-16",
+          "context_window": 1000000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "high",
+            "xhigh"
+          ],
+          "recommended": true
         },
         {
           "id": "tencent/hy4-flash",
@@ -887,21 +1530,18 @@
           "reasoning": true
         },
         {
-          "id": "qwen/qwen4-max",
-          "name": "Qwen: Qwen4 Max",
-          "family": "qwen",
-          "release_date": "2026-11-16",
-          "context_window": 1000000,
-          "reasoning": true,
-          "recommended": true
-        },
-        {
           "id": "google/gemini-4-hydrogen",
           "name": "Google: Gemini 4 Hydrogen",
           "family": "google",
           "release_date": "2026-11-12",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "google/gemini-4-hydrogen:batch",
@@ -909,31 +1549,13 @@
           "family": "google",
           "release_date": "2026-11-12",
           "context_window": 1048576,
-          "reasoning": true
-        },
-        {
-          "id": "google/gemini-4-carbon",
-          "name": "Google: Gemini 4 Carbon",
-          "family": "google",
-          "release_date": "2026-11-10",
-          "context_window": 1048576,
-          "reasoning": true
-        },
-        {
-          "id": "google/gemini-4-carbon:batch",
-          "name": "Google: Gemini 4 Carbon (batch)",
-          "family": "google",
-          "release_date": "2026-11-10",
-          "context_window": 1048576,
-          "reasoning": true
-        },
-        {
-          "id": "baidu/ernie-5.5-flash-preview:free",
-          "name": "Baidu: ERNIE-5.5-Flash-Preview (free)",
-          "family": "baidu",
-          "release_date": "2026-11-10",
-          "context_window": 1024000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "baidu/ernie-light-dt-1.0-intl",
@@ -941,23 +1563,53 @@
           "family": "baidu",
           "release_date": "2026-11-10",
           "context_window": 1024000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+          ]
         },
         {
-          "id": "meta/muse-ember",
-          "name": "Meta: Muse Ember",
-          "family": "meta",
-          "release_date": "2026-11-09",
+          "id": "google/gemini-4-carbon",
+          "name": "Google: Gemini 4 Carbon",
+          "family": "google",
+          "release_date": "2026-11-10",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
-          "id": "thinkingmachines/inkling-2-small",
-          "name": "Thinking Machines: Inkling 2 Small",
-          "family": "thinkingmachines",
-          "release_date": "2026-11-09",
+          "id": "google/gemini-4-carbon:batch",
+          "name": "Google: Gemini 4 Carbon (batch)",
+          "family": "google",
+          "release_date": "2026-11-10",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "baidu/ernie-5.5-flash-preview:free",
+          "name": "Baidu: ERNIE-5.5-Flash-Preview (free)",
+          "family": "baidu",
+          "release_date": "2026-11-10",
+          "context_window": 1024000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "anthropic/claude-fable-5.2",
@@ -966,6 +1618,13 @@
           "release_date": "2026-11-09",
           "context_window": 1000000,
           "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
           "recommended": true
         },
         {
@@ -974,7 +1633,45 @@
           "family": "anthropic",
           "release_date": "2026-11-09",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "meta/muse-ember",
+          "name": "Meta: Muse Ember",
+          "family": "meta",
+          "release_date": "2026-11-09",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "thinkingmachines/inkling-2-small",
+          "name": "Thinking Machines: Inkling 2 Small",
+          "family": "thinkingmachines",
+          "release_date": "2026-11-09",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "liquid/lfm-3-1.7b",
@@ -990,6 +1687,14 @@
           "family": "liquid",
           "release_date": "2026-11-06",
           "context_window": 262144,
+          "reasoning": true
+        },
+        {
+          "id": "kt/midm-k-3.0-pro",
+          "name": "KT: Mi:dm K 3.0 Pro",
+          "family": "kt",
+          "release_date": "2026-11-05",
+          "context_window": 261795,
           "reasoning": true
         },
         {
@@ -1009,14 +1714,6 @@
           "reasoning": true
         },
         {
-          "id": "kt/midm-k-3.0-pro",
-          "name": "KT: Mi:dm K 3.0 Pro",
-          "family": "kt",
-          "release_date": "2026-11-05",
-          "context_window": 261795,
-          "reasoning": true
-        },
-        {
           "id": "ricursiveai/ripple-65b-preview",
           "name": "Ricursive: Ripple 65B Preview",
           "family": "ricursiveai",
@@ -1030,15 +1727,12 @@
           "family": "tencent",
           "release_date": "2026-11-04",
           "context_window": 1048576,
-          "reasoning": true
-        },
-        {
-          "id": "z-ai/glm-5.3-flashx-legal",
-          "name": "Z.ai: GLM 5.3 FlashX Legal",
-          "family": "z-ai",
-          "release_date": "2026-11-02",
-          "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "high"
+          ]
         },
         {
           "id": "motif-technologies/motif-3",
@@ -1049,12 +1743,34 @@
           "reasoning": true
         },
         {
+          "id": "z-ai/glm-5.3-flashx-legal",
+          "name": "Z.ai: GLM 5.3 FlashX Legal",
+          "family": "z-ai",
+          "release_date": "2026-11-02",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "high",
+            "max"
+          ]
+        },
+        {
           "id": "particle-ai/particle-1",
           "name": "Particle AI: Particle-1",
           "family": "particle-ai",
           "release_date": "2026-10-28",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "openai/gpt-6.1-terra",
@@ -1062,23 +1778,15 @@
           "family": "openai",
           "release_date": "2026-10-26",
           "context_window": 1050000,
-          "reasoning": true
-        },
-        {
-          "id": "openai/gpt-6.1-terra-pro",
-          "name": "OpenAI: GPT-6.1 Terra Pro",
-          "family": "openai",
-          "release_date": "2026-10-26",
-          "context_window": 1050000,
-          "reasoning": true
-        },
-        {
-          "id": "openai/gpt-6.1-terra-pro:batch",
-          "name": "OpenAI: GPT-6.1 Terra Pro (batch)",
-          "family": "openai",
-          "release_date": "2026-10-26",
-          "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "openai/gpt-6.1-terra:batch",
@@ -1086,7 +1794,45 @@
           "family": "openai",
           "release_date": "2026-10-26",
           "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "openai/gpt-6.1-terra-pro",
+          "name": "OpenAI: GPT-6.1 Terra Pro",
+          "family": "openai",
+          "release_date": "2026-10-26",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "openai/gpt-6.1-terra-pro:batch",
+          "name": "OpenAI: GPT-6.1 Terra Pro (batch)",
+          "family": "openai",
+          "release_date": "2026-10-26",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "moonshotai/kimi-k3.1-pro",
@@ -1095,6 +1841,12 @@
           "release_date": "2026-10-23",
           "context_window": 1048576,
           "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+          ],
           "recommended": true
         },
         {
@@ -1103,7 +1855,13 @@
           "family": "moonshotai",
           "release_date": "2026-10-23",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "recursive/flint-v1.0:free",
@@ -1119,7 +1877,14 @@
           "family": "minimax",
           "release_date": "2026-10-19",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "deepseek/deepseek-v4.1-flash-1017",
@@ -1128,6 +1893,12 @@
           "release_date": "2026-10-17",
           "context_window": 1048576,
           "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+          ],
           "recommended": true
         },
         {
@@ -1136,7 +1907,13 @@
           "family": "deepseek",
           "release_date": "2026-10-17",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "elorian/glimpse",
@@ -1144,14 +1921,6 @@
           "family": "elorian",
           "release_date": "2026-10-17",
           "context_window": 262144,
-          "reasoning": true
-        },
-        {
-          "id": "reflection/beam-1.0-501b-a23b",
-          "name": "Reflection: Beam 1.0 501B A23B",
-          "family": "reflection",
-          "release_date": "2026-10-16",
-          "context_window": 1048576,
           "reasoning": true
         },
         {
@@ -1163,12 +1932,33 @@
           "reasoning": true
         },
         {
+          "id": "reflection/beam-1.0-501b-a23b",
+          "name": "Reflection: Beam 1.0 501B A23B",
+          "family": "reflection",
+          "release_date": "2026-10-16",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
           "id": "meta/muse-spark-open",
           "name": "Meta: Muse Spark Open",
           "family": "meta",
           "release_date": "2026-10-15",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "nvidia/nemotron-3.5-super-vl",
@@ -1192,7 +1982,12 @@
           "family": "google",
           "release_date": "2026-10-13",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "google/gemini-4-argon:batch",
@@ -1200,7 +1995,12 @@
           "family": "google",
           "release_date": "2026-10-13",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "liquid/lfm-2.5-24b-a2b",
@@ -1216,7 +2016,15 @@
           "family": "meta",
           "release_date": "2026-10-12",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "stepfun/step-5-preview",
@@ -1224,7 +2032,12 @@
           "family": "stepfun",
           "release_date": "2026-10-08",
           "context_window": 262144,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "anthropic/claude-haiku-5.5",
@@ -1232,7 +2045,15 @@
           "family": "anthropic",
           "release_date": "2026-10-07",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "anthropic/claude-haiku-5.5:batch",
@@ -1240,7 +2061,28 @@
           "family": "anthropic",
           "release_date": "2026-10-07",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "google/gemini-nano-banana-2.1",
+          "name": "Google: Nano Banana 2.1",
+          "family": "google",
+          "release_date": "2026-10-06",
+          "context_window": 65536,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "minimal",
+            "high"
+          ]
         },
         {
           "id": "mistralai/mistral-large-4-0",
@@ -1249,15 +2091,11 @@
           "release_date": "2026-10-06",
           "context_window": 1048576,
           "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "high"
+          ],
           "recommended": true
-        },
-        {
-          "id": "google/gemini-nano-banana-2.1",
-          "name": "Google: Nano Banana 2.1",
-          "family": "google",
-          "release_date": "2026-10-06",
-          "context_window": 65536,
-          "reasoning": true
         },
         {
           "id": "inclusionai/ling-3.1-flash",
@@ -1273,23 +2111,14 @@
           "family": "openai",
           "release_date": "2026-09-29",
           "context_window": 1050000,
-          "reasoning": true
-        },
-        {
-          "id": "openai/gpt-6.1-sol-pro",
-          "name": "OpenAI: GPT-6.1 Sol Pro",
-          "family": "openai",
-          "release_date": "2026-09-29",
-          "context_window": 1050000,
-          "reasoning": true
-        },
-        {
-          "id": "openai/gpt-6.1-sol-pro:batch",
-          "name": "OpenAI: GPT-6.1 Sol Pro (batch)",
-          "family": "openai",
-          "release_date": "2026-09-29",
-          "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "openai/gpt-6.1-sol:batch",
@@ -1297,7 +2126,44 @@
           "family": "openai",
           "release_date": "2026-09-29",
           "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "openai/gpt-6.1-sol-pro",
+          "name": "OpenAI: GPT-6.1 Sol Pro",
+          "family": "openai",
+          "release_date": "2026-09-29",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "openai/gpt-6.1-sol-pro:batch",
+          "name": "OpenAI: GPT-6.1 Sol Pro (batch)",
+          "family": "openai",
+          "release_date": "2026-09-29",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "anthropic/claude-sonnet-5.5",
@@ -1305,7 +2171,14 @@
           "family": "anthropic",
           "release_date": "2026-09-28",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "anthropic/claude-sonnet-5.5:batch",
@@ -1313,7 +2186,29 @@
           "family": "anthropic",
           "release_date": "2026-09-28",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "perceptron/perceptron-mk1.5",
+          "name": "Perceptron: Perceptron Mk1.5",
+          "family": "perceptron",
+          "release_date": "2026-09-25",
+          "context_window": 36864,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "typesafe/jev-router",
@@ -1324,44 +2219,18 @@
           "reasoning": true
         },
         {
-          "id": "perceptron/perceptron-mk1.5",
-          "name": "Perceptron: Perceptron Mk1.5",
-          "family": "perceptron",
-          "release_date": "2026-09-25",
-          "context_window": 36864,
-          "reasoning": true
-        },
-        {
           "id": "fireworks/ember-1",
           "name": "Fireworks: Ember-1",
           "family": "fireworks",
           "release_date": "2026-09-24",
           "context_window": 1048576,
-          "reasoning": true
-        },
-        {
-          "id": "qwen/qwen3.8-max-prime",
-          "name": "Qwen: Qwen3.8 Max Prime",
-          "family": "qwen",
-          "release_date": "2026-09-23",
-          "context_window": 1000000,
-          "reasoning": true
-        },
-        {
-          "id": "z-ai/glm-5.3-prime",
-          "name": "Z.ai: GLM 5.3 Prime",
-          "family": "z-ai",
-          "release_date": "2026-09-23",
-          "context_window": 1000000,
-          "reasoning": true
-        },
-        {
-          "id": "upstage/solar-mini4",
-          "name": "Upstage: Solar Mini 4",
-          "family": "upstage",
-          "release_date": "2026-09-23",
-          "context_window": 524288,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "aion-labs/aion-3.5",
@@ -1369,7 +2238,12 @@
           "family": "aion-labs",
           "release_date": "2026-09-23",
           "context_window": 262144,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "aion-labs/aion-3.5-mini",
@@ -1377,71 +2251,57 @@
           "family": "aion-labs",
           "release_date": "2026-09-23",
           "context_window": 262144,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "high",
+            "max"
+          ]
         },
         {
-          "id": "openai/gpt-6-luna",
-          "name": "OpenAI: GPT-6 Luna",
-          "family": "openai",
-          "release_date": "2026-09-22",
-          "context_window": 1050000,
-          "reasoning": true
+          "id": "qwen/qwen3.8-max-prime",
+          "name": "Qwen: Qwen3.8 Max Prime",
+          "family": "qwen",
+          "release_date": "2026-09-23",
+          "context_window": 1000000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
-          "id": "openai/gpt-6-luna-pro",
-          "name": "OpenAI: GPT-6 Luna Pro",
-          "family": "openai",
-          "release_date": "2026-09-22",
-          "context_window": 1050000,
-          "reasoning": true
+          "id": "upstage/solar-mini4",
+          "name": "Upstage: Solar Mini 4",
+          "family": "upstage",
+          "release_date": "2026-09-23",
+          "context_window": 524288,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
-          "id": "openai/gpt-6-luna-pro:batch",
-          "name": "OpenAI: GPT-6 Luna Pro (batch)",
-          "family": "openai",
-          "release_date": "2026-09-22",
-          "context_window": 1050000,
-          "reasoning": true
-        },
-        {
-          "id": "openai/gpt-6-luna:batch",
-          "name": "OpenAI: GPT-6 Luna (batch)",
-          "family": "openai",
-          "release_date": "2026-09-22",
-          "context_window": 1050000,
-          "reasoning": true
-        },
-        {
-          "id": "openai/gpt-6-sol",
-          "name": "OpenAI: GPT-6 Sol",
-          "family": "openai",
-          "release_date": "2026-09-22",
-          "context_window": 1050000,
-          "reasoning": true
-        },
-        {
-          "id": "openai/gpt-6-sol-pro",
-          "name": "OpenAI: GPT-6 Sol Pro",
-          "family": "openai",
-          "release_date": "2026-09-22",
-          "context_window": 1050000,
-          "reasoning": true
-        },
-        {
-          "id": "openai/gpt-6-sol-pro:batch",
-          "name": "OpenAI: GPT-6 Sol Pro (batch)",
-          "family": "openai",
-          "release_date": "2026-09-22",
-          "context_window": 1050000,
-          "reasoning": true
-        },
-        {
-          "id": "openai/gpt-6-sol:batch",
-          "name": "OpenAI: GPT-6 Sol (batch)",
-          "family": "openai",
-          "release_date": "2026-09-22",
-          "context_window": 1050000,
-          "reasoning": true
+          "id": "z-ai/glm-5.3-prime",
+          "name": "Z.ai: GLM 5.3 Prime",
+          "family": "z-ai",
+          "release_date": "2026-09-23",
+          "context_window": 1000000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "anthropic/claude-opus-5.5",
@@ -1449,7 +2309,14 @@
           "family": "anthropic",
           "release_date": "2026-09-22",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "anthropic/claude-opus-5.5:batch",
@@ -1457,7 +2324,14 @@
           "family": "anthropic",
           "release_date": "2026-09-22",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "cohere/command-a-plus",
@@ -1466,6 +2340,171 @@
           "release_date": "2026-09-22",
           "context_window": 192000,
           "reasoning": true
+        },
+        {
+          "id": "openai/gpt-6-luna",
+          "name": "OpenAI: GPT-6 Luna",
+          "family": "openai",
+          "release_date": "2026-09-22",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "openai/gpt-6-luna:batch",
+          "name": "OpenAI: GPT-6 Luna (batch)",
+          "family": "openai",
+          "release_date": "2026-09-22",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "openai/gpt-6-luna-pro",
+          "name": "OpenAI: GPT-6 Luna Pro",
+          "family": "openai",
+          "release_date": "2026-09-22",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "openai/gpt-6-luna-pro:batch",
+          "name": "OpenAI: GPT-6 Luna Pro (batch)",
+          "family": "openai",
+          "release_date": "2026-09-22",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "openai/gpt-6-sol",
+          "name": "OpenAI: GPT-6 Sol",
+          "family": "openai",
+          "release_date": "2026-09-22",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "openai/gpt-6-sol:batch",
+          "name": "OpenAI: GPT-6 Sol (batch)",
+          "family": "openai",
+          "release_date": "2026-09-22",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "openai/gpt-6-sol-pro",
+          "name": "OpenAI: GPT-6 Sol Pro",
+          "family": "openai",
+          "release_date": "2026-09-22",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "openai/gpt-6-sol-pro:batch",
+          "name": "OpenAI: GPT-6 Sol Pro (batch)",
+          "family": "openai",
+          "release_date": "2026-09-22",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "qwen/qwen3.8-omni-flash",
+          "name": "Qwen: Qwen3.8 Omni Flash",
+          "family": "qwen",
+          "release_date": "2026-09-21",
+          "context_window": 1000000,
+          "reasoning": true
+        },
+        {
+          "id": "x-ai/grok-4.7",
+          "name": "SpaceXSI: Grok 4.7",
+          "family": "x-ai",
+          "release_date": "2026-09-21",
+          "context_window": 500000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ],
+          "recommended": true
+        },
+        {
+          "id": "x-ai/grok-4.7:batch",
+          "name": "SpaceXSI: Grok 4.7 (batch)",
+          "family": "x-ai",
+          "release_date": "2026-09-21",
+          "context_window": 500000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "xiaomi/mimo-v2.6-flash",
@@ -1492,29 +2531,17 @@
           "reasoning": true
         },
         {
-          "id": "qwen/qwen3.8-omni-flash",
-          "name": "Qwen: Qwen3.8 Omni Flash",
-          "family": "qwen",
-          "release_date": "2026-09-21",
-          "context_window": 1000000,
-          "reasoning": true
-        },
-        {
-          "id": "x-ai/grok-4.7",
-          "name": "SpaceXSI: Grok 4.7",
-          "family": "x-ai",
-          "release_date": "2026-09-21",
-          "context_window": 500000,
+          "id": "prism-ml/ternary-bonsai-2-27b",
+          "name": "PrismML: Ternary Bonsai 2 27B",
+          "family": "prism-ml",
+          "release_date": "2026-09-18",
+          "context_window": 262144,
           "reasoning": true,
-          "recommended": true
-        },
-        {
-          "id": "x-ai/grok-4.7:batch",
-          "name": "SpaceXSI: Grok 4.7 (batch)",
-          "family": "x-ai",
-          "release_date": "2026-09-21",
-          "context_window": 500000,
-          "reasoning": true
+          "reasoning_levels": [
+            "none",
+            "medium",
+            "xhigh"
+          ]
         },
         {
           "id": "z-ai/glm-5.3-flashx",
@@ -1522,15 +2549,12 @@
           "family": "z-ai",
           "release_date": "2026-09-18",
           "context_window": 1048576,
-          "reasoning": true
-        },
-        {
-          "id": "prism-ml/ternary-bonsai-2-27b",
-          "name": "PrismML: Ternary Bonsai 2 27B",
-          "family": "prism-ml",
-          "release_date": "2026-09-18",
-          "context_window": 262144,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "~deepseek/deepseek-flash-latest",
@@ -1538,7 +2562,13 @@
           "family": "~deepseek",
           "release_date": "2026-09-14",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "~deepseek/deepseek-pro-latest",
@@ -1546,39 +2576,13 @@
           "family": "~deepseek",
           "release_date": "2026-09-14",
           "context_window": 1048576,
-          "reasoning": true
-        },
-        {
-          "id": "~openai/gpt-astra-latest",
-          "name": "OpenAI: GPT Astra Latest",
-          "family": "~openai",
-          "release_date": "2026-09-11",
-          "context_window": 1050000,
-          "reasoning": true
-        },
-        {
-          "id": "~openai/gpt-luna-latest",
-          "name": "OpenAI: GPT Luna Latest",
-          "family": "~openai",
-          "release_date": "2026-09-11",
-          "context_window": 1050000,
-          "reasoning": true
-        },
-        {
-          "id": "~openai/gpt-sol-latest",
-          "name": "OpenAI: GPT Sol Latest",
-          "family": "~openai",
-          "release_date": "2026-09-11",
-          "context_window": 1050000,
-          "reasoning": true
-        },
-        {
-          "id": "~openai/gpt-terra-latest",
-          "name": "OpenAI: GPT Terra Latest",
-          "family": "~openai",
-          "release_date": "2026-09-11",
-          "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "sakana/fugu-max",
@@ -1586,7 +2590,12 @@
           "family": "sakana",
           "release_date": "2026-09-11",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "sakana/fugu-ultra-v2",
@@ -1594,7 +2603,74 @@
           "family": "sakana",
           "release_date": "2026-09-11",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "~openai/gpt-astra-latest",
+          "name": "OpenAI: GPT Astra Latest",
+          "family": "~openai",
+          "release_date": "2026-09-11",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "~openai/gpt-luna-latest",
+          "name": "OpenAI: GPT Luna Latest",
+          "family": "~openai",
+          "release_date": "2026-09-11",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "~openai/gpt-sol-latest",
+          "name": "OpenAI: GPT Sol Latest",
+          "family": "~openai",
+          "release_date": "2026-09-11",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "~openai/gpt-terra-latest",
+          "name": "OpenAI: GPT Terra Latest",
+          "family": "~openai",
+          "release_date": "2026-09-11",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "deepseek/deepseek-v4.1-flash",
@@ -1602,7 +2678,13 @@
           "family": "deepseek",
           "release_date": "2026-09-10",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "deepseek/deepseek-v4.1-flash:batch",
@@ -1610,7 +2692,13 @@
           "family": "deepseek",
           "release_date": "2026-09-10",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "inclusionai/ling-3.0-flash-vl",
@@ -1626,23 +2714,14 @@
           "family": "openai",
           "release_date": "2026-09-04",
           "context_window": 1050000,
-          "reasoning": true
-        },
-        {
-          "id": "openai/gpt-6-astra-pro",
-          "name": "OpenAI: GPT-6 Astra Pro",
-          "family": "openai",
-          "release_date": "2026-09-04",
-          "context_window": 1050000,
-          "reasoning": true
-        },
-        {
-          "id": "openai/gpt-6-astra-pro:batch",
-          "name": "OpenAI: GPT-6 Astra Pro (batch)",
-          "family": "openai",
-          "release_date": "2026-09-04",
-          "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "openai/gpt-6-astra:batch",
@@ -1650,7 +2729,44 @@
           "family": "openai",
           "release_date": "2026-09-04",
           "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "openai/gpt-6-astra-pro",
+          "name": "OpenAI: GPT-6 Astra Pro",
+          "family": "openai",
+          "release_date": "2026-09-04",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "openai/gpt-6-astra-pro:batch",
+          "name": "OpenAI: GPT-6 Astra Pro (batch)",
+          "family": "openai",
+          "release_date": "2026-09-04",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "qwen/qwen3.8-max-0902",
@@ -1658,7 +2774,14 @@
           "family": "qwen",
           "release_date": "2026-09-03",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "qwen/qwen3.8-max-0902:batch",
@@ -1666,7 +2789,14 @@
           "family": "qwen",
           "release_date": "2026-09-03",
           "context_window": 262144,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "google/gemini-3.8-flash",
@@ -1674,7 +2804,12 @@
           "family": "google",
           "release_date": "2026-09-02",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "google/gemini-3.8-flash:batch",
@@ -1682,7 +2817,12 @@
           "family": "google",
           "release_date": "2026-09-02",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "meta/muse-spark-1.3",
@@ -1690,7 +2830,15 @@
           "family": "meta",
           "release_date": "2026-09-02",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "meta/muse-spark-1.3-contributor",
@@ -1698,7 +2846,15 @@
           "family": "meta",
           "release_date": "2026-09-02",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "anthropic/claude-fable-5.1",
@@ -1706,7 +2862,14 @@
           "family": "anthropic",
           "release_date": "2026-09-01",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "anthropic/claude-fable-5.1:batch",
@@ -1714,7 +2877,14 @@
           "family": "anthropic",
           "release_date": "2026-09-01",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "ibm-granite/granite-4.2-8b",
@@ -1722,7 +2892,12 @@
           "family": "ibm-granite",
           "release_date": "2026-08-31",
           "context_window": 131072,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "high"
+          ]
         },
         {
           "id": "tencent/hy4-preview",
@@ -1730,7 +2905,12 @@
           "family": "tencent",
           "release_date": "2026-08-28",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "high"
+          ]
         },
         {
           "id": "~z-ai/glm-flash-latest",
@@ -1738,23 +2918,12 @@
           "family": "~z-ai",
           "release_date": "2026-08-27",
           "context_window": 1048576,
-          "reasoning": true
-        },
-        {
-          "id": "z-ai/glm-5.3-flash",
-          "name": "Z.ai: GLM 5.3 Flash",
-          "family": "z-ai",
-          "release_date": "2026-08-26",
-          "context_window": 1048576,
-          "reasoning": true
-        },
-        {
-          "id": "z-ai/glm-5.3-flash:batch",
-          "name": "Z.ai: GLM 5.3 Flash (batch)",
-          "family": "z-ai",
-          "release_date": "2026-08-26",
-          "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "qwen/qwen3.8-flash",
@@ -1765,12 +2934,44 @@
           "reasoning": true
         },
         {
+          "id": "z-ai/glm-5.3-flash",
+          "name": "Z.ai: GLM 5.3 Flash",
+          "family": "z-ai",
+          "release_date": "2026-08-26",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "high",
+            "max"
+          ]
+        },
+        {
+          "id": "z-ai/glm-5.3-flash:batch",
+          "name": "Z.ai: GLM 5.3 Flash (batch)",
+          "family": "z-ai",
+          "release_date": "2026-08-26",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "high",
+            "max"
+          ]
+        },
+        {
           "id": "deepseek/deepseek-v4-flash-vision-exp",
           "name": "DeepSeek: DeepSeek V4 Flash Vision Exp",
           "family": "deepseek",
           "release_date": "2026-08-21",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "meta/muse-spark-1.2-contributor",
@@ -1778,7 +2979,14 @@
           "family": "meta",
           "release_date": "2026-08-21",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "~z-ai/glm-latest",
@@ -1786,7 +2994,12 @@
           "family": "~z-ai",
           "release_date": "2026-08-19",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "z-ai/glm-5.3",
@@ -1794,7 +3007,12 @@
           "family": "z-ai",
           "release_date": "2026-08-18",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "z-ai/glm-5.3:batch",
@@ -1802,7 +3020,12 @@
           "family": "z-ai",
           "release_date": "2026-08-18",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "qwen/qwen3.8-27b",
@@ -1810,7 +3033,13 @@
           "family": "qwen",
           "release_date": "2026-08-14",
           "context_window": 1024000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "xhigh"
+          ]
         },
         {
           "id": "qwen/qwen3.8-27b:batch",
@@ -1818,7 +3047,13 @@
           "family": "qwen",
           "release_date": "2026-08-14",
           "context_window": 262144,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "xhigh"
+          ]
         },
         {
           "id": "google/gemini-3.7-flash",
@@ -1826,7 +3061,12 @@
           "family": "google",
           "release_date": "2026-08-13",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "google/gemini-3.7-flash:batch",
@@ -1834,39 +3074,12 @@
           "family": "google",
           "release_date": "2026-08-13",
           "context_window": 1048576,
-          "reasoning": true
-        },
-        {
-          "id": "deepseek/deepseek-v4-pro-0813",
-          "name": "DeepSeek: DeepSeek V4 Pro 0813",
-          "family": "deepseek",
-          "release_date": "2026-08-12",
-          "context_window": 1048576,
-          "reasoning": true
-        },
-        {
-          "id": "qwen/qwen3.8-2.4t-a95b",
-          "name": "Qwen: Qwen3.8 2.4T A95B",
-          "family": "qwen",
-          "release_date": "2026-08-12",
-          "context_window": 1000000,
-          "reasoning": true
-        },
-        {
-          "id": "x-ai/grok-4.6",
-          "name": "SpaceXSI: Grok 4.6",
-          "family": "x-ai",
-          "release_date": "2026-08-12",
-          "context_window": 500000,
-          "reasoning": true
-        },
-        {
-          "id": "x-ai/grok-4.6:batch",
-          "name": "SpaceXSI: Grok 4.6 (batch)",
-          "family": "x-ai",
-          "release_date": "2026-08-12",
-          "context_window": 500000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "bytedance-seed/seed-2-1-turbo",
@@ -1877,12 +3090,79 @@
           "reasoning": true
         },
         {
+          "id": "deepseek/deepseek-v4-pro-0813",
+          "name": "DeepSeek: DeepSeek V4 Pro 0813",
+          "family": "deepseek",
+          "release_date": "2026-08-12",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+          ]
+        },
+        {
+          "id": "qwen/qwen3.8-2.4t-a95b",
+          "name": "Qwen: Qwen3.8 2.4T A95B",
+          "family": "qwen",
+          "release_date": "2026-08-12",
+          "context_window": 1000000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "xhigh"
+          ]
+        },
+        {
+          "id": "x-ai/grok-4.6",
+          "name": "SpaceXSI: Grok 4.6",
+          "family": "x-ai",
+          "release_date": "2026-08-12",
+          "context_window": 500000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        {
+          "id": "x-ai/grok-4.6:batch",
+          "name": "SpaceXSI: Grok 4.6 (batch)",
+          "family": "x-ai",
+          "release_date": "2026-08-12",
+          "context_window": 500000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        {
           "id": "nvidia/nemotron-3.5-lightning",
           "name": "NVIDIA: Nemotron 3.5 Lightning",
           "family": "nvidia",
           "release_date": "2026-08-11",
           "context_window": 1048576,
           "reasoning": true
+        },
+        {
+          "id": "sakana/sakana-namazu",
+          "name": "Sakana: Sakana Namazu",
+          "family": "sakana",
+          "release_date": "2026-08-11",
+          "context_window": 262144,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "high"
+          ]
         },
         {
           "id": "nvidia/nemotron-3.5-lightning:free",
@@ -1893,20 +3173,21 @@
           "reasoning": true
         },
         {
-          "id": "sakana/sakana-namazu",
-          "name": "Sakana: Sakana Namazu",
-          "family": "sakana",
-          "release_date": "2026-08-11",
-          "context_window": 262144,
-          "reasoning": true
-        },
-        {
           "id": "upstage/solar-pro4",
           "name": "Upstage: Solar Pro 4",
           "family": "upstage",
           "release_date": "2026-08-10",
           "context_window": 524288,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "meta/muse-glimmer-30b",
@@ -1914,7 +3195,13 @@
           "family": "meta",
           "release_date": "2026-08-09",
           "context_window": 131072,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "meta/muse-glimmer-30b:batch",
@@ -1922,7 +3209,13 @@
           "family": "meta",
           "release_date": "2026-08-09",
           "context_window": 131072,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "meta/muse-spark-1.2",
@@ -1930,7 +3223,14 @@
           "family": "meta",
           "release_date": "2026-08-05",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "~deepseek/deepseek-v4-flash-latest",
@@ -1938,7 +3238,13 @@
           "family": "~deepseek",
           "release_date": "2026-08-01",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "deepseek/deepseek-v4-flash-0731",
@@ -1946,7 +3252,13 @@
           "family": "deepseek",
           "release_date": "2026-07-31",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "deepseek/deepseek-v4-flash-0731:batch",
@@ -1954,7 +3266,13 @@
           "family": "deepseek",
           "release_date": "2026-07-31",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "thinkingmachines/inkling-small",
@@ -1962,7 +3280,15 @@
           "family": "thinkingmachines",
           "release_date": "2026-07-30",
           "context_window": 524288,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "thinkingmachines/inkling-small:batch",
@@ -1970,7 +3296,15 @@
           "family": "thinkingmachines",
           "release_date": "2026-07-30",
           "context_window": 524288,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "qwen/qwen3.7-flash",
@@ -1986,7 +3320,15 @@
           "family": "anthropic",
           "release_date": "2026-07-24",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "anthropic/claude-opus-5:batch",
@@ -1994,7 +3336,15 @@
           "family": "anthropic",
           "release_date": "2026-07-24",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "inclusionai/ling-3.0-flash",
@@ -2005,28 +3355,18 @@
           "reasoning": true
         },
         {
-          "id": "google/gemini-3.5-flash-lite",
-          "name": "Google: Gemini 3.5 Flash Lite",
-          "family": "google",
-          "release_date": "2026-07-21",
-          "context_window": 1048576,
-          "reasoning": true
-        },
-        {
-          "id": "google/gemini-3.5-flash-lite:batch",
-          "name": "Google: Gemini 3.5 Flash Lite (batch)",
-          "family": "google",
-          "release_date": "2026-07-21",
-          "context_window": 1048576,
-          "reasoning": true
-        },
-        {
           "id": "google/gemini-3.6-flash",
           "name": "Google: Gemini 3.6 Flash",
           "family": "google",
           "release_date": "2026-07-21",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "google/gemini-3.6-flash:batch",
@@ -2034,7 +3374,41 @@
           "family": "google",
           "release_date": "2026-07-21",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "google/gemini-3.5-flash-lite",
+          "name": "Google: Gemini 3.5 Flash Lite",
+          "family": "google",
+          "release_date": "2026-07-21",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "google/gemini-3.5-flash-lite:batch",
+          "name": "Google: Gemini 3.5 Flash Lite (batch)",
+          "family": "google",
+          "release_date": "2026-07-21",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "openrouter/auto-beta",
@@ -2050,7 +3424,15 @@
           "family": "thinkingmachines",
           "release_date": "2026-07-17",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "meta/muse-spark-1.1",
@@ -2058,7 +3440,14 @@
           "family": "meta",
           "release_date": "2026-07-16",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "moonshotai/kimi-k3",
@@ -2066,7 +3455,13 @@
           "family": "moonshotai",
           "release_date": "2026-07-16",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "moonshotai/kimi-k3:batch",
@@ -2074,7 +3469,13 @@
           "family": "moonshotai",
           "release_date": "2026-07-16",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "openai/gpt-5.6-luna",
@@ -2082,23 +3483,15 @@
           "family": "openai",
           "release_date": "2026-07-09",
           "context_window": 1050000,
-          "reasoning": true
-        },
-        {
-          "id": "openai/gpt-5.6-luna-pro",
-          "name": "OpenAI: GPT-5.6 Luna Pro",
-          "family": "openai",
-          "release_date": "2026-07-09",
-          "context_window": 1050000,
-          "reasoning": true
-        },
-        {
-          "id": "openai/gpt-5.6-luna-pro:batch",
-          "name": "OpenAI: GPT-5.6 Luna Pro (batch)",
-          "family": "openai",
-          "release_date": "2026-07-09",
-          "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "openai/gpt-5.6-luna:batch",
@@ -2106,7 +3499,47 @@
           "family": "openai",
           "release_date": "2026-07-09",
           "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "openai/gpt-5.6-luna-pro",
+          "name": "OpenAI: GPT-5.6 Luna Pro",
+          "family": "openai",
+          "release_date": "2026-07-09",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "openai/gpt-5.6-luna-pro:batch",
+          "name": "OpenAI: GPT-5.6 Luna Pro (batch)",
+          "family": "openai",
+          "release_date": "2026-07-09",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "openai/gpt-5.6-sol",
@@ -2114,23 +3547,15 @@
           "family": "openai",
           "release_date": "2026-07-09",
           "context_window": 1050000,
-          "reasoning": true
-        },
-        {
-          "id": "openai/gpt-5.6-sol-pro",
-          "name": "OpenAI: GPT-5.6 Sol Pro",
-          "family": "openai",
-          "release_date": "2026-07-09",
-          "context_window": 1050000,
-          "reasoning": true
-        },
-        {
-          "id": "openai/gpt-5.6-sol-pro:batch",
-          "name": "OpenAI: GPT-5.6 Sol Pro (batch)",
-          "family": "openai",
-          "release_date": "2026-07-09",
-          "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "openai/gpt-5.6-sol:batch",
@@ -2138,7 +3563,47 @@
           "family": "openai",
           "release_date": "2026-07-09",
           "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "openai/gpt-5.6-sol-pro",
+          "name": "OpenAI: GPT-5.6 Sol Pro",
+          "family": "openai",
+          "release_date": "2026-07-09",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "openai/gpt-5.6-sol-pro:batch",
+          "name": "OpenAI: GPT-5.6 Sol Pro (batch)",
+          "family": "openai",
+          "release_date": "2026-07-09",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "openai/gpt-5.6-terra",
@@ -2146,23 +3611,15 @@
           "family": "openai",
           "release_date": "2026-07-09",
           "context_window": 1050000,
-          "reasoning": true
-        },
-        {
-          "id": "openai/gpt-5.6-terra-pro",
-          "name": "OpenAI: GPT-5.6 Terra Pro",
-          "family": "openai",
-          "release_date": "2026-07-09",
-          "context_window": 1050000,
-          "reasoning": true
-        },
-        {
-          "id": "openai/gpt-5.6-terra-pro:batch",
-          "name": "OpenAI: GPT-5.6 Terra Pro (batch)",
-          "family": "openai",
-          "release_date": "2026-07-09",
-          "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "openai/gpt-5.6-terra:batch",
@@ -2170,7 +3627,47 @@
           "family": "openai",
           "release_date": "2026-07-09",
           "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "openai/gpt-5.6-terra-pro",
+          "name": "OpenAI: GPT-5.6 Terra Pro",
+          "family": "openai",
+          "release_date": "2026-07-09",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "openai/gpt-5.6-terra-pro:batch",
+          "name": "OpenAI: GPT-5.6 Terra Pro (batch)",
+          "family": "openai",
+          "release_date": "2026-07-09",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "x-ai/grok-4.5",
@@ -2178,7 +3675,12 @@
           "family": "x-ai",
           "release_date": "2026-07-08",
           "context_window": 500000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "~x-ai/grok-latest",
@@ -2186,7 +3688,13 @@
           "family": "~x-ai",
           "release_date": "2026-07-08",
           "context_window": 500000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "aion-labs/aion-3.0",
@@ -2210,7 +3718,12 @@
           "family": "tencent",
           "release_date": "2026-07-06",
           "context_window": 262144,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "high"
+          ]
         },
         {
           "id": "anthropic/claude-sonnet-5",
@@ -2218,7 +3731,15 @@
           "family": "anthropic",
           "release_date": "2026-06-30",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "anthropic/claude-sonnet-5:batch",
@@ -2226,7 +3747,15 @@
           "family": "anthropic",
           "release_date": "2026-06-30",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "sakana/fugu-ultra",
@@ -2234,7 +3763,12 @@
           "family": "sakana",
           "release_date": "2026-06-24",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "z-ai/glm-5.2",
@@ -2242,7 +3776,12 @@
           "family": "z-ai",
           "release_date": "2026-06-16",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "moonshotai/kimi-k2.7-code",
@@ -2258,7 +3797,14 @@
           "family": "anthropic",
           "release_date": "2026-06-09",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "anthropic/claude-fable-5:batch",
@@ -2266,7 +3812,14 @@
           "family": "anthropic",
           "release_date": "2026-06-09",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "~anthropic/claude-fable-latest",
@@ -2274,15 +3827,14 @@
           "family": "~anthropic",
           "release_date": "2026-06-09",
           "context_window": 1000000,
-          "reasoning": true
-        },
-        {
-          "id": "nvidia/nemotron-3-ultra-550b-a55b:free",
-          "name": "NVIDIA: Nemotron 3 Ultra (free)",
-          "family": "nvidia",
-          "release_date": "2026-06-04",
-          "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "nvidia/nemotron-3-ultra-550b-a55b",
@@ -2290,7 +3842,25 @@
           "family": "nvidia",
           "release_date": "2026-06-04",
           "context_window": 262144,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "nvidia/nemotron-3-ultra-550b-a55b:free",
+          "name": "NVIDIA: Nemotron 3 Ultra (free)",
+          "family": "nvidia",
+          "release_date": "2026-06-04",
+          "context_window": 1000000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "qwen/qwen3.7-plus",
@@ -2330,7 +3900,12 @@
           "family": "stepfun",
           "release_date": "2026-05-28",
           "context_window": 256000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "anthropic/claude-opus-4.8",
@@ -2338,7 +3913,15 @@
           "family": "anthropic",
           "release_date": "2026-05-27",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "anthropic/claude-opus-4.8:batch",
@@ -2346,7 +3929,15 @@
           "family": "anthropic",
           "release_date": "2026-05-27",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "qwen/qwen3.7-max",
@@ -2362,7 +3953,13 @@
           "family": "google",
           "release_date": "2026-05-19",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "google/gemini-3.5-flash:batch",
@@ -2370,7 +3967,13 @@
           "family": "google",
           "release_date": "2026-05-19",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "google/gemini-3.1-flash-lite",
@@ -2378,7 +3981,14 @@
           "family": "google",
           "release_date": "2026-05-07",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "google/gemini-3.1-flash-lite:batch",
@@ -2386,7 +3996,14 @@
           "family": "google",
           "release_date": "2026-05-07",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "openai/gpt-chat-latest",
@@ -2396,28 +4013,16 @@
           "context_window": 400000
         },
         {
-          "id": "x-ai/grok-4.3",
-          "name": "SpaceXSI: Grok 4.3",
-          "family": "x-ai",
-          "release_date": "2026-04-30",
-          "context_window": 1000000,
-          "reasoning": true
-        },
-        {
-          "id": "x-ai/grok-4.3:batch",
-          "name": "SpaceXSI: Grok 4.3 (batch)",
-          "family": "x-ai",
-          "release_date": "2026-04-30",
-          "context_window": 1000000,
-          "reasoning": true
-        },
-        {
           "id": "mistralai/mistral-medium-3-5",
           "name": "Mistral: Mistral Medium 3.5",
           "family": "mistralai",
           "release_date": "2026-04-30",
           "context_window": 262144,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "high"
+          ]
         },
         {
           "id": "mistralai/mistral-medium-3-5:batch",
@@ -2425,7 +4030,39 @@
           "family": "mistralai",
           "release_date": "2026-04-30",
           "context_window": 262144,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "high"
+          ]
+        },
+        {
+          "id": "x-ai/grok-4.3",
+          "name": "SpaceXSI: Grok 4.3",
+          "family": "x-ai",
+          "release_date": "2026-04-30",
+          "context_window": 1000000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "x-ai/grok-4.3:batch",
+          "name": "SpaceXSI: Grok 4.3 (batch)",
+          "family": "x-ai",
+          "release_date": "2026-04-30",
+          "context_window": 1000000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
@@ -2433,78 +4070,6 @@
           "family": "nvidia",
           "release_date": "2026-04-28",
           "context_window": 256000,
-          "reasoning": true
-        },
-        {
-          "id": "~google/gemini-flash-latest",
-          "name": "Google: Gemini Flash Latest",
-          "family": "~google",
-          "release_date": "2026-04-27",
-          "context_window": 1048576,
-          "reasoning": true
-        },
-        {
-          "id": "~google/gemini-pro-latest",
-          "name": "Google: Gemini Pro Latest",
-          "family": "~google",
-          "release_date": "2026-04-27",
-          "context_window": 1048576,
-          "reasoning": true
-        },
-        {
-          "id": "~moonshotai/kimi-latest",
-          "name": "MoonshotAI: Kimi Latest",
-          "family": "~moonshotai",
-          "release_date": "2026-04-27",
-          "context_window": 1048576,
-          "reasoning": true
-        },
-        {
-          "id": "qwen/qwen3.5-plus-20260420",
-          "name": "Qwen: Qwen3.5 Plus 2026-04-20",
-          "family": "qwen",
-          "release_date": "2026-04-27",
-          "context_window": 1000000,
-          "reasoning": true
-        },
-        {
-          "id": "qwen/qwen3.6-flash",
-          "name": "Qwen: Qwen3.6 Flash",
-          "family": "qwen",
-          "release_date": "2026-04-27",
-          "context_window": 1000000,
-          "reasoning": true
-        },
-        {
-          "id": "~anthropic/claude-haiku-latest",
-          "name": "Anthropic: Claude Haiku Latest",
-          "family": "~anthropic",
-          "release_date": "2026-04-27",
-          "context_window": 1000000,
-          "reasoning": true
-        },
-        {
-          "id": "~anthropic/claude-sonnet-latest",
-          "name": "Anthropic: Claude Sonnet Latest",
-          "family": "~anthropic",
-          "release_date": "2026-04-27",
-          "context_window": 1000000,
-          "reasoning": true
-        },
-        {
-          "id": "~openai/gpt-mini-latest",
-          "name": "OpenAI: GPT Mini Latest",
-          "family": "~openai",
-          "release_date": "2026-04-27",
-          "context_window": 400000,
-          "reasoning": true
-        },
-        {
-          "id": "qwen/qwen3.6-27b",
-          "name": "Qwen: Qwen3.6 27B",
-          "family": "qwen",
-          "release_date": "2026-04-27",
-          "context_window": 262144,
           "reasoning": true
         },
         {
@@ -2516,36 +4081,115 @@
           "reasoning": true
         },
         {
-          "id": "openai/gpt-5.5",
-          "name": "OpenAI: GPT-5.5",
-          "family": "openai",
-          "release_date": "2026-04-24",
-          "context_window": 1050000,
+          "id": "qwen/qwen3.6-27b",
+          "name": "Qwen: Qwen3.6 27B",
+          "family": "qwen",
+          "release_date": "2026-04-27",
+          "context_window": 262144,
           "reasoning": true
         },
         {
-          "id": "openai/gpt-5.5-pro",
-          "name": "OpenAI: GPT-5.5 Pro",
-          "family": "openai",
-          "release_date": "2026-04-24",
-          "context_window": 1050000,
+          "id": "qwen/qwen3.6-flash",
+          "name": "Qwen: Qwen3.6 Flash",
+          "family": "qwen",
+          "release_date": "2026-04-27",
+          "context_window": 1000000,
           "reasoning": true
         },
         {
-          "id": "openai/gpt-5.5-pro:batch",
-          "name": "OpenAI: GPT-5.5 Pro (batch)",
-          "family": "openai",
-          "release_date": "2026-04-24",
-          "context_window": 1050000,
+          "id": "qwen/qwen3.5-plus-20260420",
+          "name": "Qwen: Qwen3.5 Plus 2026-04-20",
+          "family": "qwen",
+          "release_date": "2026-04-27",
+          "context_window": 1000000,
           "reasoning": true
         },
         {
-          "id": "openai/gpt-5.5:batch",
-          "name": "OpenAI: GPT-5.5 (batch)",
-          "family": "openai",
-          "release_date": "2026-04-24",
-          "context_window": 1050000,
-          "reasoning": true
+          "id": "~anthropic/claude-haiku-latest",
+          "name": "Anthropic: Claude Haiku Latest",
+          "family": "~anthropic",
+          "release_date": "2026-04-27",
+          "context_window": 1000000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "~anthropic/claude-sonnet-latest",
+          "name": "Anthropic: Claude Sonnet Latest",
+          "family": "~anthropic",
+          "release_date": "2026-04-27",
+          "context_window": 1000000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "~google/gemini-flash-latest",
+          "name": "Google: Gemini Flash Latest",
+          "family": "~google",
+          "release_date": "2026-04-27",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        {
+          "id": "~google/gemini-pro-latest",
+          "name": "Google: Gemini Pro Latest",
+          "family": "~google",
+          "release_date": "2026-04-27",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "~moonshotai/kimi-latest",
+          "name": "MoonshotAI: Kimi Latest",
+          "family": "~moonshotai",
+          "release_date": "2026-04-27",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+          ]
+        },
+        {
+          "id": "~openai/gpt-mini-latest",
+          "name": "OpenAI: GPT Mini Latest",
+          "family": "~openai",
+          "release_date": "2026-04-27",
+          "context_window": 400000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "deepseek/deepseek-v4-flash",
@@ -2553,7 +4197,12 @@
           "family": "deepseek",
           "release_date": "2026-04-24",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "deepseek/deepseek-v4-pro",
@@ -2561,7 +4210,68 @@
           "family": "deepseek",
           "release_date": "2026-04-24",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "high",
+            "xhigh"
+          ]
+        },
+        {
+          "id": "openai/gpt-5.5",
+          "name": "OpenAI: GPT-5.5",
+          "family": "openai",
+          "release_date": "2026-04-24",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        {
+          "id": "openai/gpt-5.5:batch",
+          "name": "OpenAI: GPT-5.5 (batch)",
+          "family": "openai",
+          "release_date": "2026-04-24",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        {
+          "id": "openai/gpt-5.5-pro",
+          "name": "OpenAI: GPT-5.5 Pro",
+          "family": "openai",
+          "release_date": "2026-04-24",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        {
+          "id": "openai/gpt-5.5-pro:batch",
+          "name": "OpenAI: GPT-5.5 Pro (batch)",
+          "family": "openai",
+          "release_date": "2026-04-24",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "openrouter/pareto-code",
@@ -2577,7 +4287,14 @@
           "family": "~anthropic",
           "release_date": "2026-04-21",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "moonshotai/kimi-k2.6",
@@ -2593,7 +4310,15 @@
           "family": "anthropic",
           "release_date": "2026-04-16",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "anthropic/claude-opus-4.7:batch",
@@ -2601,7 +4326,15 @@
           "family": "anthropic",
           "release_date": "2026-04-16",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "z-ai/glm-5.1",
@@ -2628,19 +4361,19 @@
           "reasoning": true
         },
         {
-          "id": "qwen/qwen3.6-plus",
-          "name": "Qwen: Qwen3.6 Plus",
-          "family": "qwen",
-          "release_date": "2026-04-02",
-          "context_window": 1000000,
-          "reasoning": true
-        },
-        {
           "id": "google/gemma-4-31b-it",
           "name": "Google: Gemma 4 31B",
           "family": "google",
           "release_date": "2026-04-02",
           "context_window": 262144,
+          "reasoning": true
+        },
+        {
+          "id": "qwen/qwen3.6-plus",
+          "name": "Qwen: Qwen3.6 Plus",
+          "family": "qwen",
+          "release_date": "2026-04-02",
+          "context_window": 1000000,
           "reasoning": true
         },
         {
@@ -2672,7 +4405,8 @@
           "name": "Reka Edge",
           "family": "rekaai",
           "release_date": "2026-03-20",
-          "context_window": 16384
+          "context_window": 16384,
+          "reasoning": true
         },
         {
           "id": "minimax/minimax-m2.7",
@@ -2688,7 +4422,14 @@
           "family": "openai",
           "release_date": "2026-03-17",
           "context_window": 400000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "openai/gpt-5.4-mini:batch",
@@ -2696,7 +4437,14 @@
           "family": "openai",
           "release_date": "2026-03-17",
           "context_window": 400000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "openai/gpt-5.4-nano",
@@ -2704,7 +4452,14 @@
           "family": "openai",
           "release_date": "2026-03-17",
           "context_window": 400000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "openai/gpt-5.4-nano:batch",
@@ -2712,7 +4467,14 @@
           "family": "openai",
           "release_date": "2026-03-17",
           "context_window": 400000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "mistralai/mistral-small-2603",
@@ -2720,7 +4482,11 @@
           "family": "mistralai",
           "release_date": "2026-03-16",
           "context_window": 262144,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "high"
+          ]
         },
         {
           "id": "mistralai/mistral-small-2603:batch",
@@ -2728,7 +4494,11 @@
           "family": "mistralai",
           "release_date": "2026-03-16",
           "context_window": 262144,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "high"
+          ]
         },
         {
           "id": "z-ai/glm-5-turbo",
@@ -2744,7 +4514,12 @@
           "family": "nvidia",
           "release_date": "2026-03-11",
           "context_window": 262144,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium"
+          ]
         },
         {
           "id": "bytedance-seed/seed-2.0-lite",
@@ -2752,7 +4527,14 @@
           "family": "bytedance-seed",
           "release_date": "2026-03-10",
           "context_window": 262144,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "qwen/qwen3.5-9b",
@@ -2768,23 +4550,14 @@
           "family": "openai",
           "release_date": "2026-03-05",
           "context_window": 1050000,
-          "reasoning": true
-        },
-        {
-          "id": "openai/gpt-5.4-pro",
-          "name": "OpenAI: GPT-5.4 Pro",
-          "family": "openai",
-          "release_date": "2026-03-05",
-          "context_window": 1050000,
-          "reasoning": true
-        },
-        {
-          "id": "openai/gpt-5.4-pro:batch",
-          "name": "OpenAI: GPT-5.4 Pro (batch)",
-          "family": "openai",
-          "release_date": "2026-03-05",
-          "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "openai/gpt-5.4:batch",
@@ -2792,7 +4565,40 @@
           "family": "openai",
           "release_date": "2026-03-05",
           "context_window": 1050000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        {
+          "id": "openai/gpt-5.4-pro",
+          "name": "OpenAI: GPT-5.4 Pro",
+          "family": "openai",
+          "release_date": "2026-03-05",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        {
+          "id": "openai/gpt-5.4-pro:batch",
+          "name": "OpenAI: GPT-5.4 Pro (batch)",
+          "family": "openai",
+          "release_date": "2026-03-05",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "google/gemini-3.1-flash-lite-preview",
@@ -2800,7 +4606,14 @@
           "family": "google",
           "release_date": "2026-03-03",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "bytedance-seed/seed-2.0-mini",
@@ -2808,35 +4621,18 @@
           "family": "bytedance-seed",
           "release_date": "2026-02-26",
           "context_window": 262144,
-          "reasoning": true
-        },
-        {
-          "id": "google/gemini-3.1-pro-preview-customtools",
-          "name": "Google: Gemini 3.1 Pro Preview Custom Tools",
-          "family": "google",
-          "release_date": "2026-02-25",
-          "context_window": 1048576,
-          "reasoning": true
-        },
-        {
-          "id": "qwen/qwen3.5-flash-02-23",
-          "name": "Qwen: Qwen3.5-Flash",
-          "family": "qwen",
-          "release_date": "2026-02-25",
-          "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "qwen/qwen3.5-122b-a10b",
           "name": "Qwen: Qwen3.5-122B-A10B",
-          "family": "qwen",
-          "release_date": "2026-02-25",
-          "context_window": 262144,
-          "reasoning": true
-        },
-        {
-          "id": "qwen/qwen3.5-27b",
-          "name": "Qwen: Qwen3.5-27B",
           "family": "qwen",
           "release_date": "2026-02-25",
           "context_window": 262144,
@@ -2851,12 +4647,48 @@
           "reasoning": true
         },
         {
+          "id": "qwen/qwen3.5-27b",
+          "name": "Qwen: Qwen3.5-27B",
+          "family": "qwen",
+          "release_date": "2026-02-25",
+          "context_window": 262144,
+          "reasoning": true
+        },
+        {
+          "id": "qwen/qwen3.5-flash-02-23",
+          "name": "Qwen: Qwen3.5-Flash",
+          "family": "qwen",
+          "release_date": "2026-02-25",
+          "context_window": 1000000,
+          "reasoning": true
+        },
+        {
+          "id": "google/gemini-3.1-pro-preview-customtools",
+          "name": "Google: Gemini 3.1 Pro Preview Custom Tools",
+          "family": "google",
+          "release_date": "2026-02-25",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
           "id": "openai/gpt-5.3-codex",
           "name": "OpenAI: GPT-5.3-Codex",
           "family": "openai",
           "release_date": "2026-02-24",
           "context_window": 400000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "aion-labs/aion-2.0",
@@ -2872,7 +4704,12 @@
           "family": "google",
           "release_date": "2026-02-19",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "google/gemini-3.1-pro-preview:batch",
@@ -2880,7 +4717,12 @@
           "family": "google",
           "release_date": "2026-02-19",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "anthropic/claude-sonnet-4.6",
@@ -2888,7 +4730,14 @@
           "family": "anthropic",
           "release_date": "2026-02-17",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "anthropic/claude-sonnet-4.6:batch",
@@ -2896,6 +4745,21 @@
           "family": "anthropic",
           "release_date": "2026-02-17",
           "context_window": 1000000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "max"
+          ]
+        },
+        {
+          "id": "qwen/qwen3.5-397b-a17b",
+          "name": "Qwen: Qwen3.5 397B A17B",
+          "family": "qwen",
+          "release_date": "2026-02-16",
+          "context_window": 262144,
           "reasoning": true
         },
         {
@@ -2904,14 +4768,6 @@
           "family": "qwen",
           "release_date": "2026-02-16",
           "context_window": 1000000,
-          "reasoning": true
-        },
-        {
-          "id": "qwen/qwen3.5-397b-a17b",
-          "name": "Qwen: Qwen3.5 397B A17B",
-          "family": "qwen",
-          "release_date": "2026-02-16",
-          "context_window": 262144,
           "reasoning": true
         },
         {
@@ -2936,7 +4792,14 @@
           "family": "anthropic",
           "release_date": "2026-02-04",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "anthropic/claude-opus-4.6:batch",
@@ -2944,7 +4807,14 @@
           "family": "anthropic",
           "release_date": "2026-02-04",
           "context_window": 1000000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "max"
+          ]
         },
         {
           "id": "qwen/qwen3-coder-next",
@@ -2970,14 +4840,6 @@
           "reasoning": true
         },
         {
-          "id": "z-ai/glm-4.7-flash",
-          "name": "Z.ai: GLM 4.7 Flash",
-          "family": "z-ai",
-          "release_date": "2026-01-19",
-          "context_window": 131072,
-          "reasoning": true
-        },
-        {
           "id": "openai/gpt-audio",
           "name": "OpenAI: GPT Audio",
           "family": "openai",
@@ -2992,12 +4854,26 @@
           "context_window": 128000
         },
         {
+          "id": "z-ai/glm-4.7-flash",
+          "name": "Z.ai: GLM 4.7 Flash",
+          "family": "z-ai",
+          "release_date": "2026-01-19",
+          "context_window": 131072,
+          "reasoning": true
+        },
+        {
           "id": "openai/gpt-5.2-codex",
           "name": "OpenAI: GPT-5.2-Codex",
           "family": "openai",
           "release_date": "2026-01-14",
           "context_window": 400000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "z-ai/glm-4.7",
@@ -3013,7 +4889,14 @@
           "family": "google",
           "release_date": "2025-12-17",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "google/gemini-3-flash-preview:batch",
@@ -3021,7 +4904,14 @@
           "family": "google",
           "release_date": "2025-12-17",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "nvidia/nemotron-3-nano-30b-a3b",
@@ -3037,23 +4927,14 @@
           "family": "openai",
           "release_date": "2025-12-10",
           "context_window": 400000,
-          "reasoning": true
-        },
-        {
-          "id": "openai/gpt-5.2-pro",
-          "name": "OpenAI: GPT-5.2 Pro",
-          "family": "openai",
-          "release_date": "2025-12-10",
-          "context_window": 400000,
-          "reasoning": true
-        },
-        {
-          "id": "openai/gpt-5.2-pro:batch",
-          "name": "OpenAI: GPT-5.2 Pro (batch)",
-          "family": "openai",
-          "release_date": "2025-12-10",
-          "context_window": 400000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "openai/gpt-5.2:batch",
@@ -3061,7 +4942,14 @@
           "family": "openai",
           "release_date": "2025-12-10",
           "context_window": 400000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "openai/gpt-5.2-chat",
@@ -3069,6 +4957,32 @@
           "family": "openai",
           "release_date": "2025-12-10",
           "context_window": 128000
+        },
+        {
+          "id": "openai/gpt-5.2-pro",
+          "name": "OpenAI: GPT-5.2 Pro",
+          "family": "openai",
+          "release_date": "2025-12-10",
+          "context_window": 400000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        {
+          "id": "openai/gpt-5.2-pro:batch",
+          "name": "OpenAI: GPT-5.2 Pro (batch)",
+          "family": "openai",
+          "release_date": "2025-12-10",
+          "context_window": 400000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "mistralai/devstral-2512",
@@ -3098,7 +5012,13 @@
           "family": "openai",
           "release_date": "2025-12-04",
           "context_window": 400000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
         },
         {
           "id": "amazon/nova-2-lite-v1",
@@ -3137,6 +5057,14 @@
           "context_window": 131072
         },
         {
+          "id": "deepseek/deepseek-v3.2",
+          "name": "DeepSeek: DeepSeek V3.2",
+          "family": "deepseek",
+          "release_date": "2025-12-01",
+          "context_window": 163840,
+          "reasoning": true
+        },
+        {
           "id": "mistralai/mistral-large-2512",
           "name": "Mistral: Mistral Large 3 2512",
           "family": "mistralai",
@@ -3149,14 +5077,6 @@
           "family": "mistralai",
           "release_date": "2025-12-01",
           "context_window": 262144
-        },
-        {
-          "id": "deepseek/deepseek-v3.2",
-          "name": "DeepSeek: DeepSeek V3.2",
-          "family": "deepseek",
-          "release_date": "2025-12-01",
-          "context_window": 163840,
-          "reasoning": true
         },
         {
           "id": "anthropic/claude-opus-4.5",
@@ -3180,23 +5100,13 @@
           "family": "openai",
           "release_date": "2025-11-13",
           "context_window": 400000,
-          "reasoning": true
-        },
-        {
-          "id": "openai/gpt-5.1-codex",
-          "name": "OpenAI: GPT-5.1-Codex",
-          "family": "openai",
-          "release_date": "2025-11-13",
-          "context_window": 400000,
-          "reasoning": true
-        },
-        {
-          "id": "openai/gpt-5.1-codex-mini",
-          "name": "OpenAI: GPT-5.1-Codex-Mini",
-          "family": "openai",
-          "release_date": "2025-11-13",
-          "context_window": 400000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "openai/gpt-5.1:batch",
@@ -3204,7 +5114,39 @@
           "family": "openai",
           "release_date": "2025-11-13",
           "context_window": 400000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "openai/gpt-5.1-codex",
+          "name": "OpenAI: GPT-5.1-Codex",
+          "family": "openai",
+          "release_date": "2025-11-13",
+          "context_window": 400000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "openai/gpt-5.1-codex-mini",
+          "name": "OpenAI: GPT-5.1-Codex-Mini",
+          "family": "openai",
+          "release_date": "2025-11-13",
+          "context_window": 400000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "amazon/nova-premier-v1",
@@ -3257,7 +5199,10 @@
           "family": "openai",
           "release_date": "2025-10-06",
           "context_window": 400000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "high"
+          ]
         },
         {
           "id": "openai/gpt-5-pro:batch",
@@ -3265,7 +5210,10 @@
           "family": "openai",
           "release_date": "2025-10-06",
           "context_window": 400000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "high"
+          ]
         },
         {
           "id": "qwen/qwen3-vl-30b-a3b-instruct",
@@ -3356,39 +5304,13 @@
           "family": "openai",
           "release_date": "2025-08-07",
           "context_window": 400000,
-          "reasoning": true
-        },
-        {
-          "id": "openai/gpt-5-mini",
-          "name": "OpenAI: GPT-5 Mini",
-          "family": "openai",
-          "release_date": "2025-08-07",
-          "context_window": 400000,
-          "reasoning": true
-        },
-        {
-          "id": "openai/gpt-5-mini:batch",
-          "name": "OpenAI: GPT-5 Mini (batch)",
-          "family": "openai",
-          "release_date": "2025-08-07",
-          "context_window": 400000,
-          "reasoning": true
-        },
-        {
-          "id": "openai/gpt-5-nano",
-          "name": "OpenAI: GPT-5 Nano",
-          "family": "openai",
-          "release_date": "2025-08-07",
-          "context_window": 400000,
-          "reasoning": true
-        },
-        {
-          "id": "openai/gpt-5-nano:batch",
-          "name": "OpenAI: GPT-5 Nano (batch)",
-          "family": "openai",
-          "release_date": "2025-08-07",
-          "context_window": 400000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "openai/gpt-5:batch",
@@ -3396,7 +5318,69 @@
           "family": "openai",
           "release_date": "2025-08-07",
           "context_window": 400000,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "openai/gpt-5-mini",
+          "name": "OpenAI: GPT-5 Mini",
+          "family": "openai",
+          "release_date": "2025-08-07",
+          "context_window": 400000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "openai/gpt-5-mini:batch",
+          "name": "OpenAI: GPT-5 Mini (batch)",
+          "family": "openai",
+          "release_date": "2025-08-07",
+          "context_window": 400000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "openai/gpt-5-nano",
+          "name": "OpenAI: GPT-5 Nano",
+          "family": "openai",
+          "release_date": "2025-08-07",
+          "context_window": 400000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "openai/gpt-5-nano:batch",
+          "name": "OpenAI: GPT-5 Nano (batch)",
+          "family": "openai",
+          "release_date": "2025-08-07",
+          "context_window": 400000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "anthropic/claude-opus-4.1",
@@ -3420,7 +5404,12 @@
           "family": "openai",
           "release_date": "2025-08-05",
           "context_window": 131072,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "openai/gpt-oss-120b:batch",
@@ -3428,7 +5417,12 @@
           "family": "openai",
           "release_date": "2025-08-05",
           "context_window": 131072,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "openai/gpt-oss-20b",
@@ -3436,7 +5430,12 @@
           "family": "openai",
           "release_date": "2025-08-05",
           "context_window": 131072,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "openai/gpt-oss-20b:batch",
@@ -3444,7 +5443,12 @@
           "family": "openai",
           "release_date": "2025-08-05",
           "context_window": 131072,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "mistralai/codestral-2508",
@@ -3552,16 +5556,16 @@
           "reasoning": true
         },
         {
-          "id": "qwen/qwen3-14b",
-          "name": "Qwen: Qwen3 14B",
+          "id": "qwen/qwen3-30b-a3b",
+          "name": "Qwen: Qwen3 30B A3B",
           "family": "qwen",
           "release_date": "2025-04-28",
           "context_window": 40960,
           "reasoning": true
         },
         {
-          "id": "qwen/qwen3-30b-a3b",
-          "name": "Qwen: Qwen3 30B A3B",
+          "id": "qwen/qwen3-14b",
+          "name": "Qwen: Qwen3 14B",
           "family": "qwen",
           "release_date": "2025-04-28",
           "context_window": 40960,
@@ -3591,6 +5595,13 @@
           "context_window": 1047576
         },
         {
+          "id": "openai/gpt-4.1:batch",
+          "name": "OpenAI: GPT-4.1 (batch)",
+          "family": "openai",
+          "release_date": "2025-04-14",
+          "context_window": 1047576
+        },
+        {
           "id": "openai/gpt-4.1-mini",
           "name": "OpenAI: GPT-4.1 Mini",
           "family": "openai",
@@ -3612,11 +5623,11 @@
           "context_window": 1047576
         },
         {
-          "id": "openai/gpt-4.1:batch",
-          "name": "OpenAI: GPT-4.1 (batch)",
-          "family": "openai",
-          "release_date": "2025-04-14",
-          "context_window": 1047576
+          "id": "meta-llama/llama-4-maverick",
+          "name": "Meta: Llama 4 Maverick",
+          "family": "meta-llama",
+          "release_date": "2025-04-05",
+          "context_window": 524288
         },
         {
           "id": "meta-llama/llama-4-scout",
@@ -3624,13 +5635,6 @@
           "family": "meta-llama",
           "release_date": "2025-04-05",
           "context_window": 1310720
-        },
-        {
-          "id": "meta-llama/llama-4-maverick",
-          "name": "Meta: Llama 4 Maverick",
-          "family": "meta-llama",
-          "release_date": "2025-04-05",
-          "context_window": 524288
         },
         {
           "id": "deepseek/deepseek-chat-v3-0324",
@@ -3710,18 +5714,18 @@
           "context_window": 300000
         },
         {
-          "id": "amazon/nova-pro-v1",
-          "name": "Amazon: Nova Pro 1.0",
-          "family": "amazon",
-          "release_date": "2024-12-05",
-          "context_window": 300000
-        },
-        {
           "id": "amazon/nova-micro-v1",
           "name": "Amazon: Nova Micro 1.0",
           "family": "amazon",
           "release_date": "2024-12-05",
           "context_window": 128000
+        },
+        {
+          "id": "amazon/nova-pro-v1",
+          "name": "Amazon: Nova Pro 1.0",
+          "family": "amazon",
+          "release_date": "2024-12-05",
+          "context_window": 300000
         },
         {
           "id": "openai/gpt-4o-2024-11-20",
@@ -3794,15 +5798,15 @@
           "context_window": 128000
         },
         {
-          "id": "openai/gpt-4o-mini-2024-07-18",
-          "name": "OpenAI: GPT-4o-mini (2024-07-18)",
+          "id": "openai/gpt-4o-mini:batch",
+          "name": "OpenAI: GPT-4o-mini (batch)",
           "family": "openai",
           "release_date": "2024-07-18",
           "context_window": 128000
         },
         {
-          "id": "openai/gpt-4o-mini:batch",
-          "name": "OpenAI: GPT-4o-mini (batch)",
+          "id": "openai/gpt-4o-mini-2024-07-18",
+          "name": "OpenAI: GPT-4o-mini (2024-07-18)",
           "family": "openai",
           "release_date": "2024-07-18",
           "context_window": 128000
@@ -3815,15 +5819,15 @@
           "context_window": 128000
         },
         {
-          "id": "openai/gpt-4o-2024-05-13",
-          "name": "OpenAI: GPT-4o (2024-05-13)",
+          "id": "openai/gpt-4o:batch",
+          "name": "OpenAI: GPT-4o (batch)",
           "family": "openai",
           "release_date": "2024-05-13",
           "context_window": 128000
         },
         {
-          "id": "openai/gpt-4o:batch",
-          "name": "OpenAI: GPT-4o (batch)",
+          "id": "openai/gpt-4o-2024-05-13",
+          "name": "OpenAI: GPT-4o (2024-05-13)",
           "family": "openai",
           "release_date": "2024-05-13",
           "context_window": 128000
@@ -3866,6 +5870,1090 @@
       ]
     },
     {
+      "id": "opencode",
+      "name": "OpenCode",
+      "format": "openai-completion",
+      "base_url": "https://opencode.ai/inference/openai/v1",
+      "env_vars": [
+        "OPENCODE_API_KEY"
+      ],
+      "headers": [
+        {
+          "name": "X-Opencode-Session",
+          "value": "{{session.id}}",
+          "dynamic": true
+        },
+        {
+          "name": "X-Opencode-Client",
+          "value": "codjent",
+          "dynamic": false
+        },
+        {
+          "name": "User-Agent",
+          "value": "codjent",
+          "dynamic": false
+        }
+      ],
+      "default_model": "gpt-6.2-astra",
+      "models": [
+        {
+          "id": "seaglass-alpha-free",
+          "name": "Seaglass Alpha Free",
+          "release_date": "2026-11-26",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "tidepool-alpha-free",
+          "name": "Tidepool Alpha Free",
+          "release_date": "2026-11-18",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "gpt-6.2-astra",
+          "name": "GPT-6.2 Astra",
+          "family": "gpt-astra",
+          "release_date": "2026-11-17",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "recommended": true
+        },
+        {
+          "id": "gpt-6.2-sol",
+          "name": "GPT-6.2 Sol",
+          "family": "gpt-sol",
+          "release_date": "2026-11-17",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "recommended": true
+        },
+        {
+          "id": "hy4-flash-free",
+          "name": "Hy4 flash Free",
+          "family": "hy-flash-free",
+          "release_date": "2026-11-16",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "high"
+          ]
+        },
+        {
+          "id": "muse-ember-1.0",
+          "name": "Muse Ember 1.0",
+          "family": "muse-ember",
+          "release_date": "2026-11-09",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "recommended": true
+        },
+        {
+          "id": "iceman-free",
+          "name": "Iceman Free",
+          "release_date": "2026-11-06",
+          "context_window": 262144,
+          "reasoning": true
+        },
+        {
+          "id": "kimi-k3.1-pro",
+          "name": "Kimi K3.1 Pro",
+          "family": "kimi-pro",
+          "release_date": "2026-10-23",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "high",
+            "max"
+          ],
+          "recommended": true
+        },
+        {
+          "id": "flint-40b-free",
+          "name": "Flint 40B Free",
+          "family": "flint-free",
+          "release_date": "2026-10-21",
+          "context_window": 262144,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "deepseek-v4.1-flash",
+          "name": "DeepSeek V4.1 Flash 1017",
+          "family": "deepseek-flash",
+          "release_date": "2026-10-17",
+          "context_window": 1000000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "high",
+            "max"
+          ],
+          "recommended": true
+        },
+        {
+          "id": "deepseek-v4.1-flash-free",
+          "name": "DeepSeek V4.1 Flash Free",
+          "family": "deepseek-flash-free",
+          "release_date": "2026-10-17",
+          "context_window": 200000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "high",
+            "max"
+          ]
+        },
+        {
+          "id": "nemotron-3.5-super-vl-free",
+          "name": "Nemotron 3.5 Super VL Free",
+          "family": "nemotron-super-free",
+          "release_date": "2026-10-15",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        {
+          "id": "muse-wonder-1.0",
+          "name": "Muse Wonder",
+          "family": "muse-wonder",
+          "release_date": "2026-10-12",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "recommended": true
+        },
+        {
+          "id": "mistral-large-4",
+          "name": "Mistral Large 4",
+          "family": "mistral-large",
+          "release_date": "2026-10-05",
+          "context_window": 524288,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "high"
+          ]
+        },
+        {
+          "id": "gpt-6.1-sol",
+          "name": "GPT-6.1 Sol",
+          "family": "gpt-sol",
+          "release_date": "2026-09-29",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "gpt-6-luna",
+          "name": "GPT-6 Luna",
+          "family": "gpt-luna",
+          "release_date": "2026-09-22",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "gpt-6-sol",
+          "name": "GPT-6 Sol",
+          "family": "gpt-sol",
+          "release_date": "2026-09-22",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "mimo-v2.6-flash-free",
+          "name": "MiMo-V2.6-Flash Free",
+          "family": "mimo-flash-free",
+          "release_date": "2026-09-22",
+          "context_window": 200000,
+          "reasoning": true
+        },
+        {
+          "id": "grok-4.7",
+          "name": "Grok 4.7",
+          "family": "grok",
+          "release_date": "2026-09-21",
+          "context_window": 500000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        {
+          "id": "gpt-6-astra",
+          "name": "GPT-6 Astra",
+          "family": "gpt-astra",
+          "release_date": "2026-09-04",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "muse-spark-1.3",
+          "name": "Muse Spark 1.3",
+          "family": "muse-spark",
+          "release_date": "2026-09-02",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        {
+          "id": "glm-5.3-flash",
+          "name": "GLM-5.3-Flash",
+          "family": "glm-flash",
+          "release_date": "2026-08-26",
+          "context_window": 1000000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "high",
+            "max"
+          ]
+        },
+        {
+          "id": "glm-5.3",
+          "name": "GLM-5.3",
+          "family": "glm",
+          "release_date": "2026-08-14",
+          "context_window": 1000000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "high",
+            "max"
+          ]
+        },
+        {
+          "id": "grok-4.6",
+          "name": "Grok 4.6",
+          "family": "grok",
+          "release_date": "2026-08-12",
+          "context_window": 500000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        {
+          "id": "nemotron-3.5-lightning-free",
+          "name": "Nemotron 3.5 Lightning Free",
+          "family": "nemotron-lightning-free",
+          "release_date": "2026-08-11",
+          "context_window": 262144,
+          "reasoning": true
+        },
+        {
+          "id": "muse-spark-1.2",
+          "name": "Muse Spark 1.2",
+          "family": "muse-spark",
+          "release_date": "2026-08-05",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        {
+          "id": "qwen3.8-max",
+          "name": "Qwen3.8 Max",
+          "family": "qwen-max",
+          "release_date": "2026-08-03",
+          "context_window": 262144,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "xhigh"
+          ]
+        },
+        {
+          "id": "kimi-k3",
+          "name": "Kimi K3",
+          "family": "kimi",
+          "release_date": "2026-07-16",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "high",
+            "max"
+          ]
+        },
+        {
+          "id": "gpt-5.6-luna",
+          "name": "GPT-5.6 Luna",
+          "family": "gpt-luna",
+          "release_date": "2026-07-09",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "gpt-5.6-sol",
+          "name": "GPT-5.6 Sol",
+          "family": "gpt-sol",
+          "release_date": "2026-07-09",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "gpt-5.6-terra",
+          "name": "GPT-5.6 Terra",
+          "family": "gpt-terra",
+          "release_date": "2026-07-09",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "grok-4.5",
+          "name": "Grok 4.5",
+          "family": "grok",
+          "release_date": "2026-07-08",
+          "context_window": 500000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "minimax-m3",
+          "name": "MiniMax-M3",
+          "family": "minimax-m",
+          "release_date": "2026-06-01",
+          "context_window": 512000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "deepseek-v4-pro",
+          "name": "DeepSeek V4 Pro",
+          "family": "deepseek-pro",
+          "release_date": "2026-04-24",
+          "context_window": 1000000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "high",
+            "max"
+          ]
+        },
+        {
+          "id": "gpt-5.5",
+          "name": "GPT-5.5",
+          "family": "gpt",
+          "release_date": "2026-04-23",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        {
+          "id": "gpt-5.5-pro",
+          "name": "GPT-5.5 Pro",
+          "family": "gpt-pro",
+          "release_date": "2026-04-23",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        {
+          "id": "grok-build-0.1",
+          "name": "Grok Build 0.1",
+          "family": "grok-build",
+          "release_date": "2026-04-16",
+          "context_window": 256000,
+          "reasoning": true
+        },
+        {
+          "id": "minimax-m2.7",
+          "name": "MiniMax-M2.7",
+          "family": "minimax-m",
+          "release_date": "2026-03-18",
+          "context_window": 204800,
+          "reasoning": true
+        },
+        {
+          "id": "gpt-5.4-mini",
+          "name": "GPT-5.4 Mini",
+          "family": "gpt-mini",
+          "release_date": "2026-03-17",
+          "context_window": 400000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        {
+          "id": "gpt-5.4-nano",
+          "name": "GPT-5.4 Nano",
+          "family": "gpt-nano",
+          "release_date": "2026-03-17",
+          "context_window": 400000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        {
+          "id": "gpt-5.4",
+          "name": "GPT-5.4",
+          "family": "gpt",
+          "release_date": "2026-03-05",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        {
+          "id": "gpt-5.4-pro",
+          "name": "GPT-5.4 Pro",
+          "family": "gpt-pro",
+          "release_date": "2026-03-05",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        {
+          "id": "minimax-m2.5",
+          "name": "MiniMax-M2.5",
+          "family": "minimax-m",
+          "release_date": "2026-02-12",
+          "context_window": 204800,
+          "reasoning": true
+        },
+        {
+          "id": "gpt-5.3-codex",
+          "name": "GPT-5.3 Codex",
+          "family": "gpt-codex",
+          "release_date": "2026-02-05",
+          "context_window": 400000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        {
+          "id": "gpt-5.3-codex-spark",
+          "name": "GPT-5.3 Codex Spark",
+          "family": "gpt-codex-spark",
+          "release_date": "2026-02-05",
+          "context_window": 128000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        {
+          "id": "gpt-5.2",
+          "name": "GPT-5.2",
+          "family": "gpt",
+          "release_date": "2025-12-11",
+          "context_window": 400000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        {
+          "id": "gpt-5.2-codex",
+          "name": "GPT-5.2 Codex",
+          "family": "gpt-codex",
+          "release_date": "2025-12-11",
+          "context_window": 400000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        {
+          "id": "gpt-5.1",
+          "name": "GPT-5.1",
+          "family": "gpt",
+          "release_date": "2025-11-13",
+          "context_window": 400000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "gpt-5.1-codex",
+          "name": "GPT-5.1 Codex",
+          "family": "gpt-codex",
+          "release_date": "2025-11-13",
+          "context_window": 400000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "gpt-5.1-codex-max",
+          "name": "GPT-5.1 Codex Max",
+          "family": "gpt-codex",
+          "release_date": "2025-11-13",
+          "context_window": 400000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        {
+          "id": "gpt-5.1-codex-mini",
+          "name": "GPT-5.1 Codex Mini",
+          "family": "gpt-codex-mini",
+          "release_date": "2025-11-13",
+          "context_window": 400000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "big-pickle",
+          "name": "Big Pickle",
+          "family": "big-pickle",
+          "release_date": "2025-10-17",
+          "context_window": 200000,
+          "reasoning": true
+        },
+        {
+          "id": "gpt-5-codex",
+          "name": "GPT-5 Codex",
+          "family": "gpt-codex",
+          "release_date": "2025-09-15",
+          "context_window": 400000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "gpt-5",
+          "name": "GPT-5",
+          "family": "gpt",
+          "release_date": "2025-08-07",
+          "context_window": 400000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "gpt-5-nano",
+          "name": "GPT-5 Nano",
+          "family": "gpt-nano",
+          "release_date": "2025-08-07",
+          "context_window": 400000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "opencode-go",
+      "name": "OpenCode Go",
+      "format": "openai-completion",
+      "base_url": "https://opencode.ai/inference/go/openai/v1",
+      "env_vars": [
+        "OPENCODE_API_KEY"
+      ],
+      "headers": [
+        {
+          "name": "X-Opencode-Session",
+          "value": "{{session.id}}",
+          "dynamic": true
+        },
+        {
+          "name": "X-Opencode-Client",
+          "value": "codjent",
+          "dynamic": false
+        },
+        {
+          "name": "User-Agent",
+          "value": "codjent",
+          "dynamic": false
+        }
+      ],
+      "default_model": "hy4-flash",
+      "models": [
+        {
+          "id": "beam-contributor",
+          "name": "Beam Contributor",
+          "family": "beam",
+          "release_date": "2026-12-01",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "hy4-flash",
+          "name": "Hy4 flash",
+          "family": "hy-flash",
+          "release_date": "2026-11-30",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "high"
+          ],
+          "recommended": true
+        },
+        {
+          "id": "step-5",
+          "name": "Step 5",
+          "family": "step",
+          "release_date": "2026-11-30",
+          "context_window": 1000000,
+          "reasoning": true,
+          "recommended": true
+        },
+        {
+          "id": "hy4",
+          "name": "Hy4",
+          "family": "hy",
+          "release_date": "2026-11-04",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "high"
+          ],
+          "recommended": true
+        },
+        {
+          "id": "longcat-2.5",
+          "name": "LongCat-2.5",
+          "family": "longcat",
+          "release_date": "2026-11-02",
+          "context_window": 1000000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high"
+          ],
+          "recommended": true
+        },
+        {
+          "id": "iceman-contributor-free",
+          "name": "Iceman Contributor Free",
+          "release_date": "2026-10-24",
+          "context_window": 262144,
+          "reasoning": true
+        },
+        {
+          "id": "kimi-k3.1-pro",
+          "name": "Kimi K3.1 Pro",
+          "family": "kimi-pro",
+          "release_date": "2026-10-23",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "high",
+            "max"
+          ],
+          "recommended": true
+        },
+        {
+          "id": "minimax-m3.1-flash",
+          "name": "MiniMax M3.1 Flash",
+          "family": "minimax-m-flash",
+          "release_date": "2026-10-19",
+          "context_window": 1000000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "recommended": true
+        },
+        {
+          "id": "deepseek-v4.1-flash",
+          "name": "DeepSeek V4.1 Flash 1017",
+          "family": "deepseek-flash",
+          "release_date": "2026-10-17",
+          "context_window": 1000000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "high",
+            "max"
+          ]
+        },
+        {
+          "id": "gpt-6-luna",
+          "name": "GPT-6 Luna",
+          "family": "gpt-luna",
+          "release_date": "2026-09-22",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "mimo-v2.6-flash",
+          "name": "MiMo-V2.6-Flash",
+          "family": "mimo-flash",
+          "release_date": "2026-09-22",
+          "context_window": 1048576,
+          "reasoning": true
+        },
+        {
+          "id": "mimo-v2.6-pro",
+          "name": "MiMo-V2.6-Pro",
+          "family": "mimo-pro",
+          "release_date": "2026-09-22",
+          "context_window": 1048576,
+          "reasoning": true
+        },
+        {
+          "id": "grok-4.7",
+          "name": "Grok 4.7",
+          "family": "grok",
+          "release_date": "2026-09-21",
+          "context_window": 500000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        {
+          "id": "muse-spark-1.3-contributor",
+          "name": "Muse Spark 1.3 Contributor",
+          "family": "muse-spark",
+          "release_date": "2026-09-02",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        {
+          "id": "hy4-preview",
+          "name": "Hy4 preview",
+          "family": "hy",
+          "release_date": "2026-08-28",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "high"
+          ]
+        },
+        {
+          "id": "glm-5.3-flash",
+          "name": "GLM-5.3-Flash",
+          "family": "glm-flash",
+          "release_date": "2026-08-26",
+          "context_window": 1000000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "high",
+            "max"
+          ]
+        },
+        {
+          "id": "glm-5.3",
+          "name": "GLM-5.3",
+          "family": "glm",
+          "release_date": "2026-08-14",
+          "context_window": 1000000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "high",
+            "max"
+          ]
+        },
+        {
+          "id": "muse-spark-1.2-contributor",
+          "name": "Muse Spark 1.2 Contributor",
+          "family": "muse-spark",
+          "release_date": "2026-08-05",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        {
+          "id": "kimi-k3",
+          "name": "Kimi K3",
+          "family": "kimi",
+          "release_date": "2026-07-16",
+          "context_window": 1048576,
+          "reasoning": true,
+          "reasoning_levels": [
+            "max"
+          ]
+        },
+        {
+          "id": "gpt-5.6-luna",
+          "name": "GPT-5.6 Luna",
+          "family": "gpt-luna",
+          "release_date": "2026-07-09",
+          "context_window": 1050000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "id": "hy3",
+          "name": "Hy3",
+          "family": "hy",
+          "release_date": "2026-07-06",
+          "context_window": 256000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "high"
+          ]
+        },
+        {
+          "id": "deepseek-v4-pro",
+          "name": "DeepSeek V4 Pro",
+          "family": "deepseek-pro",
+          "release_date": "2026-04-24",
+          "context_window": 1000000,
+          "reasoning": true,
+          "reasoning_levels": [
+            "high",
+            "max"
+          ]
+        }
+      ]
+    },
+    {
       "id": "deepseek",
       "name": "DeepSeek",
       "format": "openai-completion",
@@ -3882,6 +6970,11 @@
           "release_date": "2026-10-17",
           "context_window": 1048576,
           "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "high",
+            "max"
+          ],
           "recommended": true
         },
         {
@@ -3891,6 +6984,11 @@
           "release_date": "2026-08-13",
           "context_window": 1048576,
           "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "high",
+            "max"
+          ],
           "recommended": true
         }
       ]
@@ -3912,6 +7010,12 @@
           "release_date": "2026-08-14",
           "context_window": 131072,
           "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high"
+          ],
           "recommended": true
         },
         {
@@ -3921,6 +7025,11 @@
           "release_date": "2025-10-29",
           "context_window": 131072,
           "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ],
           "recommended": true
         },
         {
@@ -3930,6 +7039,11 @@
           "release_date": "2025-08-05",
           "context_window": 131072,
           "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ],
           "recommended": true
         },
         {
@@ -3939,6 +7053,11 @@
           "release_date": "2025-08-05",
           "context_window": 131072,
           "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ],
           "recommended": true
         }
       ]
@@ -3960,6 +7079,12 @@
           "release_date": "2026-09-21",
           "context_window": 500000,
           "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ],
           "recommended": true
         },
         {
@@ -3969,6 +7094,12 @@
           "release_date": "2026-08-12",
           "context_window": 500000,
           "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ],
           "recommended": true
         },
         {
@@ -3978,6 +7109,12 @@
           "release_date": "2026-07-08",
           "context_window": 500000,
           "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ],
           "recommended": true
         },
         {
@@ -3987,6 +7124,13 @@
           "release_date": "2026-04-17",
           "context_window": 1000000,
           "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ],
           "recommended": true
         },
         {
@@ -4025,6 +7169,12 @@
           "release_date": "2026-10-17",
           "context_window": 1048576,
           "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+          ],
           "recommended": true
         },
         {
@@ -4034,6 +7184,11 @@
           "release_date": "2026-10-05",
           "context_window": 1048576,
           "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ],
           "recommended": true
         },
         {
@@ -4042,7 +7197,12 @@
           "family": "mistral-large",
           "release_date": "2026-10-05",
           "context_window": 1048576,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
         },
         {
           "id": "zai-glm-5-3-flash",
@@ -4051,6 +7211,11 @@
           "release_date": "2026-08-26",
           "context_window": 1048576,
           "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "high",
+            "max"
+          ],
           "recommended": true
         },
         {
@@ -4060,6 +7225,11 @@
           "release_date": "2026-08-14",
           "context_window": 1048576,
           "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "high",
+            "max"
+          ],
           "recommended": true
         },
         {
@@ -4069,6 +7239,10 @@
           "release_date": "2026-03-16",
           "context_window": 262144,
           "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "high"
+          ],
           "recommended": true
         },
         {
@@ -4077,7 +7251,11 @@
           "family": "mistral-small",
           "release_date": "2026-03-16",
           "context_window": 262144,
-          "reasoning": true
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "high"
+          ]
         },
         {
           "id": "ministral-14b-2512",
@@ -4088,22 +7266,8 @@
           "recommended": true
         },
         {
-          "id": "ministral-14b-latest",
-          "name": "Ministral 3 14B (latest)",
-          "family": "ministral",
-          "release_date": "2025-12-02",
-          "context_window": 262144
-        },
-        {
           "id": "ministral-8b-2512",
           "name": "Ministral 3 8B",
-          "family": "ministral",
-          "release_date": "2025-12-02",
-          "context_window": 262144
-        },
-        {
-          "id": "ministral-8b-latest",
-          "name": "Ministral 3 8B (latest)",
           "family": "ministral",
           "release_date": "2025-12-02",
           "context_window": 262144
@@ -4114,6 +7278,20 @@
           "family": "ministral",
           "release_date": "2025-12-02",
           "context_window": 131072
+        },
+        {
+          "id": "ministral-14b-latest",
+          "name": "Ministral 3 14B (latest)",
+          "family": "ministral",
+          "release_date": "2025-12-02",
+          "context_window": 262144
+        },
+        {
+          "id": "ministral-8b-latest",
+          "name": "Ministral 3 8B (latest)",
+          "family": "ministral",
+          "release_date": "2025-12-02",
+          "context_window": 262144
         },
         {
           "id": "ministral-3b-latest",

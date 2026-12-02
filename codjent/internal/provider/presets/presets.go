@@ -13,7 +13,7 @@ import (
 
 // CatalogVersion is the current schema version for embedded and cached preset
 // catalogs.
-const CatalogVersion = 1
+const CatalogVersion = 2
 
 // Source identifies where a loaded preset catalog came from.
 type Source string
@@ -34,25 +34,27 @@ type Catalog struct {
 
 // Preset describes one pre-configured model provider template.
 type Preset struct {
-	ID           string          `json:"id"`
-	Name         string          `json:"name"`
-	Format       provider.Format `json:"format"`
-	BaseURL      string          `json:"base_url"`
-	EnvVars      []string        `json:"env_vars,omitempty"`
-	Local        bool            `json:"local,omitempty"`
-	DefaultModel string          `json:"default_model,omitempty"`
-	Models       []Model         `json:"models"`
+	ID           string            `json:"id"`
+	Name         string            `json:"name"`
+	Format       provider.Format   `json:"format"`
+	BaseURL      string            `json:"base_url"`
+	EnvVars      []string          `json:"env_vars,omitempty"`
+	Headers      []provider.Header `json:"headers,omitempty"`
+	Local        bool              `json:"local,omitempty"`
+	DefaultModel string            `json:"default_model,omitempty"`
+	Models       []Model           `json:"models"`
 }
 
 // Model is one selectable model entry inside a preset catalog.
 type Model struct {
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	Family        string `json:"family,omitempty"`
-	ReleaseDate   string `json:"release_date,omitempty"`
-	ContextWindow int    `json:"context_window,omitempty"`
-	Reasoning     bool   `json:"reasoning,omitempty"`
-	Recommended   bool   `json:"recommended,omitempty"`
+	ID              string   `json:"id"`
+	Name            string   `json:"name"`
+	Family          string   `json:"family,omitempty"`
+	ReleaseDate     string   `json:"release_date,omitempty"`
+	ContextWindow   int      `json:"context_window,omitempty"`
+	Reasoning       bool     `json:"reasoning,omitempty"`
+	ReasoningLevels []string `json:"reasoning_levels,omitempty"`
+	Recommended     bool     `json:"recommended,omitempty"`
 }
 
 // Find returns the preset with the given ID, if present.
@@ -79,7 +81,12 @@ func (c Catalog) Clone() Catalog {
 func (p Preset) Clone() Preset {
 	out := p
 	out.EnvVars = slices.Clone(p.EnvVars)
-	out.Models = slices.Clone(p.Models)
+	out.Headers = slices.Clone(p.Headers)
+	out.Models = make([]Model, len(p.Models))
+	for index := range p.Models {
+		out.Models[index] = p.Models[index]
+		out.Models[index].ReasoningLevels = slices.Clone(p.Models[index].ReasoningLevels)
+	}
 	return out
 }
 
@@ -126,18 +133,30 @@ func (m Model) ModelInfo() provider.ModelInfo {
 	if name == "" {
 		name = m.ID
 	}
-	return provider.ModelInfo{ID: m.ID, Name: name}
+	return provider.ModelInfo{
+		ID:              m.ID,
+		Name:            name,
+		ReasoningLevels: slices.Clone(m.ReasoningLevels),
+	}
 }
 
 type presetDefinition struct {
-	id           string
-	name         string
-	format       provider.Format
-	baseURL      string
-	envVars      []string
-	modelsDevKey string
-	openRouter   bool
-	local        bool
+	id              string
+	name            string
+	format          provider.Format
+	baseURL         string
+	envVars         []string
+	headers         []provider.Header
+	modelsDevKey    string
+	filterByBaseURL bool
+	openRouter      bool
+	local           bool
+}
+
+var openCodeDefaultHeaders = []provider.Header{
+	{Name: "X-Opencode-Session", Value: "{{session.id}}", Dynamic: true},
+	{Name: "X-Opencode-Client", Value: "codjent"},
+	{Name: "User-Agent", Value: "codjent"},
 }
 
 var presetDefinitions = []presetDefinition{
@@ -181,6 +200,26 @@ var presetDefinitions = []presetDefinition{
 		envVars:      []string{"OPENROUTER_API_KEY"},
 		modelsDevKey: "openrouter",
 		openRouter:   true,
+	},
+	{
+		id:              "opencode",
+		name:            "OpenCode",
+		format:          provider.FormatOpenAICompletion,
+		baseURL:         "https://opencode.ai/inference/openai/v1",
+		envVars:         []string{"OPENCODE_API_KEY"},
+		headers:         openCodeDefaultHeaders,
+		modelsDevKey:    "opencode",
+		filterByBaseURL: true,
+	},
+	{
+		id:              "opencode-go",
+		name:            "OpenCode Go",
+		format:          provider.FormatOpenAICompletion,
+		baseURL:         "https://opencode.ai/inference/go/openai/v1",
+		envVars:         []string{"OPENCODE_API_KEY"},
+		headers:         openCodeDefaultHeaders,
+		modelsDevKey:    "opencode-go",
+		filterByBaseURL: true,
 	},
 	{
 		id:           "deepseek",

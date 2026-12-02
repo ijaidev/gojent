@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/textinput"
@@ -11,13 +12,14 @@ import (
 )
 
 type modelOption struct {
-	id            string
-	name          string
-	contextWindow int
-	reasoning     bool
-	recommended   bool
-	custom        bool
-	discovered    bool
+	id              string
+	name            string
+	contextWindow   int
+	reasoning       bool
+	reasoningLevels []string
+	recommended     bool
+	custom          bool
+	discovered      bool
 }
 
 type modelPickerState struct {
@@ -68,11 +70,12 @@ func (m *Model) openModelPicker() {
 			}
 			seen[pm.ID] = struct{}{}
 			options = append(options, modelOption{
-				id:            pm.ID,
-				name:          pm.Name,
-				contextWindow: pm.ContextWindow,
-				reasoning:     pm.Reasoning,
-				recommended:   pm.Recommended,
+				id:              pm.ID,
+				name:            pm.Name,
+				contextWindow:   pm.ContextWindow,
+				reasoning:       pm.Reasoning,
+				reasoningLevels: slices.Clone(pm.ReasoningLevels),
+				recommended:     pm.Recommended,
 			})
 		}
 	}
@@ -84,9 +87,11 @@ func (m *Model) openModelPicker() {
 		}
 		seen[info.ID] = struct{}{}
 		options = append(options, modelOption{
-			id:     info.ID,
-			name:   info.Name,
-			custom: true,
+			id:              info.ID,
+			name:            info.Name,
+			reasoning:       len(info.ReasoningLevels) > 0,
+			reasoningLevels: slices.Clone(info.ReasoningLevels),
+			custom:          true,
 		})
 	}
 
@@ -128,9 +133,11 @@ func (m *Model) mergeDiscoveredModels(models []provider.ModelInfo) int {
 			continue
 		}
 		m.modelPicker.options = append(m.modelPicker.options, modelOption{
-			id:         info.ID,
-			name:       info.Name,
-			discovered: true,
+			id:              info.ID,
+			name:            info.Name,
+			reasoning:       len(info.ReasoningLevels) > 0,
+			reasoningLevels: slices.Clone(info.ReasoningLevels),
+			discovered:      true,
 		})
 		if !hadSelection {
 			m.modelPicker.selected[info.ID] = true
@@ -152,7 +159,11 @@ func (m *Model) selectedModels() []provider.ModelInfo {
 		if name == "" {
 			name = opt.id
 		}
-		out = append(out, provider.ModelInfo{ID: opt.id, Name: name})
+		out = append(out, provider.ModelInfo{
+			ID:              opt.id,
+			Name:            name,
+			ReasoningLevels: slices.Clone(opt.reasoningLevels),
+		})
 	}
 	return out
 }
@@ -380,7 +391,9 @@ func (m *Model) viewModelPicker() string {
 			if opt.contextWindow > 0 {
 				meta = append(meta, fmt.Sprintf("%dk ctx", opt.contextWindow/1000))
 			}
-			if opt.reasoning {
+			if len(opt.reasoningLevels) > 0 {
+				meta = append(meta, formatModelReasoningSummary(opt.reasoningLevels))
+			} else if opt.reasoning {
 				meta = append(meta, "reasoning")
 			}
 			if opt.custom {
@@ -409,6 +422,19 @@ func (m *Model) viewModelPicker() string {
 		"type to search · ↑/↓ move · Space toggle · Enter set default ★ · Ctrl+A custom ID · Ctrl+F live probe · Ctrl+R reset defaults · Esc done",
 	))
 	return b.String()
+}
+
+func formatModelReasoningSummary(levels []string) string {
+	switch len(levels) {
+	case 0:
+		return "reasoning"
+	case 1:
+		return "reasoning:" + levels[0]
+	case 2:
+		return "reasoning:" + levels[0] + "/" + levels[1]
+	default:
+		return fmt.Sprintf("reasoning:%s..%s", levels[0], levels[len(levels)-1])
+	}
 }
 
 func fallbackString(val, fallback string) string {

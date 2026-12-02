@@ -994,3 +994,102 @@ func TestCrossProcessCatalogReloadObservedByACP(t *testing.T) {
 		t.Fatalf("set_config_option after external update = %v", updatedOpt["currentValue"])
 	}
 }
+
+func TestDynamicReasoningLevelsPerModelAndResetOnModelSwitch(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "codjent.db")
+	store, err := sqlite.New(context.Background(), dbPath)
+	if err != nil {
+		t.Fatalf("sqlite.New: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	cat, err := catalog.New(context.Background(), store)
+	if err != nil {
+		t.Fatalf("catalog.New: %v", err)
+	}
+	created, err := cat.Create(context.Background(), provider.ConfigInput{
+		Name:         "Dynamic Reasoning",
+		Format:       provider.FormatOpenAIResponses,
+		BaseURL:      "https://api.openai.com/v1",
+		DefaultModel: "model-xhigh",
+		Models: []provider.ModelInfo{
+			{ID: "model-xhigh", Name: "Model XHigh", ReasoningLevels: []string{"low", "medium", "high", "xhigh"}},
+			{ID: "model-basic", Name: "Model Basic", ReasoningLevels: []string{"low", "high"}},
+		},
+		APIKey: "sk-test",
+	})
+	if err != nil {
+		t.Fatalf("cat.Create: %v", err)
+	}
+
+	service, err := app.New(app.Config{
+		Workspace: t.TempDir(),
+		Store:     store,
+		Models:    cat,
+	})
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
+	h := newHarnessForService(t, service)
+	initializeHarness(t, h)
+
+	resp, _ := h.call(2, "session/new", map[string]any{"cwd": t.TempDir()})
+	session := resultOf(t, resp)
+	sessionID, _ := session["sessionId"].(string)
+
+	thoughtOpt := findConfigOption(t, session["configOptions"], "thought_level")
+	optionValues := func(opt map[string]any) []string {
+		raw, _ := opt["options"].([]any)
+		vals := make([]string, 0, len(raw))
+		for _, item := range raw {
+			m, _ := item.(map[string]any)
+			if v, ok := m["value"].(string); ok {
+				vals = append(vals, v)
+			}
+		}
+		return vals
+	}
+	gotVals := optionValues(thoughtOpt)
+	if strings.Join(gotVals, ",") != "default,low,medium,high,xhigh" {
+		t.Fatalf("initial thought_level options = %v, want [default low medium high xhigh]", gotVals)
+	}
+
+	// Catalog-advertised xhigh must be accepted.
+	setXHigh, _ := h.call(3, "session/set_config_option", map[string]any{
+		"sessionId": sessionID,
+		"configId":  "thought_level",
+		"type":      "id",
+		"value":     "xhigh",
+	})
+	xhighOpt := findConfigOption(t, resultOf(t, setXHigh)["configOptions"], "thought_level")
+	if xhighOpt["currentValue"] != "xhigh" {
+		t.Fatalf("thought_level currentValue = %v, want xhigh", xhighOpt["currentValue"])
+	}
+
+	// Level not supported by model-xhigh (e.g. minimal) must be rejected.
+	badResp, _ := h.call(4, "session/set_config_option", map[string]any{
+		"sessionId": sessionID,
+		"configId":  "thought_level",
+		"type":      "id",
+		"value":     "minimal",
+	})
+	if badResp["error"] == nil {
+		t.Fatalf("expected invalidParams for unsupported level minimal, got %+v", badResp)
+	}
+
+	// Switching to model-basic must update thought_level options to [default low high]
+	// and automatically reset currentValue from xhigh to default.
+	switchResp, _ := h.call(5, "session/set_config_option", map[string]any{
+		"sessionId": sessionID,
+		"configId":  "model",
+		"type":      "id",
+		"value":     created.ID + "/model-basic",
+	})
+	switchedThought := findConfigOption(t, resultOf(t, switchResp)["configOptions"], "thought_level")
+	if switchedThought["currentValue"] != "default" {
+		t.Fatalf("thought_level after switching to model without xhigh = %v, want default", switchedThought["currentValue"])
+	}
+	if got := strings.Join(optionValues(switchedThought), ","); got != "default,low,high" {
+		t.Fatalf("thought_level options after switch = %q, want default,low,high", got)
+	}
+}

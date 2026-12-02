@@ -465,7 +465,7 @@ func (s *Server) setConfigOption(ctx context.Context, raw json.RawMessage) (any,
 		input.Provider = &providerID
 		input.Model = &modelID
 	case "thought_level":
-		level, ok := reasoningLevelValue(value)
+		level, ok := s.reasoningLevelValueForThread(thread.Thread, value)
 		if !ok {
 			return nil, invalidParams("unknown thought_level %q", value)
 		}
@@ -540,18 +540,37 @@ func (s *Server) hasModel(providerID, modelID string) bool {
 	return false
 }
 
-func reasoningLevelValue(value string) (llm.ReasoningLevel, bool) {
+func (s *Server) reasoningLevelValueForThread(thread *app.Thread, value string) (llm.ReasoningLevel, bool) {
 	if value == reasoningDefaultValue {
 		return "", true
 	}
-	level := llm.ReasoningLevel(value)
-	switch level {
-	case llm.ReasoningLevelNone, llm.ReasoningLevelMinimal, llm.ReasoningLevelLow,
-		llm.ReasoningLevelMedium, llm.ReasoningLevelHigh:
-		return level, true
-	default:
+	providers := s.service.Providers()
+	modelValue := ""
+	if thread != nil && thread.Provider != "" && thread.Model != "" {
+		modelValue = thread.Provider + "/" + thread.Model
+	} else {
+		for _, info := range providers {
+			if len(info.Models) == 0 {
+				continue
+			}
+			selected := info.Models[0].ID
+			if info.DefaultModel != "" {
+				for _, m := range info.Models {
+					if m.ID == info.DefaultModel {
+						selected = m.ID
+						break
+					}
+				}
+			}
+			modelValue = info.ID + "/" + selected
+			break
+		}
+	}
+	options := reasoningConfigOptions(findProviderModel(providers, modelValue))
+	if !hasConfigOptionValue(options, value) {
 		return "", false
 	}
+	return llm.ReasoningLevel(value), true
 }
 
 func (sess *session) active() string {

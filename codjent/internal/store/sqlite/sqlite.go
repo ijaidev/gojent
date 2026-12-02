@@ -66,6 +66,7 @@ CREATE TABLE IF NOT EXISTS provider_models (
     position INTEGER NOT NULL,
     model_id TEXT NOT NULL,
     name TEXT NOT NULL,
+    reasoning_levels TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (provider_id, model_id)
 );
 
@@ -153,6 +154,10 @@ func New(ctx context.Context, path string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := migrateColumns(ctx, db, "provider_models", providerModelColumnMigrations); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return store, nil
 }
 
@@ -182,6 +187,12 @@ var providerColumnMigrations = []columnMigration{
 // before custom headers could be marked secret.
 var providerHeaderColumnMigrations = []columnMigration{
 	{name: "secret", statement: `ALTER TABLE provider_headers ADD COLUMN secret INTEGER NOT NULL DEFAULT 0`},
+}
+
+// providerModelColumnMigrations are additive upgrades for databases created
+// before per-model reasoning levels were persisted.
+var providerModelColumnMigrations = []columnMigration{
+	{name: "reasoning_levels", statement: `ALTER TABLE provider_models ADD COLUMN reasoning_levels TEXT NOT NULL DEFAULT ''`},
 }
 
 func migrateColumns(ctx context.Context, db *sql.DB, table string, migrations []columnMigration) error {
