@@ -98,6 +98,51 @@ type cancelParams struct {
 	SessionID string `json:"sessionId"`
 }
 
+type listSessionsParams struct {
+	Cwd    string `json:"cwd"`
+	Cursor string `json:"cursor"`
+}
+
+type resumeSessionParams struct {
+	SessionID             string            `json:"sessionId"`
+	Cwd                   string            `json:"cwd"`
+	AdditionalDirectories []string          `json:"additionalDirectories"`
+	MCPServers            []json.RawMessage `json:"mcpServers"`
+	ReplayFrom            *replayFrom       `json:"replayFrom"`
+}
+
+type forkSessionParams struct {
+	SessionID             string            `json:"sessionId"`
+	Cwd                   string            `json:"cwd"`
+	AdditionalDirectories []string          `json:"additionalDirectories"`
+	MCPServers            []json.RawMessage `json:"mcpServers"`
+}
+
+type sessionIDParams struct {
+	SessionID string `json:"sessionId"`
+}
+
+// replayFrom requests history replay. Only the stable "start" cursor is
+// supported; other cursor types are rejected rather than silently ignored.
+type replayFrom struct {
+	Type string `json:"type"`
+}
+
+const replayFromStart = "start"
+
+type sessionList struct {
+	Sessions   []sessionInfo `json:"sessions"`
+	NextCursor string        `json:"nextCursor,omitempty"`
+}
+
+type sessionInfo struct {
+	SessionID             string   `json:"sessionId"`
+	Cwd                   string   `json:"cwd"`
+	AdditionalDirectories []string `json:"additionalDirectories,omitempty"`
+	Title                 string   `json:"title,omitempty"`
+	UpdatedAt             string   `json:"updatedAt,omitempty"`
+}
+
 type setProviderParams struct {
 	ProviderID string            `json:"providerId"`
 	APIType    string            `json:"apiType"`
