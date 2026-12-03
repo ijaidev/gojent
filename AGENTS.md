@@ -28,7 +28,7 @@ Gojent is a public Apache-2.0 Go agent runtime with a stdlib-only root module an
 - Standard library first (`no testify`); add interfaces only where implementations vary. Public JSON uses `snake_case` and never exposes secrets, internal paths, or vendor SDK types.
 - Unit tests must be deterministic and offline (`mockllm`, `httptest`, `t.TempDir`, injected errors; no `sleep` or timing guesses). Run `llmtest.Run` in providers and `sessiontest.Run` in stores.
 - Run the narrowest recipe during work and `just check` before handoff on mixed or cross-module changes.
-- Keep the public surface small; update `README.md` (preserving the key-free `mockllm` quickstart) and the touched module's `CHANGELOG.md` when behavior or public APIs change.
+- Keep the public surface small; when behavior or public APIs change, update the matching guide in `docs/` (read `site/AGENTS.md` first and run `just doc-check`), keep `README.md` concise (preserving the key-free `mockllm` quickstart), and update the touched module's `CHANGELOG.md`.
 
 ## Boundaries
 
