@@ -1,0 +1,230 @@
+---
+interface Props {
+  showDocsDrawerToggle?: boolean;
+  currentPath?: string;
+}
+
+const { showDocsDrawerToggle = false, currentPath = Astro.url.pathname } = Astro.props;
+const isDocs = currentPath === '/docs' || currentPath.startsWith('/docs/');
+---
+
+<header class="sticky top-0 z-40 h-[60px] w-full border-b border-border bg-surface">
+  <div class="mx-auto flex h-full max-w-[1280px] items-center justify-between gap-3 px-4 sm:px-6">
+    <div class="flex min-w-0 items-center gap-2.5">
+      {
+        showDocsDrawerToggle && (
+          <button
+            id="docs-drawer-toggle"
+            type="button"
+            aria-label="Open documentation navigation"
+            aria-expanded="false"
+            aria-controls="docs-sidebar-drawer"
+            class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-[var(--radius-md)] border border-border bg-canvas text-ink-2 transition-colors hover:border-border-strong hover:text-ink lg:hidden"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+              <path d="M4 7h16M4 12h16M4 17h16" />
+            </svg>
+          </button>
+        )
+      }
+
+      <a
+        href="/"
+        class="inline-flex items-center gap-2.5 rounded-[var(--radius-md)] py-1 pr-2 font-display text-base font-semibold tracking-tight text-ink transition-colors hover:text-teal"
+      >
+        <svg width="24" height="24" viewBox="0 0 32 32" fill="none" aria-hidden="true" class="shrink-0">
+          <rect x="1.5" y="1.5" width="29" height="29" rx="6" fill="var(--color-terminal)" stroke="var(--color-border-strong)" stroke-width="1.5" />
+          <path d="M21 10.5H12.5C11.1193 10.5 10 11.6193 10 13V19C10 20.3807 11.1193 21.5 12.5 21.5H20.5V16H16" stroke="#2dd4bf" stroke-width="2.25" stroke-linecap="square" stroke-linejoin="miter" />
+          <rect x="20" y="9" width="3" height="3" rx="0.75" fill="#eef3f8" />
+          <rect x="14.5" y="14.5" width="3" height="3" rx="0.75" fill="#2dd4bf" />
+        </svg>
+        <span translate="no">gojent</span>
+      </a>
+
+      <nav aria-label="Primary" class="ml-3 hidden items-center gap-1 md:flex">
+        <a
+          href="/docs"
+          aria-current={isDocs ? 'page' : undefined}
+          class:list={[
+            'rounded-[var(--radius-md)] px-3 py-1.5 text-sm font-medium transition-colors',
+            isDocs
+              ? 'bg-surface-2 text-ink'
+              : 'text-ink-2 hover:bg-surface-2 hover:text-ink',
+          ]}
+        >
+          Docs
+        </a>
+        <a
+          href="/#architecture"
+          class="rounded-[var(--radius-md)] px-3 py-1.5 text-sm font-medium text-ink-2 transition-colors hover:bg-surface-2 hover:text-ink"
+        >
+          Architecture
+        </a>
+        <a
+          href="https://pkg.go.dev/github.com/ijaidev/gojent"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="inline-flex items-center gap-1 rounded-[var(--radius-md)] px-3 py-1.5 text-sm font-medium text-ink-2 transition-colors hover:bg-surface-2 hover:text-ink"
+        >
+          <span translate="no">pkg.go.dev</span>
+          <span class="text-xs text-ink-3" aria-hidden="true">↗</span>
+          <span class="sr-only">(opens in a new tab)</span>
+        </a>
+        <a
+          href="https://github.com/ijaidev/gojent"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="inline-flex items-center gap-1 rounded-[var(--radius-md)] px-3 py-1.5 text-sm font-medium text-ink-2 transition-colors hover:bg-surface-2 hover:text-ink"
+        >
+          <span>GitHub</span>
+          <span class="text-xs text-ink-3" aria-hidden="true">↗</span>
+          <span class="sr-only">(opens in a new tab)</span>
+        </a>
+      </nav>
+    </div>
+
+    <div class="flex shrink-0 items-center gap-2">
+      <button
+        id="search-trigger-btn"
+        type="button"
+        data-search-open
+        aria-label="Search documentation"
+        class="inline-flex h-9 items-center gap-2 rounded-[var(--radius-md)] border border-border bg-canvas px-2.5 text-sm text-ink-2 transition-colors hover:border-border-strong hover:text-ink sm:px-3"
+      >
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+          <circle cx="11" cy="11" r="7" />
+          <path d="m20 20-3.5-3.5" />
+        </svg>
+        <span class="hidden sm:inline">Search</span>
+        <kbd class="hidden rounded-[var(--radius-sm)] border border-border bg-surface px-1.5 py-0.5 font-mono text-xs leading-none text-ink-3 sm:inline-block">
+          ⌘K
+        </kbd>
+      </button>
+
+      <button
+        id="theme-toggle-btn"
+        type="button"
+        aria-label="Switch color theme"
+        class="inline-flex h-9 w-9 items-center justify-center rounded-[var(--radius-md)] border border-border bg-canvas text-ink-2 transition-colors hover:border-border-strong hover:text-ink"
+      >
+        <svg id="theme-icon-sun" class="hidden" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+          <circle cx="12" cy="12" r="4" />
+          <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+        </svg>
+        <svg id="theme-icon-moon" class="hidden" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+        </svg>
+      </button>
+
+      <button
+        id="mobile-nav-toggle"
+        type="button"
+        aria-label="Toggle site menu"
+        aria-expanded="false"
+        aria-controls="mobile-primary-nav"
+        class="inline-flex h-9 w-9 items-center justify-center rounded-[var(--radius-md)] border border-border bg-canvas text-ink-2 transition-colors hover:border-border-strong hover:text-ink md:hidden"
+      >
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+          <circle cx="12" cy="5" r="1.5" fill="currentColor" />
+          <circle cx="12" cy="12" r="1.5" fill="currentColor" />
+          <circle cx="12" cy="19" r="1.5" fill="currentColor" />
+        </svg>
+      </button>
+    </div>
+  </div>
+
+  <nav
+    id="mobile-primary-nav"
+    aria-label="Mobile primary"
+    hidden
+    class="border-b border-border bg-surface px-4 py-3 md:hidden"
+  >
+    <div class="flex flex-col gap-1">
+      <a
+        href="/docs"
+        aria-current={isDocs ? 'page' : undefined}
+        class:list={[
+          'rounded-[var(--radius-md)] px-3 py-2 text-sm font-medium',
+          isDocs ? 'bg-surface-2 text-ink' : 'text-ink-2 hover:bg-surface-2 hover:text-ink',
+        ]}
+      >
+        Docs
+      </a>
+      <a
+        href="/#architecture"
+        class="rounded-[var(--radius-md)] px-3 py-2 text-sm font-medium text-ink-2 hover:bg-surface-2 hover:text-ink"
+      >
+        Architecture
+      </a>
+      <a
+        href="https://pkg.go.dev/github.com/ijaidev/gojent"
+        target="_blank"
+        rel="noopener noreferrer"
+        class="flex items-center justify-between rounded-[var(--radius-md)] px-3 py-2 text-sm font-medium text-ink-2 hover:bg-surface-2 hover:text-ink"
+      >
+        <span translate="no">pkg.go.dev</span>
+        <span class="text-xs text-ink-3" aria-hidden="true">↗</span>
+      </a>
+      <a
+        href="https://github.com/ijaidev/gojent"
+        target="_blank"
+        rel="noopener noreferrer"
+        class="flex items-center justify-between rounded-[var(--radius-md)] px-3 py-2 text-sm font-medium text-ink-2 hover:bg-surface-2 hover:text-ink"
+      >
+        <span>GitHub</span>
+        <span class="text-xs text-ink-3" aria-hidden="true">↗</span>
+      </a>
+    </div>
+  </nav>
+</header>
+
+<script>
+  (() => {
+    const toggleBtn = document.getElementById('theme-toggle-btn');
+    const sunIcon = document.getElementById('theme-icon-sun');
+    const moonIcon = document.getElementById('theme-icon-moon');
+    const metaTheme = document.getElementById('meta-theme-color');
+
+    function currentTheme(): 'dark' | 'light' {
+      return document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+    }
+
+    function syncThemeUI(theme: 'dark' | 'light') {
+      if (sunIcon && moonIcon) {
+        sunIcon.classList.toggle('hidden', theme !== 'dark');
+        moonIcon.classList.toggle('hidden', theme === 'dark');
+      }
+      if (toggleBtn) {
+        const nextLabel = theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme';
+        toggleBtn.setAttribute('aria-label', nextLabel);
+        toggleBtn.setAttribute('aria-pressed', String(theme === 'dark'));
+      }
+      if (metaTheme) {
+        metaTheme.setAttribute('content', theme === 'dark' ? '#0b0e12' : '#f8f6f1');
+      }
+    }
+
+    syncThemeUI(currentTheme());
+
+    toggleBtn?.addEventListener('click', () => {
+      const next = currentTheme() === 'dark' ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-theme', next);
+      try {
+        localStorage.setItem('gojent-theme', next);
+      } catch {
+        // Ignore storage restrictions
+      }
+      syncThemeUI(next);
+    });
+
+    const mobileBtn = document.getElementById('mobile-nav-toggle');
+    const mobileNav = document.getElementById('mobile-primary-nav');
+
+    mobileBtn?.addEventListener('click', () => {
+      if (!mobileNav) return;
+      const expanded = mobileBtn.getAttribute('aria-expanded') === 'true';
+      mobileBtn.setAttribute('aria-expanded', String(!expanded));
+      mobileNav.hidden = expanded;
+    });
+  })();
+</script>

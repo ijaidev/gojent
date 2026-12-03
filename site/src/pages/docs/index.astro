@@ -1,0 +1,72 @@
+---
+import DocsLayout from '../../layouts/DocsLayout.astro';
+import { getDocUrl, getGroupedDocs } from '../../lib/docs';
+
+const groupedSections = await getGroupedDocs();
+---
+
+<DocsLayout
+  title="Gojent Documentation"
+  description="Guides, contracts, and module documentation for Gojent — a standard-library-first, strongly typed agent runtime for Go."
+  canonicalPath="/docs"
+  pkg="."
+  isIndex={true}
+>
+  <p>
+    Gojent is a standard-library-first, strongly typed Go agent runtime built around explicit
+    contracts, one-way module dependencies, and fail-closed policies. Browse installation
+    guides, core runtime semantics, and machine-readable specifications below.
+  </p>
+
+  <div class="mt-8 space-y-8">
+    {
+      groupedSections.map((group) => (
+        <section>
+          <h2 class="border-t border-border pt-6 font-display text-xl font-semibold text-ink">
+            {group.label}
+          </h2>
+          <p class="mt-1.5 text-sm text-ink-2">{group.description}</p>
+
+          <ul class="mt-4 grid gap-3 sm:grid-cols-2 !list-none !pl-0">
+            {group.docs.map((doc) => (
+              <li class="!mb-0">
+                <a
+                  href={getDocUrl(doc)}
+                  class="group flex h-full flex-col justify-between rounded-[var(--radius-lg)] border border-border bg-surface p-4 !no-underline transition-colors hover:border-border-strong"
+                >
+                  <div>
+                    <div class="font-display text-base font-semibold text-ink group-hover:text-teal">
+                      {doc.data.title}
+                    </div>
+                    <p class="mt-1.5 text-sm leading-relaxed text-ink-2">
+                      {doc.data.description}
+                    </p>
+                  </div>
+                  <div class="mt-3 font-mono text-xs text-ink-3 group-hover:text-teal">
+                    {getDocUrl(doc)} →
+                  </div>
+                </a>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ))
+    }
+  </div>
+
+  <section class="mt-10 border-t border-border pt-6">
+    <h2 class="font-display text-xl font-semibold text-ink">Machine-Readable Endpoints</h2>
+    <p class="mt-2 text-ink-2">
+      Every documentation page ships alongside a clean Markdown mirror and AEO index for coding
+      assistants and retrieval pipelines:
+    </p>
+    <ul>
+      <li>
+        <a href="/llms.txt"><code>/llms.txt</code></a> — Curated index of Gojent docs with concise descriptions and <code>.md</code> URLs.
+      </li>
+      <li>
+        <a href="/llms-full.txt"><code>/llms-full.txt</code></a> — Full concatenated Markdown corpus in navigation order.
+      </li>
+    </ul>
+  </section>
+</DocsLayout>

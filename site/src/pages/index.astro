@@ -1,36 +1,42 @@
 ---
-import '../styles/global.css';
+import BaseLayout from '../layouts/BaseLayout.astro';
 ---
 
-<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Gojent — Go Agent Runtime</title>
-    <meta
-      name="description"
-      content="Gojent is a standard-library-first Go agent runtime with explicit contracts, one-way module boundaries, and fail-closed tool policies."
-    />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap"
-      rel="stylesheet"
-    />
-  </head>
-  <body class="bg-canvas text-ink antialiased">
-    <main class="mx-auto flex min-h-screen max-w-4xl flex-col justify-center px-6 py-20">
-      <div class="border border-border bg-surface p-8 rounded-[var(--radius-lg)]">
-        <h1 class="font-display text-3xl font-semibold tracking-tight text-ink sm:text-4xl">
-          Gojent
-        </h1>
-        <p class="mt-4 max-w-[68ch] text-base leading-[1.68] text-ink-2">
-          Standard-library-first Go agent runtime with explicit contracts, one-way dependency boundaries,
-          and fail-closed tool policies.
-        </p>
-        <pre class="mt-6 overflow-x-auto rounded-[var(--radius-lg)] border border-border-strong bg-terminal p-5 font-mono text-sm leading-relaxed text-[#eef3f8]"><code>go get github.com/ijaidev/gojent</code></pre>
+<BaseLayout
+  title="Gojent — Typed Go Agent Runtime"
+  description="Gojent is a standard-library-first Go agent runtime with explicit contracts, one-way module boundaries, and fail-closed tool policies."
+  canonicalPath="/"
+>
+  <main id="main-content" class="mx-auto max-w-[1280px] px-4 py-16 sm:px-6 sm:py-24">
+    <div class="mx-auto max-w-3xl">
+      <h1 class="font-display text-4xl font-semibold tracking-tight text-ink sm:text-5xl">
+        Gojent
+      </h1>
+      <p class="mt-5 max-w-[68ch] text-base leading-[1.68] text-ink-2">
+        Gojent is a small, strongly typed agent runtime for Go built around one streaming-first
+        execution loop, typed tools, provider-neutral messages, and fail-closed policies with zero
+        third-party dependencies in the root module.
+      </p>
+
+      <div class="mt-8 flex flex-wrap items-center gap-3">
+        <a
+          href="/docs/quickstart"
+          class="inline-flex items-center rounded-[var(--radius-md)] bg-teal px-[18px] py-[10px] text-sm font-medium text-canvas transition-colors hover:bg-teal-bright"
+        >
+          Read Quickstart
+        </a>
+        <a
+          href="/docs"
+          class="inline-flex items-center rounded-[var(--radius-md)] border border-border bg-surface px-[18px] py-[10px] text-sm font-medium text-ink transition-colors hover:border-border-strong"
+        >
+          Browse Docs
+        </a>
       </div>
-    </main>
-  </body>
-</html>
+
+      <section id="architecture" class="mt-14 rounded-[var(--radius-lg)] border border-border-strong bg-terminal p-6 text-[#eef3f8]">
+        <div class="font-mono text-xs text-[#6c7c8e]">$ go get github.com/ijaidev/gojent@latest</div>
+        <pre class="mt-3 overflow-x-auto font-mono text-sm leading-relaxed text-[#5eead4]"><code>core/agent -&gt; core/llm -&gt; core/tool -&gt; core/session</code></pre>
+      </section>
+    </div>
+  </main>
+</BaseLayout>

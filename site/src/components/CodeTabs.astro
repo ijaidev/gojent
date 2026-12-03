@@ -1,0 +1,139 @@
+---
+export interface CodeTabItem {
+  id: string;
+  label: string;
+}
+
+interface Props {
+  tabs: Array<CodeTabItem | string>;
+  label?: string;
+}
+
+const { tabs, label = 'Code examples' } = Astro.props;
+const groupId = `codetabs-${Math.random().toString(36).slice(2, 9)}`;
+
+const normalizedTabs = await Promise.all(
+  tabs.map(async (tab, index) => {
+    const id = typeof tab === 'string' ? tab.toLowerCase().replace(/[^a-z0-9]+/g, '-') : tab.id;
+    const tabLabel = typeof tab === 'string' ? tab : tab.label;
+    const html = Astro.slots.has(id)
+      ? await Astro.slots.render(id)
+      : Astro.slots.has(`tab-${index}`)
+        ? await Astro.slots.render(`tab-${index}`)
+        : '';
+    return { id, label: tabLabel, html };
+  })
+);
+---
+
+<div class="code-tabs my-6 overflow-hidden rounded-[var(--radius-lg)] border border-border bg-surface" data-code-tabs>
+  <div
+    role="tablist"
+    aria-label={label}
+    hidden
+    class="code-tabs-bar flex flex-wrap items-center gap-1 border-b border-border bg-surface-2 px-2 py-1.5"
+  >
+    {
+      normalizedTabs.map((tab, index) => (
+        <button
+          id={`${groupId}-tab-${tab.id}`}
+          type="button"
+          role="tab"
+          aria-selected={index === 0 ? 'true' : 'false'}
+          aria-controls={`${groupId}-panel-${tab.id}`}
+          tabindex={index === 0 ? 0 : -1}
+          data-code-tab-btn={tab.id}
+          class:list={[
+            'rounded-[var(--radius-md)] px-3 py-1.5 text-xs font-medium transition-colors',
+            index === 0
+              ? 'bg-surface text-ink border border-border'
+              : 'text-ink-2 border border-transparent hover:text-ink',
+          ]}
+        >
+          {tab.label}
+        </button>
+      ))
+    }
+  </div>
+
+  <div class="divide-y divide-border [&_[data-code-tabs-enhanced=true]]:divide-y-0">
+    {
+      normalizedTabs.map((tab) => (
+        <div
+          id={`${groupId}-panel-${tab.id}`}
+          role="tabpanel"
+          aria-labelledby={`${groupId}-tab-${tab.id}`}
+          data-code-tab-panel={tab.id}
+          class="code-tab-panel"
+        >
+          <div class="code-tab-fallback-header border-b border-border bg-surface-2 px-4 py-2 font-sans text-xs font-semibold text-ink">
+            {tab.label}
+          </div>
+          <div class="p-4 [&>pre]:my-0 [&_.code-block-wrapper]:my-0" set:html={tab.html} />
+        </div>
+      ))
+    }
+  </div>
+</div>
+
+<script>
+  (() => {
+    document.querySelectorAll<HTMLElement>('[data-code-tabs]').forEach((root) => {
+      if (root.dataset.codeTabsInitialized === 'true') return;
+      root.dataset.codeTabsInitialized = 'true';
+
+      const tablist = root.querySelector<HTMLElement>('[role="tablist"]');
+      const buttons = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-code-tab-btn]'));
+      const panels = Array.from(root.querySelectorAll<HTMLElement>('[data-code-tab-panel]'));
+      const fallbackHeaders = Array.from(
+        root.querySelectorAll<HTMLElement>('.code-tab-fallback-header')
+      );
+
+      if (!tablist || buttons.length === 0 || panels.length === 0) return;
+
+      tablist.hidden = false;
+      fallbackHeaders.forEach((h) => {
+        h.hidden = true;
+      });
+
+      function activate(targetId: string, focusButton = false) {
+        buttons.forEach((btn) => {
+          const active = btn.dataset.codeTabBtn === targetId;
+          btn.setAttribute('aria-selected', String(active));
+          btn.tabIndex = active ? 0 : -1;
+          btn.classList.toggle('bg-surface', active);
+          btn.classList.toggle('text-ink', active);
+          btn.classList.toggle('border-border', active);
+          btn.classList.toggle('text-ink-2', !active);
+          btn.classList.toggle('border-transparent', !active);
+          if (active && focusButton) btn.focus();
+        });
+
+        panels.forEach((panel) => {
+          panel.hidden = panel.dataset.codeTabPanel !== targetId;
+        });
+      }
+
+      activate(buttons[0].dataset.codeTabBtn || '');
+
+      buttons.forEach((btn, idx) => {
+        btn.addEventListener('click', () => {
+          activate(btn.dataset.codeTabBtn || '');
+        });
+
+        btn.addEventListener('keydown', (event) => {
+          let nextIdx = -1;
+          if (event.key === 'ArrowRight') nextIdx = (idx + 1) % buttons.length;
+          else if (event.key === 'ArrowLeft') nextIdx = (idx - 1 + buttons.length) % buttons.length;
+          else if (event.key === 'Home') nextIdx = 0;
+          else if (event.key === 'End') nextIdx = buttons.length - 1;
+
+          if (nextIdx >= 0) {
+            event.preventDefault();
+            activate(buttons[nextIdx].dataset.codeTabBtn || '', true);
+          }
+        });
+      });
+    });
+  })();
+</script>

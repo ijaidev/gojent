@@ -1,0 +1,563 @@
+---
+import BaseLayout from './BaseLayout.astro';
+import {
+  getGroupedDocs,
+  getDocUrl,
+  getPkgGoDevUrl,
+  getSectionLabel,
+  type DocEntry,
+  type DocSectionId,
+} from '../lib/docs';
+
+export interface HeadingItem {
+  depth: number;
+  slug: string;
+  text: string;
+}
+
+interface Props {
+  title: string;
+  description: string;
+  section?: DocSectionId;
+  pkg?: string;
+  headings?: HeadingItem[];
+  markdownUrl?: string;
+  prev?: DocEntry | null;
+  next?: DocEntry | null;
+  canonicalPath?: string;
+  isIndex?: boolean;
+}
+
+const {
+  title,
+  description,
+  section,
+  pkg,
+  headings = [],
+  markdownUrl,
+  prev = null,
+  next = null,
+  canonicalPath = Astro.url.pathname,
+  isIndex = false,
+} = Astro.props;
+
+const groupedSections = await getGroupedDocs();
+const tocHeadings = headings.filter((h) => h.depth === 2 || h.depth === 3);
+const sectionLabel = section ? getSectionLabel(section) : undefined;
+const pkgUrl = pkg ? getPkgGoDevUrl(pkg) : undefined;
+
+const siteBase = (Astro.site?.toString() ?? 'https://gojent.com').replace(/\/+$/, '');
+const cleanCanonicalPath =
+  canonicalPath === '/' ? '/' : canonicalPath.replace(/\.html$/i, '').replace(/\/+$/, '');
+const fullUrl = cleanCanonicalPath === '/' ? `${siteBase}/` : `${siteBase}${cleanCanonicalPath}`;
+
+const breadcrumbItems: Array<Record<string, unknown>> = [
+  { '@type': 'ListItem', position: 1, name: 'Docs', item: `${siteBase}/docs` },
+];
+if (sectionLabel && !isIndex) {
+  breadcrumbItems.push({
+    '@type': 'ListItem',
+    position: 2,
+    name: sectionLabel,
+    item: `${siteBase}/docs`,
+  });
+}
+if (!isIndex) {
+  breadcrumbItems.push({
+    '@type': 'ListItem',
+    position: breadcrumbItems.length + 1,
+    name: title,
+    item: fullUrl,
+  });
+}
+
+const docJsonLd = [
+  {
+    '@context': 'https://schema.org',
+    '@type': isIndex ? 'CollectionPage' : 'TechArticle',
+    ...(isIndex ? { name: title } : { headline: title }),
+    description,
+    url: fullUrl,
+    inLanguage: 'en',
+    publisher: {
+      '@type': 'Organization',
+      name: 'Gojent',
+      url: `${siteBase}/`,
+    },
+  },
+  {
+    '@context': 'https://schema.org',
+    '@type': 'BreadcrumbList',
+    itemListElement: breadcrumbItems,
+  },
+];
+
+const pageTitle = isIndex ? 'Documentation — Gojent' : `${title} — Gojent Docs`;
+---
+
+<BaseLayout
+  title={pageTitle}
+  description={description}
+  ogType={isIndex ? 'website' : 'article'}
+  markdownUrl={markdownUrl}
+  jsonLd={docJsonLd}
+  showDocsDrawerToggle={true}
+  canonicalPath={cleanCanonicalPath}
+>
+  <div class="mx-auto max-w-[1280px] px-4 sm:px-6">
+    <div class="lg:grid lg:grid-cols-[250px_minmax(0,1fr)] lg:gap-10 xl:grid-cols-[250px_minmax(0,1fr)_210px]">
+      <!-- Persistent Desktop Left Sidebar -->
+      <aside
+        aria-label="Documentation navigation"
+        class="hidden border-r border-border py-8 pr-6 lg:block"
+      >
+        <nav class="sticky top-[84px] max-h-[calc(100vh-108px)] space-y-6 overflow-y-auto pr-1">
+          <div>
+            <a
+              href="/docs"
+              aria-current={cleanCanonicalPath === '/docs' ? 'page' : undefined}
+              class:list={[
+                'block rounded-[var(--radius-md)] px-2.5 py-1.5 text-sm font-medium transition-colors',
+                cleanCanonicalPath === '/docs'
+                  ? 'bg-surface-2 text-ink'
+                  : 'text-ink-2 hover:bg-surface-2 hover:text-ink',
+              ]}
+            >
+              Overview
+            </a>
+          </div>
+
+          {
+            groupedSections.map((group) => (
+              <div>
+                <h2 class="mb-2 px-2.5 font-display text-xs font-semibold uppercase tracking-wider text-ink-3">
+                  {group.label}
+                </h2>
+                <ul class="space-y-1">
+                  {group.docs.map((doc) => {
+                    const href = getDocUrl(doc);
+                    const active = cleanCanonicalPath === href;
+                    return (
+                      <li>
+                        <a
+                          href={href}
+                          aria-current={active ? 'page' : undefined}
+                          class:list={[
+                            'flex items-center justify-between rounded-[var(--radius-md)] px-2.5 py-1.5 text-sm transition-colors',
+                            active
+                              ? 'bg-surface-2 font-medium text-teal'
+                              : 'text-ink-2 hover:bg-surface-2 hover:text-ink',
+                          ]}
+                        >
+                          <span class="truncate">{doc.data.title}</span>
+                        </a>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            ))
+          }
+        </nav>
+      </aside>
+
+      <!-- Mobile Collapsible Drawer (< 1024px) -->
+      <div
+        id="docs-sidebar-drawer"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Documentation navigation"
+        hidden
+        class="fixed inset-0 z-50 flex bg-black/60 lg:hidden"
+      >
+        <div class="flex h-full w-[280px] max-w-[85vw] flex-col border-r border-border bg-surface">
+          <div class="flex h-[60px] items-center justify-between border-b border-border px-4">
+            <span class="font-display text-sm font-semibold text-ink">Documentation</span>
+            <button
+              id="docs-drawer-close"
+              type="button"
+              aria-label="Close documentation navigation"
+              class="inline-flex h-9 w-9 items-center justify-center rounded-[var(--radius-md)] border border-border bg-canvas text-ink-2 hover:border-border-strong hover:text-ink"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+                <path d="M18 6 6 18M6 6l12 12" />
+              </svg>
+            </button>
+          </div>
+
+          <nav class="flex-1 space-y-6 overflow-y-auto overscroll-contain p-4">
+            <div>
+              <a
+                href="/docs"
+                aria-current={cleanCanonicalPath === '/docs' ? 'page' : undefined}
+                class:list={[
+                  'block rounded-[var(--radius-md)] px-2.5 py-2 text-sm font-medium',
+                  cleanCanonicalPath === '/docs'
+                    ? 'bg-surface-2 text-ink'
+                    : 'text-ink-2 hover:bg-surface-2 hover:text-ink',
+                ]}
+              >
+                Overview
+              </a>
+            </div>
+
+            {
+              groupedSections.map((group) => (
+                <div>
+                  <h2 class="mb-2 px-2.5 font-display text-xs font-semibold uppercase tracking-wider text-ink-3">
+                    {group.label}
+                  </h2>
+                  <ul class="space-y-1">
+                    {group.docs.map((doc) => {
+                      const href = getDocUrl(doc);
+                      const active = cleanCanonicalPath === href;
+                      return (
+                        <li>
+                          <a
+                            href={href}
+                            aria-current={active ? 'page' : undefined}
+                            class:list={[
+                              'block rounded-[var(--radius-md)] px-2.5 py-2 text-sm',
+                              active
+                                ? 'bg-surface-2 font-medium text-teal'
+                                : 'text-ink-2 hover:bg-surface-2 hover:text-ink',
+                            ]}
+                          >
+                            {doc.data.title}
+                          </a>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              ))
+            }
+          </nav>
+        </div>
+        <div id="docs-drawer-backdrop" class="flex-1" aria-hidden="true"></div>
+      </div>
+
+      <!-- Center Prose Column -->
+      <main id="main-content" class="min-w-0 py-8 lg:py-10">
+        <div class="mx-auto max-w-[68ch]">
+          <!-- Top Doc Bar: Breadcrumbs + Copy Markdown + pkg.go.dev -->
+          <div class="mb-6 flex flex-wrap items-center justify-between gap-3 border-b border-border pb-4 text-sm">
+            <nav aria-label="Breadcrumb" class="min-w-0">
+              <ol class="flex flex-wrap items-center gap-1.5 text-ink-3">
+                <li>
+                  <a href="/docs" class="transition-colors hover:text-ink">Docs</a>
+                </li>
+                {
+                  sectionLabel && !isIndex && (
+                    <>
+                      <li aria-hidden="true">/</li>
+                      <li>
+                        <span class="text-ink-2">{sectionLabel}</span>
+                      </li>
+                    </>
+                  )
+                }
+                {
+                  !isIndex && (
+                    <>
+                      <li aria-hidden="true">/</li>
+                      <li aria-current="page" class="truncate font-medium text-ink">
+                        {title}
+                      </li>
+                    </>
+                  )
+                }
+              </ol>
+            </nav>
+
+            <div class="flex flex-wrap items-center gap-2">
+              {
+                markdownUrl && (
+                  <button
+                    id="copy-markdown-btn"
+                    type="button"
+                    data-copy-markdown={markdownUrl}
+                    class="inline-flex min-h-[34px] items-center gap-1.5 rounded-[var(--radius-md)] border border-border bg-surface px-2.5 py-1 text-xs font-medium text-ink-2 transition-colors hover:border-border-strong hover:text-ink"
+                  >
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+                      <rect x="9" y="9" width="13" height="13" rx="2" />
+                      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                    </svg>
+                    <span data-copy-label>Copy Markdown</span>
+                  </button>
+                )
+              }
+
+              {
+                pkgUrl && (
+                  <a
+                    href={pkgUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="inline-flex min-h-[34px] items-center gap-1 rounded-[var(--radius-md)] border border-border bg-surface px-2.5 py-1 font-mono text-xs text-teal transition-colors hover:border-border-strong hover:text-teal-bright"
+                    translate="no"
+                  >
+                    <span>pkg.go.dev</span>
+                    <span aria-hidden="true">↗</span>
+                    <span class="sr-only">(opens in a new tab)</span>
+                  </a>
+                )
+              }
+            </div>
+          </div>
+
+          <div id="copy-markdown-status" aria-live="polite" class="sr-only"></div>
+
+          <article class="prose-gojent" data-pagefind-body={!isIndex ? '' : undefined}>
+            <h1>{title}</h1>
+            <slot />
+          </article>
+
+          {
+            (prev || next) && (
+              <nav
+                aria-label="Pagination"
+                class="mt-12 grid gap-4 border-t border-border pt-6 sm:grid-cols-2"
+              >
+                <div>
+                  {prev && (
+                    <a
+                      href={getDocUrl(prev)}
+                      class="group flex flex-col rounded-[var(--radius-lg)] border border-border bg-surface p-4 transition-colors hover:border-border-strong"
+                    >
+                      <span class="text-xs font-medium text-ink-3">← Previous</span>
+                      <span class="mt-1 font-display text-sm font-semibold text-ink group-hover:text-teal">
+                        {prev.data.title}
+                      </span>
+                    </a>
+                  )}
+                </div>
+                <div>
+                  {next && (
+                    <a
+                      href={getDocUrl(next)}
+                      class="group flex flex-col items-end rounded-[var(--radius-lg)] border border-border bg-surface p-4 text-right transition-colors hover:border-border-strong"
+                    >
+                      <span class="text-xs font-medium text-ink-3">Next →</span>
+                      <span class="mt-1 font-display text-sm font-semibold text-ink group-hover:text-teal">
+                        {next.data.title}
+                      </span>
+                    </a>
+                  )}
+                </div>
+              </nav>
+            )
+          }
+        </div>
+      </main>
+
+      <!-- Sticky Right TOC Rail -->
+      <aside
+        aria-label="On this page"
+        class="hidden py-8 pl-4 xl:block"
+      >
+        <div class="sticky top-[84px] max-h-[calc(100vh-108px)] space-y-6 overflow-y-auto">
+          {
+            tocHeadings.length > 0 && (
+              <nav aria-labelledby="toc-heading">
+                <h2
+                  id="toc-heading"
+                  class="mb-3 font-display text-xs font-semibold uppercase tracking-wider text-ink-3"
+                >
+                  On this page
+                </h2>
+                <ul class="space-y-1.5 border-l border-border">
+                  {tocHeadings.map((heading) => (
+                    <li>
+                      <a
+                        href={`#${heading.slug}`}
+                        data-toc-link={heading.slug}
+                        class:list={[
+                          'block border-l-2 border-transparent py-0.5 text-sm leading-snug text-ink-2 transition-colors hover:text-ink',
+                          heading.depth === 3 ? 'pl-5 text-xs' : 'pl-3',
+                        ]}
+                      >
+                        {heading.text}
+                      </a>
+                    </li>
+                  ))}
+                </ul>
+              </nav>
+            )
+          }
+
+          {
+            pkg && pkgUrl && (
+              <div class="rounded-[var(--radius-lg)] border border-border bg-surface p-4">
+                <div class="text-xs font-semibold uppercase tracking-wider text-ink-3">
+                  Go Package
+                </div>
+                <div
+                  class="mt-1.5 break-all font-mono text-xs text-ink"
+                  translate="no"
+                >
+                  github.com/ijaidev/gojent/{pkg}
+                </div>
+                <a
+                  href={pkgUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="mt-3 inline-flex items-center gap-1 text-xs font-medium text-teal transition-colors hover:text-teal-bright"
+                >
+                  <span>API reference on pkg.go.dev</span>
+                  <span aria-hidden="true">↗</span>
+                </a>
+              </div>
+            )
+          }
+        </div>
+      </aside>
+    </div>
+  </div>
+</BaseLayout>
+
+<script>
+  (() => {
+    // 1. Mobile sidebar drawer
+    const drawer = document.getElementById('docs-sidebar-drawer');
+    const toggleBtn = document.getElementById('docs-drawer-toggle');
+    const closeBtn = document.getElementById('docs-drawer-close');
+    const backdrop = document.getElementById('docs-drawer-backdrop');
+
+    function setDrawerOpen(open: boolean) {
+      if (!drawer || !toggleBtn) return;
+      drawer.hidden = !open;
+      toggleBtn.setAttribute('aria-expanded', String(open));
+      if (open) {
+        closeBtn?.focus();
+      } else {
+        toggleBtn.focus();
+      }
+    }
+
+    toggleBtn?.addEventListener('click', () => {
+      const isOpen = drawer ? !drawer.hidden : false;
+      setDrawerOpen(!isOpen);
+    });
+
+    closeBtn?.addEventListener('click', () => setDrawerOpen(false));
+    backdrop?.addEventListener('click', () => setDrawerOpen(false));
+
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && drawer && !drawer.hidden) {
+        setDrawerOpen(false);
+      }
+    });
+
+    // 2. Copy Markdown button
+    const copyMdBtn = document.getElementById('copy-markdown-btn') as HTMLButtonElement | null;
+    const copyMdStatus = document.getElementById('copy-markdown-status');
+
+    copyMdBtn?.addEventListener('click', async () => {
+      const url = copyMdBtn.dataset.copyMarkdown;
+      if (!url) return;
+      const labelEl = copyMdBtn.querySelector('[data-copy-label]');
+      try {
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const text = await res.text();
+        await navigator.clipboard.writeText(text);
+        if (labelEl) labelEl.textContent = 'Copied';
+        if (copyMdStatus) copyMdStatus.textContent = 'Markdown copied to clipboard.';
+        copyMdBtn.classList.add('border-teal', 'text-teal');
+        window.setTimeout(() => {
+          if (labelEl) labelEl.textContent = 'Copy Markdown';
+          copyMdBtn.classList.remove('border-teal', 'text-teal');
+        }, 2000);
+      } catch {
+        if (labelEl) labelEl.textContent = 'Copy failed';
+        if (copyMdStatus) copyMdStatus.textContent = 'Failed to copy Markdown.';
+        window.setTimeout(() => {
+          if (labelEl) labelEl.textContent = 'Copy Markdown';
+        }, 2000);
+      }
+    });
+
+    // 3. Progressive-enhancement copy button on fenced <pre> blocks
+    document.querySelectorAll<HTMLPreElement>('.prose-gojent pre').forEach((pre) => {
+      if (pre.parentElement?.classList.contains('code-block-wrapper')) return;
+      const wrapper = document.createElement('div');
+      wrapper.className = 'code-block-wrapper';
+      pre.parentNode?.insertBefore(wrapper, pre);
+      wrapper.appendChild(pre);
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'code-copy-btn';
+      btn.setAttribute('aria-label', 'Copy code snippet');
+      btn.textContent = 'Copy';
+
+      btn.addEventListener('click', async () => {
+        const code = pre.querySelector('code')?.textContent ?? pre.textContent ?? '';
+        try {
+          await navigator.clipboard.writeText(code);
+          btn.textContent = 'Copied';
+          btn.dataset.copied = 'true';
+          window.setTimeout(() => {
+            btn.textContent = 'Copy';
+            delete btn.dataset.copied;
+          }, 1800);
+        } catch {
+          btn.textContent = 'Failed';
+          window.setTimeout(() => {
+            btn.textContent = 'Copy';
+          }, 1800);
+        }
+      });
+
+      wrapper.appendChild(btn);
+    });
+
+    // 4. Active heading highlight in right TOC
+    const tocLinks = Array.from(document.querySelectorAll<HTMLAnchorElement>('[data-toc-link]'));
+    if (tocLinks.length > 0 && 'IntersectionObserver' in window) {
+      const slugToLink = new Map(tocLinks.map((link) => [link.dataset.tocLink, link]));
+      const targets = tocLinks
+        .map((link) => document.getElementById(link.dataset.tocLink || ''))
+        .filter((el): el is HTMLElement => el !== null);
+
+      let activeSlug = targets[0]?.id ?? '';
+
+      function setActiveToc(slug: string) {
+        if (!slug) return;
+        activeSlug = slug;
+        tocLinks.forEach((link) => {
+          const isMatch = link.dataset.tocLink === activeSlug;
+          link.classList.toggle('border-teal', isMatch);
+          link.classList.toggle('text-teal', isMatch);
+          link.classList.toggle('font-medium', isMatch);
+          link.classList.toggle('border-transparent', !isMatch);
+          link.classList.toggle('text-ink-2', !isMatch);
+        });
+      }
+
+      setActiveToc(activeSlug);
+
+      const observer = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (entry.isIntersecting) {
+              setActiveToc(entry.target.id);
+              break;
+            }
+          }
+        },
+        {
+          rootMargin: '-80px 0px -70% 0px',
+          threshold: 0,
+        }
+      );
+
+      targets.forEach((target) => {
+        if (slugToLink.has(target.id)) {
+          observer.observe(target);
+        }
+      });
+    }
+  })();
+</script>

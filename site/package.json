@@ -7,7 +7,7 @@
     "dev": "astro dev",
     "build": "astro build && npx pagefind --site dist",
     "preview": "astro preview",
-    "check": "astro check && astro build"
+    "check": "astro check && npm run build && node scripts/audit-dist.mjs"
   },
   "dependencies": {
     "@astrojs/mdx": "^4.3.13",

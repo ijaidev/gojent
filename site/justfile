@@ -10,6 +10,8 @@ dev:
 build:
     npm run build
 
-# Run Astro type/template diagnostics and verify static build
+# Run Astro type/template diagnostics, build static site + Pagefind, and audit dist output
 check:
-    npm run check
+    npx astro check
+    npm run build
+    node scripts/audit-dist.mjs

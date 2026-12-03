@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://gojent.com/sitemap-index.xml
