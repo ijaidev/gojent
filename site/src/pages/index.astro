@@ -1,7 +1,7 @@
 ---
 import { Code } from 'astro:components';
 import BaseLayout from '../layouts/BaseLayout.astro';
-import HeroTerminal from '../components/HeroTerminal.astro';
+import HeroAscii from '../components/HeroAscii.astro';
 import FourSeams from '../components/FourSeams.astro';
 
 const QUICKSTART_GO = `package main
@@ -177,7 +177,7 @@ const MODULES: ModuleRow[] = [
   <main id="main-content" class="mx-auto max-w-[1280px] px-4 sm:px-6">
     <!-- 1. Hero -->
     <section class="py-12 sm:py-16 lg:py-20">
-      <div class="grid gap-10 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.22fr)] lg:items-start lg:gap-12">
+      <div class="grid gap-10 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)] lg:items-center lg:gap-12">
         <div class="min-w-0 pt-1">
           <h1 class="font-display text-[clamp(2.25rem,4.5vw,3.5rem)] font-semibold leading-[1.08] tracking-[-0.025em] text-ink">
             Agents as ordinary Go code.
@@ -241,7 +241,7 @@ const MODULES: ModuleRow[] = [
         </div>
 
         <div class="min-w-0">
-          <HeroTerminal />
+          <HeroAscii />
         </div>
       </div>
     </section>

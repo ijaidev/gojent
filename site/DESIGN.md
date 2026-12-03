@@ -102,7 +102,7 @@ components:
 
 The system scales intentionally across two modes while sharing identical top chrome, typography, and semantic tokens:
 
-- **Landing surface (Persuade / Experience):** Anchored by a bold, playful Ghostty-grade ASCII centerpiece inside an always-dark terminal frame, surrounded by crisp engineering typography and clear module boundaries.
+- **Landing surface (Persuade / Experience):** Anchored by a bold, Ghostty-density interactive ASCII centerpiece rendered directly on the page canvas (white ink on Graphite Slate dark; deep ink on Warm Drafting Paper light; no enclosing card), surrounded by crisp engineering typography and clear module boundaries.
 - **Documentation surface (Read):** Calm, ultra-readable long-form precision where typography, code legibility, and clear section rhythm let engineers scan contracts and examples without visual fatigue.
 
 **Key Characteristics:**
