@@ -95,14 +95,16 @@ const structuredData = jsonLd ?? defaultJsonLd;
     <meta property="og:type" content={ogType} />
     <meta property="og:url" content={canonicalUrl} />
     <meta property="og:image" content={ogImageUrl} />
+    <meta property="og:image:type" content="image/png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
-    <meta property="og:image:alt" content="Gojent — Typed Go Agent Runtime" />
+    <meta property="og:image:alt" content="Gojent — Agents as ordinary Go code" />
 
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content={title} />
     <meta name="twitter:description" content={description} />
     <meta name="twitter:image" content={ogImageUrl} />
+    <meta name="twitter:image:alt" content="Gojent — Agents as ordinary Go code" />
 
     <script type="application/ld+json" set:html={JSON.stringify(structuredData)} />
 

@@ -1,8 +1,9 @@
-import { deflateSync } from 'node:zlib';
-import { writeFileSync, mkdirSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { rasterizeLogoIntoRGBA } from './brand-mark.mjs';
+import { renderLogoSvg } from './brand-mark.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const OUT_PATH = resolve(__dirname, '../public/og-default.png');
@@ -10,294 +11,453 @@ const OUT_PATH = resolve(__dirname, '../public/og-default.png');
 const WIDTH = 1200;
 const HEIGHT = 630;
 
-// Graphite Slate Engineering Schematic palette (DESIGN.md)
-const C = {
-  canvas: [0x0b, 0x0e, 0x12],
-  surface: [0x12, 0x17, 0x1e],
-  surface2: [0x17, 0x1e, 0x27],
-  terminal: [0x07, 0x09, 0x0c],
-  border: [0x20, 0x2a, 0x35],
-  borderStrong: [0x31, 0x40, 0x50],
-  ink: [0xee, 0xf3, 0xf8],
-  ink2: [0xa9, 0xb6, 0xc5],
-  ink3: [0x6c, 0x7c, 0x8e],
-  teal: [0x2d, 0xd4, 0xbf],
-  tealBright: [0x5e, 0xea, 0xd4],
-  amber: [0xfb, 0xbf, 0x24],
-};
+function findChromeBinary() {
+  const candidates = [
+    process.env.CHROME_PATH,
+    'google-chrome',
+    'google-chrome-stable',
+    'chromium',
+    'chromium-browser',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/Applications/Chromium.app/Contents/MacOS/Chromium',
+  ].filter(Boolean);
 
-// RGBA buffer
-const buf = Buffer.alloc(WIDTH * HEIGHT * 4);
-
-function setPixel(x, y, rgb, alpha = 255) {
-  const ix = Math.round(x);
-  const iy = Math.round(y);
-  if (ix < 0 || ix >= WIDTH || iy < 0 || iy >= HEIGHT) return;
-  const idx = (iy * WIDTH + ix) * 4;
-  if (alpha >= 255) {
-    buf[idx] = rgb[0];
-    buf[idx + 1] = rgb[1];
-    buf[idx + 2] = rgb[2];
-    buf[idx + 3] = 255;
-  } else if (alpha > 0) {
-    const a = alpha / 255;
-    const inv = 1 - a;
-    buf[idx] = Math.round(rgb[0] * a + buf[idx] * inv);
-    buf[idx + 1] = Math.round(rgb[1] * a + buf[idx + 1] * inv);
-    buf[idx + 2] = Math.round(rgb[2] * a + buf[idx + 2] * inv);
-    buf[idx + 3] = 255;
-  }
-}
-
-function fillRect(x, y, w, h, rgb, alpha = 255) {
-  const x0 = Math.max(0, Math.floor(x));
-  const y0 = Math.max(0, Math.floor(y));
-  const x1 = Math.min(WIDTH, Math.ceil(x + w));
-  const y1 = Math.min(HEIGHT, Math.ceil(y + h));
-  for (let py = y0; py < y1; py++) {
-    for (let px = x0; px < x1; px++) {
-      setPixel(px, py, rgb, alpha);
+  for (const bin of candidates) {
+    if (bin.startsWith('/')) {
+      if (existsSync(bin)) return bin;
+      continue;
+    }
+    try {
+      const resolved = execFileSync('which', [bin], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+      if (resolved) return resolved;
+    } catch {
+      // Try next candidate
     }
   }
+  throw new Error(
+    'Could not find Chrome/Chromium binary. Install Google Chrome/Chromium or set CHROME_PATH.'
+  );
 }
 
-function strokeRect(x, y, w, h, thickness, rgb, alpha = 255) {
-  fillRect(x, y, w, thickness, rgb, alpha);
-  fillRect(x, y + h - thickness, w, thickness, rgb, alpha);
-  fillRect(x, y, thickness, h, rgb, alpha);
-  fillRect(x + w - thickness, y, thickness, h, rgb, alpha);
-}
+// Deterministic Ghostty-density SDF ASCII renderer matching HeroAscii.astro (A1 "00-Go Visor" mascot)
+function buildAsciiScript() {
+  return `
+    (() => {
+      const canvas = document.getElementById('mascot');
+      const ctx = canvas.getContext('2d');
+      const W = 480;
+      const H = 390;
+      const DPR = 2;
+      canvas.width = W * DPR;
+      canvas.height = H * DPR;
+      ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
 
-// 5x7 crisp bitmap font (ASCII uppercase, lowercase mapped or uppercase-only cleanly)
-const FONT_5X7 = {
-  A: ['01110', '10001', '10001', '11111', '10001', '10001', '10001'],
-  B: ['11110', '10001', '10001', '11110', '10001', '10001', '11110'],
-  C: ['01111', '10000', '10000', '10000', '10000', '10000', '01111'],
-  D: ['11110', '10001', '10001', '10001', '10001', '10001', '11110'],
-  E: ['11111', '10000', '10000', '11110', '10000', '10000', '11111'],
-  F: ['11111', '10000', '10000', '11110', '10000', '10000', '10000'],
-  G: ['01111', '10000', '10000', '10111', '10001', '10001', '01110'],
-  H: ['10001', '10001', '10001', '11111', '10001', '10001', '10001'],
-  I: ['01110', '00100', '00100', '00100', '00100', '00100', '01110'],
-  J: ['00111', '00010', '00010', '00010', '10010', '10010', '01100'],
-  K: ['10001', '10010', '10100', '11000', '10100', '10010', '10001'],
-  L: ['10000', '10000', '10000', '10000', '10000', '10000', '11111'],
-  M: ['10001', '11011', '10101', '10101', '10001', '10001', '10001'],
-  N: ['10001', '11001', '10101', '10011', '10001', '10001', '10001'],
-  O: ['01110', '10001', '10001', '10001', '10001', '10001', '01110'],
-  P: ['11110', '10001', '10001', '11110', '10000', '10000', '10000'],
-  Q: ['01110', '10001', '10001', '10001', '10101', '10010', '01101'],
-  R: ['11110', '10001', '10001', '11110', '10100', '10010', '10001'],
-  S: ['01111', '10000', '10000', '01110', '00001', '00001', '11110'],
-  T: ['11111', '00100', '00100', '00100', '00100', '00100', '00100'],
-  U: ['10001', '10001', '10001', '10001', '10001', '10001', '01110'],
-  V: ['10001', '10001', '10001', '10001', '10001', '01010', '00100'],
-  W: ['10001', '10001', '10001', '10101', '10101', '11011', '10001'],
-  X: ['10001', '10001', '01010', '00100', '01010', '10001', '10001'],
-  Y: ['10001', '10001', '01010', '00100', '00100', '00100', '00100'],
-  Z: ['11111', '00001', '00010', '00100', '01000', '10000', '11111'],
-  '0': ['01110', '10011', '10101', '10101', '11001', '10001', '01110'],
-  '1': ['00100', '01100', '00100', '00100', '00100', '00100', '01110'],
-  '2': ['01110', '10001', '00001', '00110', '01000', '10000', '11111'],
-  '3': ['11110', '00001', '00001', '01110', '00001', '00001', '11110'],
-  '4': ['00010', '00110', '01010', '10010', '11111', '00010', '00010'],
-  '5': ['11111', '10000', '11110', '00001', '00001', '10001', '01110'],
-  '6': ['01110', '10000', '10000', '11110', '10001', '10001', '01110'],
-  '7': ['11111', '00001', '00010', '00100', '01000', '01000', '01000'],
-  '8': ['01110', '10001', '10001', '01110', '10001', '10001', '01110'],
-  '9': ['01110', '10001', '10001', '01111', '00001', '00001', '01110'],
-  '.': ['00000', '00000', '00000', '00000', '00000', '00100', '00100'],
-  ',': ['00000', '00000', '00000', '00000', '00100', '00100', '01000'],
-  ':': ['00000', '00100', '00100', '00000', '00100', '00100', '00000'],
-  '/': ['00001', '00010', '00010', '00100', '01000', '01000', '10000'],
-  '-': ['00000', '00000', '00000', '11111', '00000', '00000', '00000'],
-  '_': ['00000', '00000', '00000', '00000', '00000', '00000', '11111'],
-  '@': ['01110', '10001', '10111', '10101', '10111', '10000', '01110'],
-  '$': ['00100', '01111', '10100', '01110', '00101', '11110', '00100'],
-  '>': ['10000', '01000', '00100', '00010', '00100', '01000', '10000'],
-  '<': ['00001', '00010', '00100', '01000', '00100', '00010', '00001'],
-  '[': ['01110', '01000', '01000', '01000', '01000', '01000', '01110'],
-  ']': ['01110', '00010', '00010', '00010', '00010', '00010', '01110'],
-  '|': ['00100', '00100', '00100', '00100', '00100', '00100', '00100'],
-  '·': ['00000', '00000', '00000', '00100', '00000', '00000', '00000'],
-  ' ': ['00000', '00000', '00000', '00000', '00000', '00000', '00000'],
-};
+      const COLS = 66;
+      const ROWS = 30;
+      const CHAR_RATIO = 0.59;
+      const SCALE_X = (COLS * CHAR_RATIO) / ROWS;
 
-function drawText(text, x, y, scale, rgb, letterSpacing = 1) {
-  let cursorX = x;
-  const upper = text.toUpperCase();
-  for (const ch of upper) {
-    const glyph = FONT_5X7[ch] ?? FONT_5X7[' '];
-    for (let row = 0; row < 7; row++) {
-      for (let col = 0; col < 5; col++) {
-        if (glyph[row][col] === '1') {
-          fillRect(cursorX + col * scale, y + row * scale, scale, scale, rgb);
-        }
+      function sdCircle(x, y, cx, cy, r) {
+        return Math.hypot(x - cx, y - cy) - r;
       }
+
+      function sdRoundedBox(x, y, cx, cy, hx, hy, r) {
+        const qx = Math.abs(x - cx) - hx + r;
+        const qy = Math.abs(y - cy) - hy + r;
+        return Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - r;
+      }
+
+      function sdHead(x, y) {
+        const topDome = sdCircle(x * 0.92, (y + 0.08) * 1.14, 0, 0, 0.51);
+        const lowerBox = sdRoundedBox(x, y - 0.16, 0, 0, 0.52, 0.41, 0.24);
+        const k = 0.12;
+        const h = Math.max(k - Math.abs(topDome - lowerBox), 0) / k;
+        return Math.min(topDome, lowerBox) - h * h * k * 0.25;
+      }
+
+      function sdMascot(x, y) {
+        const head = sdHead(x, y);
+        const leftEar = sdCircle(x, y, -0.42, -0.45, 0.185);
+        const rightEar = sdCircle(x, y, 0.42, -0.45, 0.185);
+        return Math.min(head, leftEar, rightEar);
+      }
+
+      const AURA_STRONG = ['+', '=', '*', '=', '+', 'x', ':', '='];
+      const AURA_SOFT = ['+', ':', '~', '-', '·', '+', ':', '-'];
+
+      function render() {
+        ctx.clearRect(0, 0, W, H);
+        const cellW = W / COLS;
+        const cellH = H / ROWS;
+        const fontSize = Math.min(cellH * 0.96, (cellW / CHAR_RATIO) * 0.96);
+        const gridW = cellW * COLS;
+        const gridH = cellH * ROWS;
+        const offsetX = (W - gridW) / 2;
+        const offsetY = (H - gridH) / 2;
+
+        ctx.font = '600 ' + fontSize.toFixed(2) + 'px "JetBrains Mono", ui-monospace, Menlo, monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+
+        for (let row = 0; row < ROWS; row++) {
+          const y = ((row + 0.5) / ROWS) * 2 - 1;
+          const py = offsetY + (row + 0.5) * cellH;
+          for (let col = 0; col < COLS; col++) {
+            const x = (((col + 0.5) / COLS) * 2 - 1) * SCALE_X;
+            const px = offsetX + (col + 0.5) * cellW;
+
+            const d = sdMascot(x, y);
+            const innerEarD = Math.min(
+              sdCircle(x, y, -0.42, -0.45, 0.082),
+              sdCircle(x, y, 0.42, -0.45, 0.082)
+            );
+            const frameL = sdRoundedBox(x, y, -0.245, -0.06, 0.205, 0.145, 0.055);
+            const frameR = sdRoundedBox(x, y, 0.245, -0.06, 0.205, 0.145, 0.055);
+            const bridge = sdRoundedBox(x, y, 0, -0.07, 0.085, 0.042, 0.02);
+            const frameD = Math.min(frameL, frameR, bridge);
+            const noseD = sdRoundedBox(x, y, 0, 0.22, 0.105, 0.052, 0.042);
+            const toothD = Math.min(
+              sdRoundedBox(x, y, -0.062, 0.365, 0.032, 0.06, 0.012),
+              sdRoundedBox(x, y, 0.062, 0.365, 0.032, 0.06, 0.012)
+            );
+            const lensL = sdRoundedBox(x, y, -0.245, -0.06, 0.125, 0.064, 0.028);
+            const lensR = sdRoundedBox(x, y, 0.245, -0.06, 0.125, 0.064, 0.028);
+
+            let ch = '';
+            let color = '#eef3f8';
+            let alpha = 1;
+
+            if (lensL < 0 || lensR < 0) {
+              const localX = lensL < 0 ? x + 0.245 : x - 0.245;
+              const diag = localX + (y + 0.06) * 0.72 + 0.045;
+              const isGlint = Math.abs(diag) < 0.042;
+              if (isGlint) {
+                ch = '/';
+                color = '#ccfbf1';
+              } else {
+                ch = lensL < -0.024 || lensR < -0.024 ? '#' : '=';
+                color = '#2dd4bf';
+              }
+            } else if (frameD < 0 || innerEarD < 0 || noseD < 0) {
+              continue;
+            } else if (toothD < 0) {
+              ch = toothD < -0.014 ? '@' : '#';
+              color = '#7b8c9f';
+            } else if (d < 0) {
+              const edgeDist = Math.min(-d, frameD, innerEarD, noseD);
+              if (edgeDist > 0.062) {
+                ch = '$';
+                color = '#eef3f8';
+              } else if (edgeDist > 0.032) {
+                ch = '@';
+                color = '#eef3f8';
+              } else if (edgeDist > 0.012) {
+                ch = '%';
+                color = '#a9b6c5';
+              } else {
+                ch = '·';
+                color = '#6c7c8e';
+              }
+            } else {
+              const angle = Math.atan2(y, x);
+              const wave = Math.sin(angle * 4 - 0.35) * 0.014;
+              const ringDist = Math.abs(d - (0.145 + wave));
+              const outerShimmer = Math.abs(d - (0.235 - wave));
+
+              if (ringDist < 0.045) {
+                const idx = Math.abs(Math.floor((angle * 4 + col * 0.35 + row * 0.35 + 100) * 1.4));
+                ch = AURA_STRONG[idx % AURA_STRONG.length];
+                color = '#2dd4bf';
+                alpha = 0.7;
+              } else if (outerShimmer < 0.024) {
+                const pulseMask = Math.sin(angle * 6 + 0.5);
+                if (pulseMask > -0.1) {
+                  const idx = Math.abs(Math.floor((angle * 3 + col * 0.25 + 100) * 1.2));
+                  ch = AURA_SOFT[idx % AURA_SOFT.length];
+                  color = '#148f82';
+                  alpha = 0.48;
+                }
+              }
+            }
+
+            if (!ch) continue;
+            ctx.globalAlpha = alpha;
+            ctx.fillStyle = color;
+            ctx.fillText(ch, px, py);
+          }
+        }
+        ctx.globalAlpha = 1;
+      }
+
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(render);
+      } else {
+        render();
+      }
+    })();
+  `;
+}
+
+function buildHtml() {
+  const logoSvg = renderLogoSvg(40).trim();
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=DM+Sans:opsz,wght@9..40,400;9..40,500&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@600;700&display=swap"
+    rel="stylesheet"
+  />
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
     }
-    cursorX += (5 + letterSpacing) * scale;
-  }
-  return cursorX;
-}
 
-function measureText(text, scale, letterSpacing = 1) {
-  if (!text.length) return 0;
-  return (text.length * (5 + letterSpacing) - letterSpacing) * scale;
-}
-
-// 1. Canvas background
-fillRect(0, 0, WIDTH, HEIGHT, C.canvas);
-
-// 2. Subtle engineering drafting ticks along outer margin
-for (let gx = 48; gx <= WIDTH - 48; gx += 48) {
-  fillRect(gx, 24, 1, 8, C.border);
-  fillRect(gx, HEIGHT - 32, 1, 8, C.border);
-}
-for (let gy = 48; gy <= HEIGHT - 48; gy += 48) {
-  fillRect(24, gy, 8, 1, C.border);
-  fillRect(WIDTH - 32, gy, 8, 1, C.border);
-}
-
-// 3. Outer schematic frame
-const fx = 56;
-const fy = 52;
-const fw = WIDTH - 112;
-const fh = HEIGHT - 104;
-fillRect(fx, fy, fw, fh, C.surface);
-strokeRect(fx, fy, fw, fh, 2, C.border);
-
-// Corner registration marks
-fillRect(fx - 4, fy - 4, 10, 2, C.borderStrong);
-fillRect(fx - 4, fy - 4, 2, 10, C.borderStrong);
-fillRect(fx + fw - 6, fy - 4, 10, 2, C.borderStrong);
-fillRect(fx + fw + 2, fy - 4, 2, 10, C.borderStrong);
-fillRect(fx - 4, fy + fh + 2, 10, 2, C.borderStrong);
-fillRect(fx - 4, fy + fh - 6, 2, 10, C.borderStrong);
-fillRect(fx + fw - 6, fy + fh + 2, 10, 2, C.borderStrong);
-fillRect(fx + fw + 2, fy + fh - 6, 2, 10, C.borderStrong);
-
-// 4. Header bar inside card
-const padX = fx + 48;
-const topY = fy + 44;
-
-// Unified Gojent A1 00-Go Visor mark (52x52, identical to favicon.svg & Header)
-rasterizeLogoIntoRGBA(buf, WIDTH, HEIGHT, padX, topY - 2, 52, 4);
-
-// Brand wordmark
-drawText('GOJENT', padX + 68, topY + 10, 4, C.ink, 1.5);
-
-// Domain on right
-const domainText = 'GOJENT.COM';
-const domainW = measureText(domainText, 3, 1.2);
-drawText(domainText, fx + fw - 48 - domainW, topY + 14, 3, C.teal, 1.2);
-
-// Divider hairline
-fillRect(padX, topY + 72, fw - 96, 1, C.border);
-
-// 5. Headline & subtitle
-const titleY = topY + 102;
-drawText('TYPED GO AGENT RUNTIME', padX, titleY, 6, C.ink, 1.3);
-drawText('EXPLICIT CONTRACTS · ONE-WAY BOUNDARIES · FAIL-CLOSED', padX, titleY + 62, 2.5, C.ink2, 1.2);
-
-// 6. Always-dark terminal frame with schematic pipeline
-const termX = padX;
-const termY = titleY + 114;
-const termW = fw - 96;
-const termH = 216;
-fillRect(termX, termY, termW, termH, C.terminal);
-strokeRect(termX, termY, termW, termH, 2, C.borderStrong);
-
-// Terminal top bar
-fillRect(termX + 2, termY + 2, termW - 4, 34, C.surface2);
-fillRect(termX + 2, termY + 36, termW - 4, 1, C.border);
-fillRect(termX + 18, termY + 15, 8, 8, C.borderStrong);
-fillRect(termX + 32, termY + 15, 8, 8, C.borderStrong);
-fillRect(termX + 46, termY + 15, 8, 8, C.teal);
-drawText('RUNTIME SCHEMATIC · STDLIB CORE', termX + 70, termY + 12, 2, C.ink3, 1);
-
-// Install line
-drawText('$ GO GET GITHUB.COM/IJAIDEV/GOJENT@LATEST', termX + 24, termY + 58, 2.5, C.tealBright, 1);
-
-// 4 module boxes in a crisp schematic row
-const modules = [
-  { name: 'CORE/AGENT', sub: 'LOOP', accent: C.teal },
-  { name: 'CORE/LLM', sub: 'MODEL', accent: C.teal },
-  { name: 'CORE/TOOL', sub: 'SCHEMA', accent: C.teal },
-  { name: 'POLICY', sub: 'ASK/DENY', accent: C.amber },
-];
-
-const boxW = 216;
-const boxH = 74;
-const gap = 34;
-const startBX = termX + 24;
-const boxY = termY + 108;
-
-modules.forEach((mod, i) => {
-  const bx = startBX + i * (boxW + gap);
-  fillRect(bx, boxY, boxW, boxH, C.surface);
-  strokeRect(bx, boxY, boxW, boxH, 2, i === 3 ? C.amber : C.borderStrong);
-
-  // Small status square inside box
-  fillRect(bx + 14, boxY + 16, 8, 8, mod.accent);
-  drawText(mod.name, bx + 30, boxY + 13, 2, C.ink, 1);
-  drawText(mod.sub, bx + 30, boxY + 42, 2, mod.accent, 1);
-
-  // Connector arrow to next box
-  if (i < modules.length - 1) {
-    const ax = bx + boxW;
-    const ay = boxY + Math.floor(boxH / 2);
-    fillRect(ax, ay - 1, gap - 6, 2, C.borderStrong);
-    drawText('>', ax + gap - 14, ay - 7, 2, C.teal, 0);
-  }
-});
-
-// Encode PNG (RGBA, colorType 6, bitDepth 8)
-function crc32(bytes) {
-  let c = 0xffffffff;
-  for (let i = 0; i < bytes.length; i++) {
-    c ^= bytes[i];
-    for (let k = 0; k < 8; k++) {
-      c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0);
+    html, body {
+      width: ${WIDTH}px;
+      height: ${HEIGHT}px;
+      overflow: hidden;
+      background: #0b0e12;
+      color: #eef3f8;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: geometricPrecision;
     }
-  }
-  return (c ^ 0xffffffff) >>> 0;
+
+    .card {
+      position: relative;
+      width: ${WIDTH}px;
+      height: ${HEIGHT}px;
+      background:
+        radial-gradient(640px 520px at 78% 45%, rgba(45, 212, 191, 0.068) 0%, rgba(11, 14, 18, 0) 68%),
+        #0b0e12;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 60px 76px 52px;
+    }
+
+    /* Subtle schematic corner registration marks */
+    .reg {
+      position: absolute;
+      width: 14px;
+      height: 14px;
+      pointer-events: none;
+    }
+    .reg::before, .reg::after {
+      content: '';
+      position: absolute;
+      background: #283543;
+    }
+    .reg-tl { top: 26px; left: 26px; }
+    .reg-tl::before { top: 0; left: 0; width: 14px; height: 1px; }
+    .reg-tl::after  { top: 0; left: 0; width: 1px; height: 14px; }
+
+    .reg-tr { top: 26px; right: 26px; }
+    .reg-tr::before { top: 0; right: 0; width: 14px; height: 1px; }
+    .reg-tr::after  { top: 0; right: 0; width: 1px; height: 14px; }
+
+    .reg-bl { bottom: 26px; left: 26px; }
+    .reg-bl::before { bottom: 0; left: 0; width: 14px; height: 1px; }
+    .reg-bl::after  { bottom: 0; left: 0; width: 1px; height: 14px; }
+
+    .reg-br { bottom: 26px; right: 26px; }
+    .reg-br::before { bottom: 0; right: 0; width: 14px; height: 1px; }
+    .reg-br::after  { bottom: 0; right: 0; width: 1px; height: 14px; }
+
+    /* Asymmetric editorial split */
+    .main {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 24px;
+      flex: 1;
+      min-height: 0;
+    }
+
+    .copy {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      height: 100%;
+      max-width: 610px;
+      padding: 4px 0 18px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .brand svg {
+      display: block;
+      width: 40px;
+      height: 40px;
+      flex-shrink: 0;
+    }
+
+    .wordmark {
+      font-family: 'Space Grotesk', system-ui, sans-serif;
+      font-size: 28px;
+      font-weight: 600;
+      letter-spacing: -0.025em;
+      color: #eef3f8;
+      line-height: 1;
+    }
+
+    .headline-block {
+      margin-top: auto;
+      margin-bottom: auto;
+      padding-top: 10px;
+    }
+
+    h1 {
+      font-family: 'Space Grotesk', system-ui, sans-serif;
+      font-size: 68px;
+      font-weight: 600;
+      line-height: 1.04;
+      letter-spacing: -0.032em;
+      color: #eef3f8;
+    }
+
+    h1 .accent-dot {
+      color: #2dd4bf;
+    }
+
+    .subline {
+      margin-top: 22px;
+      font-family: 'DM Sans', system-ui, sans-serif;
+      font-size: 23px;
+      font-weight: 400;
+      line-height: 1.45;
+      color: #a9b6c5;
+      white-space: nowrap;
+    }
+
+    .visual {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 480px;
+      height: 390px;
+      flex-shrink: 0;
+      margin-right: -24px;
+      margin-top: -6px;
+    }
+
+    #mascot {
+      width: 480px;
+      height: 390px;
+      display: block;
+    }
+
+    /* Minimal hairline footer rail */
+    .footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-top: 1px solid #202a35;
+      padding-top: 20px;
+    }
+
+    .domain {
+      font-family: 'JetBrains Mono', ui-monospace, monospace;
+      font-size: 20px;
+      font-weight: 500;
+      letter-spacing: -0.01em;
+      color: #2dd4bf;
+    }
+
+    .meta {
+      font-family: 'JetBrains Mono', ui-monospace, monospace;
+      font-size: 17px;
+      font-weight: 400;
+      color: #8494a6;
+      display: inline-flex;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .meta-sep {
+      color: #314050;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <span class="reg reg-tl"></span>
+    <span class="reg reg-tr"></span>
+    <span class="reg reg-bl"></span>
+    <span class="reg reg-br"></span>
+
+    <div class="main">
+      <div class="copy">
+        <div class="brand">
+          ${logoSvg}
+          <span class="wordmark">gojent</span>
+        </div>
+
+        <div class="headline-block">
+          <h1>Agents as<br />ordinary Go code<span class="accent-dot">.</span></h1>
+          <p class="subline">Stdlib-only core. Typed tools. Fail-closed policies.</p>
+        </div>
+      </div>
+
+      <div class="visual">
+        <canvas id="mascot" width="960" height="780"></canvas>
+      </div>
+    </div>
+
+    <div class="footer">
+      <span class="domain">gojent.com</span>
+      <span class="meta">
+        <span>github.com/ijaidev/gojent</span>
+        <span class="meta-sep">/</span>
+        <span>Apache-2.0</span>
+      </span>
+    </div>
+  </div>
+  <script>${buildAsciiScript()}</script>
+</body>
+</html>`;
 }
 
-function pngChunk(type, data) {
-  const typeBuf = Buffer.from(type, 'ascii');
-  const lenBuf = Buffer.alloc(4);
-  lenBuf.writeUInt32BE(data.length, 0);
-  const crcBuf = Buffer.alloc(4);
-  const combined = Buffer.concat([typeBuf, data]);
-  crcBuf.writeUInt32BE(crc32(combined), 0);
-  return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+const chromeBin = findChromeBinary();
+const workDir = mkdtempSync(join(tmpdir(), 'gojent-og-'));
+const htmlPath = join(workDir, 'og.html');
+
+try {
+  writeFileSync(htmlPath, buildHtml(), 'utf8');
+  mkdirSync(dirname(OUT_PATH), { recursive: true });
+
+  execFileSync(
+    chromeBin,
+    [
+      '--headless=new',
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-gpu',
+      '--hide-scrollbars',
+      '--force-device-scale-factor=1',
+      `--window-size=${WIDTH},${HEIGHT}`,
+      '--virtual-time-budget=6000',
+      `--screenshot=${OUT_PATH}`,
+      `file://${htmlPath}`,
+    ],
+    { stdio: ['ignore', 'pipe', 'pipe'] }
+  );
+
+  const bytes = statSync(OUT_PATH).size;
+  console.log(`Generated ${OUT_PATH} (${bytes} bytes, ${WIDTH}x${HEIGHT})`);
+} finally {
+  rmSync(workDir, { recursive: true, force: true });
 }
-
-const ihdr = Buffer.alloc(13);
-ihdr.writeUInt32BE(WIDTH, 0);
-ihdr.writeUInt32BE(HEIGHT, 4);
-ihdr[8] = 8; // bit depth
-ihdr[9] = 6; // RGBA
-ihdr[10] = 0;
-ihdr[11] = 0;
-ihdr[12] = 0;
-
-// Add filter byte 0 per scanline
-const raw = Buffer.alloc((WIDTH * 4 + 1) * HEIGHT);
-for (let y = 0; y < HEIGHT; y++) {
-  const rowStart = y * (WIDTH * 4 + 1);
-  raw[rowStart] = 0;
-  buf.copy(raw, rowStart + 1, y * WIDTH * 4, (y + 1) * WIDTH * 4);
-}
-
-const idat = deflateSync(raw, { level: 9 });
-const png = Buffer.concat([
-  Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
-  pngChunk('IHDR', ihdr),
-  pngChunk('IDAT', idat),
-  pngChunk('IEND', Buffer.alloc(0)),
-]);
-
-mkdirSync(dirname(OUT_PATH), { recursive: true });
-writeFileSync(OUT_PATH, png);
-console.log(`Generated ${OUT_PATH} (${png.length} bytes, ${WIDTH}x${HEIGHT})`);
