@@ -317,11 +317,9 @@
   border-bottom: 0;
 }
 
-@media (max-width: 640px) {
-  .prose-gojent table {
-    display: block;
-    overflow-x: auto;
-  }
+.prose-gojent table {
+  display: block;
+  overflow-x: auto;
 }
 
 .prose-gojent :not(pre) > code {

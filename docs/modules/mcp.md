@@ -91,6 +91,7 @@ package main
 
 import (
 	"context"
+	"log"
 	"net/http"
 
 	"github.com/ijaidev/gojent/mcp"
@@ -125,11 +126,17 @@ func connectHTTPMCP(ctx context.Context, apiKey string) (*mcp.Client, []mcp.Serv
 func main() {
 	client, statuses, err := connectHTTPMCP(context.Background(), "api-key")
 	if err != nil {
-		return
+		log.Fatal(err)
 	}
 	defer func() { _ = client.Close() }()
-	_, _ = client.Tools()
-	_ = statuses
+	for _, status := range statuses {
+		if status.Status != mcp.StatusConnected {
+			log.Fatal(status.Err)
+		}
+	}
+	if _, err := client.Tools(); err != nil {
+		log.Fatal(err)
+	}
 }
 ```
 

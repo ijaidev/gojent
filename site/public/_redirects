@@ -1,3 +1,2 @@
+https://www.gojent.com/* https://gojent.com/:splat 301
 /index.html / 301
-/*/index.html /:splat 301
-/*.html /:splat 301
