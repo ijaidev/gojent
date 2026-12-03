@@ -1,6 +1,6 @@
 ---
 title: Policies & Approvals
-description: Enforce fail-closed runtime guardrails, human-in-the-loop approvals, and ordered policy chains using agent.Policy and agent.Approver.
+description: Enforce fail-closed runtime guardrails, human-in-the-loop approvals, ordered policy chains, and agent-to-run option layering.
 section: core
 order: 4
 pkg: core/agent
@@ -14,7 +14,7 @@ Without a policy configured on `agent.Config` or `agent.RunOptions`, tool calls 
 
 - `agent.DecisionUnknown` (the zero value) and any out-of-range `Decision` value are treated as `agent.Deny`.
 - `agent.Ask` delegates to the configured `agent.Approver`. If no approver is configured, or if the approver returns `false` or an error, the call is denied.
-- Denied tool calls never invoke the tool handler; the runtime records a denied tool result (`llm.ToolStatusDenied`) so the model can recover without leaving unanswered tool calls in the session transcript.
+- Denied tool calls never invoke the tool handler; the runtime records a denied tool result (`llm.ToolStatusDenied`) and emits `agent.ErrToolDenied` on `ToolEnd.Err` so the model can recover without leaving unanswered tool calls in the session transcript.
 - `agent.Terminate` aborts the run immediately with `agent.ErrTerminated` and prevents dangling assistant tool-call messages from being persisted.
 
 ## Tool decisions
@@ -33,22 +33,65 @@ Without a policy configured on `agent.Config` or `agent.RunOptions`, tool calls 
 `agent.Hooks` implements `agent.Policy` using optional function fields, making it concise for single-purpose gates such as requiring approval whenever a tool declares `Annotations.Destructive`:
 
 ```go
-opts := agent.RunOptions{
-	Policy: agent.Hooks{
-		OnBeforeTool: func(_ context.Context, req *agent.ToolRequest) (agent.Decision, error) {
-			if req.Spec.Annotations.Destructive {
-				return agent.Ask, nil
-			}
-			return agent.Allow, nil
-		},
-	},
-	Approver: agent.ApproverFunc(func(ctx context.Context, req agent.ToolRequest) (bool, error) {
-		// Present req.Call and req.Spec to a human operator and return their choice.
-		return confirmWithUser(ctx, req.Call)
-	}),
-}
+package main
 
-response, err := assistant.GenerateWith(ctx, "Clean up the build directory.", opts)
+import (
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/ijaidev/gojent/core/agent"
+	"github.com/ijaidev/gojent/core/llm"
+	"github.com/ijaidev/gojent/core/tool"
+	"github.com/ijaidev/gojent/providers/mockllm"
+)
+
+func main() {
+	ctx := context.Background()
+
+	cleanup := tool.MustNew(tool.Config[struct{}, string]{
+		ID:          "clean_build",
+		Description: "Remove build artifacts.",
+		Annotations: tool.Annotations{Destructive: true},
+		Execute: func(_ context.Context, _ struct{}) (string, error) {
+			return "cleaned", nil
+		},
+	})
+
+	model := mockllm.New("Build directory cleaned.").ApplyOptions(
+		mockllm.WithToolCalls(llm.ToolCall{CallID: "c1", Name: "clean_build", Input: []byte(`{}`)}),
+	)
+
+	assistant, err := agent.New(agent.Config{
+		Name:  "maintainer",
+		Model: model,
+		Tools: []tool.Tool{cleanup},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	opts := agent.RunOptions{
+		Policy: agent.Hooks{
+			OnBeforeTool: func(_ context.Context, req *agent.ToolRequest) (agent.Decision, error) {
+				if req.Spec.Annotations.Destructive {
+					return agent.Ask, nil
+				}
+				return agent.Allow, nil
+			},
+		},
+		Approver: agent.ApproverFunc(func(_ context.Context, req agent.ToolRequest) (bool, error) {
+			// Present req.Call and req.Spec to a human operator and return their choice.
+			return req.Call.Name == "clean_build", nil
+		}),
+	}
+
+	response, err := assistant.GenerateWith(ctx, "Clean up the build directory.", opts)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(response.Text)
+}
 ```
 
 Because approval is evaluated inside the runtime loop rather than exposed as a tool, a model cannot bypass or spoof the approval check.
@@ -58,9 +101,39 @@ Because approval is evaluated inside the runtime loop rather than exposed as a t
 Use `agent.PolicyChain` to layer multiple independent policies (for example, an organization-wide deny list followed by a workspace approval hook):
 
 ```go
-chain := agent.PolicyChain{
-	denyNetworkToolsPolicy,
-	approveDestructiveToolsPolicy,
+package main
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/ijaidev/gojent/core/agent"
+)
+
+func main() {
+	denyOpenWorld := agent.Hooks{
+		OnBeforeTool: func(_ context.Context, req *agent.ToolRequest) (agent.Decision, error) {
+			if req.Spec.Annotations.OpenWorld {
+				return agent.Deny, nil
+			}
+			return agent.Allow, nil
+		},
+	}
+
+	approveDestructive := agent.Hooks{
+		OnBeforeTool: func(_ context.Context, req *agent.ToolRequest) (agent.Decision, error) {
+			if req.Spec.Annotations.Destructive {
+				return agent.Ask, nil
+			}
+			return agent.Allow, nil
+		},
+	}
+
+	chain := agent.PolicyChain{
+		denyOpenWorld,
+		approveDestructive,
+	}
+	fmt.Println(len(chain))
 }
 ```
 
@@ -75,7 +148,7 @@ chain := agent.PolicyChain{
 
 A full `agent.Policy` implementation also intercepts model turns via `BeforeModel` and `AfterModel`:
 
-```go
+```go no-compile
 type Policy interface {
 	BeforeModel(ctx context.Context, req *ModelRequest) error
 	AfterModel(ctx context.Context, result *ModelResult) error
@@ -85,3 +158,61 @@ type Policy interface {
 ```
 
 `BeforeModel` and `AfterModel` may inspect or rewrite `req.Request` and `result.Response`, or return an error to abort the run. Keep observation-only telemetry in `agent.Sink` rather than in a policy: sinks observe events without altering execution, whereas policies decide.
+
+## Agent defaults and run overrides
+
+Behavior that should apply to every run belongs on `agent.Config`. A run overrides it with `RunOptions`; unset values inherit the agent configuration:
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"time"
+
+	"github.com/ijaidev/gojent/core/agent"
+	"github.com/ijaidev/gojent/core/session"
+	"github.com/ijaidev/gojent/providers/mockllm"
+)
+
+func main() {
+	ctx := context.Background()
+	temperature := 0.2
+
+	assistant, err := agent.New(agent.Config{
+		Name:        "reviewer",
+		Model:       mockllm.New("Repository analysis complete."),
+		Store:       session.NewMemory(),
+		Budget:      agent.Budget{MaxSteps: 16, MaxDuration: 10 * time.Minute},
+		Retry:       agent.RetryPolicy{MaxAttempts: 3},
+		ToolTimeout: 30 * time.Second,
+		Temperature: &temperature,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// This run raises only the step limit. The duration cap, store, retry
+	// policy, temperature, and tool timeout still apply.
+	response, err := assistant.Generate(ctx, "Analyze this repository.",
+		agent.WithMaxSteps(32),
+		agent.WithSession("review-1", "user-1"),
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(response.Text)
+}
+```
+
+Precedence is **package defaults < `agent.Config` < `RunOptions`**. `Budget` and `RetryPolicy` merge field by field, so overriding one field keeps the others. `Session` is always per-run—an agent `Store` still requires a session on each call. `Sink` and `Media` also stay per-run because they belong to a specific execution.
+
+Package defaults:
+
+- `agent.DefaultMaxSteps` is `8` when `Budget.MaxSteps` is zero.
+- `agent.DefaultToolTimeout` is `2 * time.Minute` when `ToolTimeout` is zero (negative values disable the timeout).
+- `RetryPolicy.MaxAttempts` counts total attempts, including the first; zero or one disables retries.
+
+`(*Agent).ApplyAgentOptions` applies this exact layering to a `RunOptions` value. The runtime calls it for every run, so custom wrappers or engines can reuse it instead of duplicating merge rules. See [pkg.go.dev](https://pkg.go.dev/github.com/ijaidev/gojent/core/agent#Policy) for full symbol reference.

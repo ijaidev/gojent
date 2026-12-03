@@ -143,5 +143,7 @@ Swap `google.New` for `openai.New`, `openai.NewChatCompletion`, or `anthropic.Ne
 
 ## Next steps
 
-- Review [Policies & Approvals](/docs/core/policies) to enforce fail-closed tool gating before side effects run.
+- Understand the four extension seams and boundaries in [Architecture](/docs/architecture).
+- Define schema-validated tools in [Typed Tools](/docs/core/tools) or enforce tool gating in [Policies & Approvals](/docs/core/policies).
+- Explore [Model Providers](/docs/modules/providers) for OpenAI, Anthropic, and Google configuration.
 - Browse the full exported Go API on [pkg.go.dev](https://pkg.go.dev/github.com/ijaidev/gojent/core/agent).

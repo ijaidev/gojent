@@ -159,3 +159,42 @@ jobs:
         env:
           GOJENT_POSTGRES_DSN: postgres://postgres:postgres@localhost:5432/gojent_test?sslmode=disable
         run: just --justfile stores/postgres/justfile test-integration
+
+  docs-snippets:
+    name: Doc snippets compile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+
+      - uses: extractions/setup-just@v4
+        with:
+          just-version: "1.58.0"
+
+      - name: Compile Go snippets in docs/ and README.md
+        run: just doc-check
+
+  site:
+    name: Docs site build & audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: site/package-lock.json
+
+      - uses: extractions/setup-just@v4
+        with:
+          just-version: "1.58.0"
+
+      - name: Install site dependencies
+        run: just --justfile site/justfile install
+
+      - name: Check, build, index, and audit site
+        run: just --justfile site/justfile check

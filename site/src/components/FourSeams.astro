@@ -23,8 +23,8 @@ const SEAMS: SeamItem[] = [
       'Provider-neutral generation contract with mandatory static capability reporting via Info().',
     invariant:
       'The runner inspects Info().Features before issuing a request and rejects unsupported options with llm.ErrUnsupported rather than probing or silently dropping fields.',
-    docHref: '/docs/quickstart',
-    docLabel: 'Quickstart guide',
+    docHref: '/docs/modules/providers',
+    docLabel: 'Model Providers',
     pkgGoDevHref: 'https://pkg.go.dev/github.com/ijaidev/gojent/core/llm',
     code: `type Model interface {
 	ModelID() string
@@ -46,8 +46,8 @@ type Streamer interface {
       'Typed executable capability with build-time JSON Schema generation and pre-handler validation.',
     invariant:
       'Constructors derive JSON Schema from Go struct tags (json, description, enum) and validate arguments plus Validator.Validate() before your handler ever observes them.',
-    docHref: '/docs/quickstart',
-    docLabel: 'Typed tools in Quickstart',
+    docHref: '/docs/core/tools',
+    docLabel: 'Typed Tools',
     pkgGoDevHref: 'https://pkg.go.dev/github.com/ijaidev/gojent/core/tool',
     code: `type Tool interface {
 	Spec() Spec
@@ -71,8 +71,8 @@ type Annotations struct {
       'Minimal two-operation transcript persistence scoped by conversation ID and tenant ResourceID.',
     invariant:
       'Append is atomic: the runner persists an assistant message and all of its tool results in one call so a crash cannot leave unanswered tool calls in history.',
-    docHref: '/docs/quickstart',
-    docLabel: 'Session usage',
+    docHref: '/docs/core/sessions',
+    docLabel: 'Sessions & Stores',
     pkgGoDevHref: 'https://pkg.go.dev/github.com/ijaidev/gojent/core/session',
     code: `type Session struct {
 	ID         string \`json:"id"\`

@@ -107,8 +107,8 @@ const MODULES: ModuleRow[] = [
     module: 'github.com/ijaidev/gojent/providers/google',
     role: 'Google Gemini adapter implementing llm.Model and llm.Streamer',
     posture: 'isolated go.mod',
-    docHref: '/docs/quickstart',
-    docLabel: 'Provider swap',
+    docHref: '/docs/modules/providers',
+    docLabel: 'Providers',
     refHref: 'https://pkg.go.dev/github.com/ijaidev/gojent/providers/google',
     refLabel: 'pkg.go.dev',
   },
@@ -116,8 +116,8 @@ const MODULES: ModuleRow[] = [
     module: 'github.com/ijaidev/gojent/providers/openai',
     role: 'OpenAI Responses and Chat Completions adapter',
     posture: 'isolated go.mod',
-    docHref: '/docs',
-    docLabel: 'Docs',
+    docHref: '/docs/modules/providers',
+    docLabel: 'Providers',
     refHref: 'https://pkg.go.dev/github.com/ijaidev/gojent/providers/openai',
     refLabel: 'pkg.go.dev',
   },
@@ -125,8 +125,8 @@ const MODULES: ModuleRow[] = [
     module: 'github.com/ijaidev/gojent/providers/anthropic',
     role: 'Anthropic Messages adapter',
     posture: 'isolated go.mod',
-    docHref: '/docs',
-    docLabel: 'Docs',
+    docHref: '/docs/modules/providers',
+    docLabel: 'Providers',
     refHref: 'https://pkg.go.dev/github.com/ijaidev/gojent/providers/anthropic',
     refLabel: 'pkg.go.dev',
   },
@@ -134,8 +134,8 @@ const MODULES: ModuleRow[] = [
     module: 'github.com/ijaidev/gojent/stores/sqlite',
     role: 'Durable SQLite session.Store backend (requires CGO)',
     posture: 'isolated go.mod',
-    docHref: '/docs',
-    docLabel: 'Docs',
+    docHref: '/docs/modules/stores',
+    docLabel: 'Stores',
     refHref: 'https://pkg.go.dev/github.com/ijaidev/gojent/stores/sqlite',
     refLabel: 'pkg.go.dev',
   },
@@ -143,8 +143,8 @@ const MODULES: ModuleRow[] = [
     module: 'github.com/ijaidev/gojent/stores/postgres',
     role: 'Durable PostgreSQL session.Store backend',
     posture: 'isolated go.mod',
-    docHref: '/docs',
-    docLabel: 'Docs',
+    docHref: '/docs/modules/stores',
+    docLabel: 'Stores',
     refHref: 'https://pkg.go.dev/github.com/ijaidev/gojent/stores/postgres',
     refLabel: 'pkg.go.dev',
   },
@@ -152,8 +152,8 @@ const MODULES: ModuleRow[] = [
     module: 'github.com/ijaidev/gojent/mcp',
     role: 'Client adapter for stdio and Streamable HTTP MCP servers',
     posture: 'isolated go.mod',
-    docHref: '/docs',
-    docLabel: 'Docs',
+    docHref: '/docs/modules/mcp',
+    docLabel: 'MCP Client',
     refHref: 'https://pkg.go.dev/github.com/ijaidev/gojent/mcp',
     refLabel: 'pkg.go.dev',
   },
@@ -161,8 +161,8 @@ const MODULES: ModuleRow[] = [
     module: 'github.com/ijaidev/gojent/codjent',
     role: 'Sample ACP v2 stdio coding agent and Bubble Tea provider manager TUI',
     posture: 'isolated go.mod (sample app)',
-    docHref: '/docs',
-    docLabel: 'Docs',
+    docHref: '/docs/modules/codjent',
+    docLabel: 'Codjent',
     refHref: 'https://github.com/ijaidev/gojent/tree/main/codjent',
     refLabel: 'Source',
   },
@@ -368,6 +368,14 @@ const MODULES: ModuleRow[] = [
             and <code class="rounded-[var(--radius-sm)] border border-border bg-code px-1.5 py-0.5 text-sm text-ink" translate="no">providers/mockllm</code>
             depends exclusively on the Go standard library.
           </p>
+          <div class="mt-4">
+            <a
+              href="/docs/architecture"
+              class="text-sm font-medium text-teal transition-colors hover:text-teal-bright"
+            >
+              Read Architecture →
+            </a>
+          </div>
         </article>
 
         <article class="border-b border-border p-6 sm:p-8">
@@ -412,6 +420,14 @@ const MODULES: ModuleRow[] = [
             and coordinate workflows with goroutines, <code class="rounded-[var(--radius-sm)] border border-border bg-code px-1.5 py-0.5 text-sm text-ink" translate="no">errgroup</code>,
             and ordinary Go control flow.
           </p>
+          <div class="mt-4">
+            <a
+              href="/docs/core/subagents"
+              class="text-sm font-medium text-teal transition-colors hover:text-teal-bright"
+            >
+              Read Subagents &amp; Composition →
+            </a>
+          </div>
         </article>
 
         <article class="p-6 sm:p-8">
@@ -429,6 +445,14 @@ const MODULES: ModuleRow[] = [
             tool results in one atomic <code class="rounded-[var(--radius-sm)] border border-border bg-code px-1.5 py-0.5 text-sm text-ink" translate="no">Append</code>
             call so crashes cannot leave unanswered tool calls.
           </p>
+          <div class="mt-4">
+            <a
+              href="/docs/core/sessions"
+              class="text-sm font-medium text-teal transition-colors hover:text-teal-bright"
+            >
+              Read Sessions &amp; Stores →
+            </a>
+          </div>
         </article>
       </div>
     </section>

@@ -54,6 +54,10 @@ lint:
 arch-check:
     go run ./scripts/archcheck
 
+# Compile all Go code snippets in docs/ and README.md
+doc-check:
+    go run ./scripts/doccheck
+
 # Tidy go.mod and go.sum in every module
 tidy:
     #!/usr/bin/env bash

@@ -108,7 +108,7 @@ for (const htmlFile of htmlFiles) {
     fail(`${relPath}: missing application/ld+json structured data`);
   }
 
-  // Check internal <a href> links for .html
+  // Check internal <a href> links for .html and verify they resolve in dist/
   const hrefRegex = /<a\b[^>]*\bhref=["']([^"']+)["'][^>]*>/gi;
   let match;
   while ((match = hrefRegex.exec(html)) !== null) {
@@ -117,8 +117,32 @@ for (const htmlFile of htmlFiles) {
       href.startsWith('/') ||
       href.startsWith('https://gojent.com') ||
       href.startsWith('http://gojent.com');
-    if (isInternal && /\.html(?:$|[?#])/i.test(href)) {
+    if (!isInternal) continue;
+    if (/\.html(?:$|[?#])/i.test(href)) {
       fail(`${relPath}: internal link contains .html (${href})`);
+      continue;
+    }
+
+    let pathname = href;
+    if (pathname.startsWith('https://gojent.com') || pathname.startsWith('http://gojent.com')) {
+      pathname = new URL(pathname).pathname;
+    } else {
+      pathname = pathname.split(/[?#]/)[0];
+    }
+    if (!pathname || pathname === '/') {
+      if (!existsSync(join(DIST_DIR, 'index.html'))) {
+        fail(`${relPath}: internal link target missing in dist/ (${href})`);
+      }
+      continue;
+    }
+
+    const cleanRel = pathname.replace(/^\/+|\/+$/g, '');
+    const asDirectFile = join(DIST_DIR, cleanRel);
+    const asDirIndex = join(DIST_DIR, cleanRel, 'index.html');
+    const directExists = existsSync(asDirectFile) && statSync(asDirectFile).isFile();
+    const indexExists = existsSync(asDirIndex) && statSync(asDirIndex).isFile();
+    if (!directExists && !indexExists) {
+      fail(`${relPath}: broken internal link "${href}" (expected dist/${cleanRel} or dist/${cleanRel}/index.html)`);
     }
   }
 
