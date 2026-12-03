@@ -41,7 +41,6 @@ const requiredFiles = [
   'llms-full.txt',
   'og-default.png',
   '_headers',
-  '_redirects',
   'pagefind/pagefind.js',
 ];
 
@@ -51,6 +50,16 @@ for (const rel of requiredFiles) {
     fail(`Missing required build artifact: dist/${rel}`);
   } else if (statSync(full).size === 0) {
     fail(`Required build artifact is empty: dist/${rel}`);
+  }
+}
+
+const wranglerConfigPath = join(SITE_DIR, 'wrangler.jsonc');
+if (!existsSync(wranglerConfigPath)) {
+  fail('Missing required Cloudflare static assets config: site/wrangler.jsonc');
+} else {
+  const wranglerConfig = readFileSync(wranglerConfigPath, 'utf8');
+  if (!wranglerConfig.includes('"drop-trailing-slash"')) {
+    fail('site/wrangler.jsonc must set assets.html_handling to "drop-trailing-slash"');
   }
 }
 
