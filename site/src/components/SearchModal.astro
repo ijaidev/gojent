@@ -201,7 +201,11 @@
       list.className = 'flex flex-col gap-1';
 
       itemsData.forEach((item, idx) => {
-        const cleanUrl = item.url.replace(/index\.html$/, '').replace(/\.html$/, '') || '/';
+        const normalizedPath = item.url
+          .replace(/\/index\.html$/i, '')
+          .replace(/\.html$/i, '')
+          .replace(/\/+$/, '');
+        const cleanUrl = normalizedPath || '/';
         const link = document.createElement('a');
         link.href = cleanUrl;
         link.setAttribute('role', 'option');
@@ -249,6 +253,7 @@
       if (!modal.hidden) return;
       lastFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       modal.hidden = false;
+      input.focus();
       void ensurePagefind();
       requestAnimationFrame(() => input.focus());
     }

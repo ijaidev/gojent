@@ -178,7 +178,7 @@ const MODULES: ModuleRow[] = [
     <!-- 1. Hero -->
     <section class="py-12 sm:py-16 lg:py-20">
       <div class="grid gap-10 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.22fr)] lg:items-start lg:gap-12">
-        <div class="pt-1">
+        <div class="min-w-0 pt-1">
           <h1 class="font-display text-[clamp(2.25rem,4.5vw,3.5rem)] font-semibold leading-[1.08] tracking-[-0.025em] text-ink">
             Agents as ordinary Go code.
           </h1>
@@ -208,10 +208,10 @@ const MODULES: ModuleRow[] = [
 
           <!-- Copyable go get command pill -->
           <div class="mt-7 max-w-full">
-            <div class="inline-flex max-w-full items-center gap-2 rounded-[var(--radius-md)] border border-border bg-surface px-3.5 py-2">
+            <div class="inline-flex min-w-0 max-w-full items-center gap-2 rounded-[var(--radius-md)] border border-border bg-surface px-3.5 py-2">
               <code
                 id="hero-install-cmd"
-                class="truncate font-mono text-sm text-ink"
+                class="min-w-0 truncate font-mono text-xs sm:text-sm text-ink"
                 translate="no"
               >
                 $ go get github.com/ijaidev/gojent@latest
@@ -535,7 +535,7 @@ const MODULES: ModuleRow[] = [
                         href={mod.refHref}
                         target="_blank"
                         rel="noopener noreferrer"
-                        class="inline-flex items-center gap-1 font-mono text-ink-2 transition-colors hover:text-ink"
+                        class="relative inline-flex items-center gap-1 font-mono text-ink-2 transition-colors hover:text-ink"
                       >
                         <span>{mod.refLabel}</span>
                         <span aria-hidden="true">↗</span>
