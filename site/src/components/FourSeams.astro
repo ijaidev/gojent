@@ -45,7 +45,7 @@ type Streamer interface {
     summary:
       'Typed executable capability with build-time JSON Schema generation and pre-handler validation.',
     invariant:
-      'Constructors derive JSON Schema from Go struct tags (json, description, enum) and validate arguments plus Validator.Validate() before your handler ever observes them.',
+      'Constructors derive JSON Schema from Go struct tags (json, description, enum) and validate non-empty JSON arguments before Execute runs. Empty or null arguments skip schema checks and decode to the zero value—implement tool.Validator when required fields must be rejected.',
     docHref: '/docs/core/tools',
     docLabel: 'Typed Tools',
     pkgGoDevHref: 'https://pkg.go.dev/github.com/ijaidev/gojent/core/tool',
@@ -161,7 +161,7 @@ type Policy interface {
                 </span>
               )}
             </div>
-            <span class="mt-1 line-clamp-2 text-xs leading-relaxed text-ink-2">
+            <span class="mt-1.5 line-clamp-2 text-[0.9375rem] leading-[1.5] text-ink-2">
               {seam.summary}
             </span>
           </button>
@@ -212,7 +212,7 @@ type Policy interface {
 
               <div
                 class:list={[
-                  'mt-4 rounded-[var(--radius-md)] border px-4 py-3 text-sm leading-relaxed text-ink-2',
+                  'mt-4 rounded-[var(--radius-md)] border px-4 py-3 text-base leading-[1.68] text-ink-2',
                   seam.isPolicy
                     ? 'border-amber/55 bg-surface-2/60'
                     : 'border-border bg-canvas/70',

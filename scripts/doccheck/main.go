@@ -36,11 +36,11 @@ type codeBlock struct {
 }
 
 type compiledBlock struct {
-	block       codeBlock
-	dirName     string
-	fileName    string
-	isTest      bool
-	prefixLines int // lines prepended before the original snippet lines
+	block    codeBlock
+	dirName  string
+	fileName string
+	isTest   bool
+	lineMap  []int // optional 1-based generated line -> 1-based snippet line
 }
 
 type compileFailure struct {
@@ -132,7 +132,10 @@ func run(root string) (summary, []compileFailure, error) {
 		if err != nil {
 			return summary{}, nil, fmt.Errorf("read %s: %w", rel, err)
 		}
-		extracted := extractGoBlocks(rel, string(content))
+		extracted, err := extractGoBlocks(rel, string(content))
+		if err != nil {
+			return summary{}, nil, err
+		}
 		for _, b := range extracted {
 			if b.noCompile {
 				skipped++
@@ -199,7 +202,7 @@ func collectMarkdownFiles(root string) ([]string, error) {
 	return files, nil
 }
 
-func extractGoBlocks(file, content string) []codeBlock {
+func extractGoBlocks(file, content string) ([]codeBlock, error) {
 	normalized := strings.ReplaceAll(content, "\r\n", "\n")
 	lines := strings.Split(normalized, "\n")
 
@@ -252,7 +255,11 @@ func extractGoBlocks(file, content string) []codeBlock {
 		}
 	}
 
-	return blocks
+	if inFence && isGo {
+		return nil, fmt.Errorf("%s:%d: unterminated Go code fence", file, startLine-1)
+	}
+
+	return blocks, nil
 }
 
 func parseOpeningFence(line string) (char byte, length int, info string, ok bool) {
@@ -373,7 +380,7 @@ func compileBlocks(repoRoot string, blocks []codeBlock) ([]compileFailure, error
 			return nil, fmt.Errorf("mkdir %s: %w", pkgDir, err)
 		}
 
-		src, prefixLines, isTest := prepareSource(b.code)
+		src, lineMap, isTest := prepareSource(b.code)
 		fileName := "snippet.go"
 		if isTest {
 			fileName = "snippet_test.go"
@@ -383,11 +390,11 @@ func compileBlocks(repoRoot string, blocks []codeBlock) ([]compileFailure, error
 		}
 
 		cb := compiledBlock{
-			block:       b,
-			dirName:     dirName,
-			fileName:    fileName,
-			isTest:      isTest,
-			prefixLines: prefixLines,
+			block:    b,
+			dirName:  dirName,
+			fileName: fileName,
+			isTest:   isTest,
+			lineMap:  lineMap,
 		}
 		if isTest {
 			testBlocks = append(testBlocks, cb)
@@ -497,15 +504,24 @@ func readGoVersion(goModPath string) string {
 
 var packageDeclRe = regexp.MustCompile(`(?m)^\s*package\s+[A-Za-z_][A-Za-z0-9_]*\b`)
 
-func prepareSource(code string) (source string, prefixLines int, isTest bool) {
-	trimmed := strings.TrimSpace(code)
+func prepareSource(code string) (source string, lineMap []int, isTest bool) {
 	if packageDeclRe.MatchString(code) {
-		return code + "\n", 0, hasTestFunc(code)
+		return code + "\n", nil, hasTestFunc(code)
 	}
 
+	rawLines := strings.Split(code, "\n")
+	leadingBlank := 0
+	for leadingBlank < len(rawLines) && strings.TrimSpace(rawLines[leadingBlank]) == "" {
+		leadingBlank++
+	}
+	trimmed := strings.TrimRight(strings.Join(rawLines[leadingBlank:], "\n"), " \t\r\n")
+
 	importsSection, body := splitLeadingImports(trimmed)
-	var candidate string
-	var prefix string
+	var impLines []string
+	if importsSection != "" {
+		impLines = strings.Split(importsSection, "\n")
+	}
+	bodyLines := strings.Split(body, "\n")
 
 	// Try parsing body as package-level declarations first.
 	pkgLevelPrefix := "package snippet\n"
@@ -513,35 +529,56 @@ func prepareSource(code string) (source string, prefixLines int, isTest bool) {
 		pkgLevelPrefix += importsSection + "\n"
 	}
 	fset := token.NewFileSet()
-	if _, err := parser.ParseFile(fset, "snippet.go", pkgLevelPrefix+body+"\n", 0); err == nil {
-		prefix = pkgLevelPrefix
-		candidate = body + "\n"
-	} else {
+	wrapInFunc := false
+	if _, err := parser.ParseFile(fset, "snippet.go", pkgLevelPrefix+body+"\n", 0); err != nil {
+		wrapInFunc = true
+	}
+
+	candidate := body + "\n"
+	prefix := pkgLevelPrefix
+	if wrapInFunc {
 		prefix = pkgLevelPrefix + "func _() {\n"
 		candidate = body + "\n}\n"
 	}
 
 	full := prefix + candidate
 	missing := detectMissingImports(full)
-	if len(missing) > 0 {
-		var impBuf strings.Builder
-		impBuf.WriteString("package snippet\nimport (\n")
-		for _, path := range missing {
-			fmt.Fprintf(&impBuf, "\t%q\n", path)
-		}
-		impBuf.WriteString(")\n")
-		if importsSection != "" {
-			impBuf.WriteString(importsSection + "\n")
-		}
-		if strings.HasSuffix(prefix, "func _() {\n") {
-			impBuf.WriteString("func _() {\n")
-		}
-		prefix = impBuf.String()
-		full = prefix + candidate
+
+	var out strings.Builder
+	// lineMap is 1-indexed by generated line number -> 1-based line number in code.
+	lineMap = []int{0}
+	appendMapped := func(line string, origLine int) {
+		out.WriteString(line)
+		out.WriteByte('\n')
+		lineMap = append(lineMap, origLine)
 	}
 
-	prefixLines = strings.Count(prefix, "\n")
-	return full, prefixLines, hasTestFunc(full)
+	origImpStart := leadingBlank + 1
+	origBodyStart := leadingBlank + len(impLines) + 1
+
+	appendMapped("package snippet", 1)
+	if len(missing) > 0 {
+		appendMapped("import (", 1)
+		for _, path := range missing {
+			appendMapped(fmt.Sprintf("\t%q", path), 1)
+		}
+		appendMapped(")", 1)
+	}
+	for i, line := range impLines {
+		appendMapped(line, origImpStart+i)
+	}
+	if wrapInFunc {
+		appendMapped("func _() {", origBodyStart)
+	}
+	for i, line := range bodyLines {
+		appendMapped(line, origBodyStart+i)
+	}
+	if wrapInFunc {
+		appendMapped("}", origBodyStart+len(bodyLines)-1)
+	}
+
+	finalSrc := out.String()
+	return finalSrc, lineMap, hasTestFunc(finalSrc)
 }
 
 func splitLeadingImports(code string) (importsSection, body string) {
@@ -725,7 +762,14 @@ func formatDiagnostics(raw string, cb compiledBlock) string {
 		if m := diagLineRe.FindStringSubmatch(line); m != nil {
 			compLine, err := strconv.Atoi(m[1])
 			if err == nil {
-				docLine := cb.block.startLine + compLine - 1 - cb.prefixLines
+				docLine := cb.block.startLine + compLine - 1
+				if cb.lineMap != nil {
+					if compLine >= 1 && compLine < len(cb.lineMap) {
+						docLine = cb.block.startLine + cb.lineMap[compLine] - 1
+					} else {
+						docLine = cb.block.startLine
+					}
+				}
 				if docLine < cb.block.startLine {
 					docLine = cb.block.startLine
 				}

@@ -423,11 +423,39 @@ const pageTitle = isIndex ? 'Documentation — Gojent' : `${title} — Gojent Do
     const toggleBtn = document.getElementById('docs-drawer-toggle');
     const closeBtn = document.getElementById('docs-drawer-close');
     const backdrop = document.getElementById('docs-drawer-backdrop');
+    let drawerInerted: HTMLElement[] = [];
+
+    const DRAWER_FOCUSABLE =
+      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+    function setDrawerBackgroundInert(active: boolean) {
+      if (!drawer) return;
+      if (active) {
+        const targets: HTMLElement[] = [];
+        let cur: HTMLElement | null = drawer;
+        while (cur && cur !== document.body && cur.parentElement) {
+          for (const sibling of Array.from(cur.parentElement.children)) {
+            if (sibling !== cur && sibling instanceof HTMLElement && !sibling.inert) {
+              sibling.inert = true;
+              targets.push(sibling);
+            }
+          }
+          cur = cur.parentElement;
+        }
+        drawerInerted = targets;
+      } else {
+        for (const el of drawerInerted) {
+          el.inert = false;
+        }
+        drawerInerted = [];
+      }
+    }
 
     function setDrawerOpen(open: boolean) {
       if (!drawer || !toggleBtn) return;
       drawer.hidden = !open;
       toggleBtn.setAttribute('aria-expanded', String(open));
+      setDrawerBackgroundInert(open);
       if (open) {
         closeBtn?.focus();
       } else {
@@ -444,8 +472,29 @@ const pageTitle = isIndex ? 'Documentation — Gojent' : `${title} — Gojent Do
     backdrop?.addEventListener('click', () => setDrawerOpen(false));
 
     document.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape' && drawer && !drawer.hidden) {
+      if (!drawer || drawer.hidden) return;
+      if (event.key === 'Escape') {
         setDrawerOpen(false);
+        return;
+      }
+      if (event.key === 'Tab') {
+        const focusable = Array.from(drawer.querySelectorAll<HTMLElement>(DRAWER_FOCUSABLE)).filter(
+          (el) => !el.hidden && el.offsetParent !== null
+        );
+        if (focusable.length > 0) {
+          const first = focusable[0];
+          const last = focusable[focusable.length - 1];
+          const current = document.activeElement;
+          if (event.shiftKey) {
+            if (current === first || !drawer.contains(current)) {
+              event.preventDefault();
+              last.focus();
+            }
+          } else if (current === last || !drawer.contains(current)) {
+            event.preventDefault();
+            first.focus();
+          }
+        }
       }
     });
 

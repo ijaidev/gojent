@@ -22,7 +22,10 @@ func main() {}
 ` + "```\n\n" + "~~~~go,no-compile\n" + `type Store interface {}
 ~~~~
 `
-	blocks := extractGoBlocks("docs/sample.md", md)
+	blocks, err := extractGoBlocks("docs/sample.md", md)
+	if err != nil {
+		t.Fatalf("extractGoBlocks() error = %v", err)
+	}
 	if len(blocks) != 3 {
 		t.Fatalf("extractGoBlocks() = %d blocks, want 3", len(blocks))
 	}
@@ -156,6 +159,44 @@ func TestRunSkipsNoCompileBlocks(t *testing.T) {
 	}
 	if res.compiled != 1 || res.skipped != 1 {
 		t.Fatalf("summary = %+v, want compiled=1 skipped=1", res)
+	}
+}
+
+func TestExtractGoBlocksRejectsUnterminatedGoFence(t *testing.T) {
+	t.Parallel()
+
+	md := "# Title\n\n```go\npackage main\nfunc main() {}\n"
+	_, err := extractGoBlocks("docs/unterminated.md", md)
+	if err == nil {
+		t.Fatal("extractGoBlocks() error = nil, want unterminated fence error")
+	}
+	if !strings.Contains(err.Error(), "docs/unterminated.md:3:") {
+		t.Errorf("error = %q, want file and opening fence line", err.Error())
+	}
+}
+
+func TestRunMapsDiagnosticsForFragmentWithImports(t *testing.T) {
+	t.Setenv("GOPROXY", "off")
+
+	root := newSyntheticGojentRepo(t)
+	writeDocFile(t, root, "docs/imports.md", "# Fragment\n\n"+
+		"```go\n"+
+		"import \"github.com/ijaidev/gojent/core/agent\"\n"+
+		"\n"+
+		"a := agent.New(agent.Config{Name: 123})\n"+
+		"_ = a\n"+
+		"```\n")
+
+	_, failures, err := run(root)
+	if err != nil {
+		t.Fatalf("run() error = %v", err)
+	}
+	if len(failures) != 1 {
+		t.Fatalf("failures = %d, want 1:\n%s", len(failures), joinFailures(failures))
+	}
+	// Line 1: # Fragment, 2: blank, 3: ```go, 4: import, 5: blank, 6: bad call.
+	if !strings.Contains(failures[0].message, "docs/imports.md:6:") {
+		t.Errorf("message = %q, want mapped docs/imports.md:6:", failures[0].message)
 	}
 }
 

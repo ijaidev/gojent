@@ -18,10 +18,14 @@
         id="search-modal-input"
         name="q"
         type="search"
+        role="combobox"
+        aria-autocomplete="list"
+        aria-expanded="false"
+        aria-controls="search-results-listbox"
         autocomplete="off"
         spellcheck="false"
         placeholder="Search Gojent documentation…"
-        class="w-full bg-transparent text-sm text-ink placeholder:text-ink-3 focus:outline-none"
+        class="w-full rounded-[var(--radius-sm)] bg-transparent px-1 py-0.5 text-sm text-ink placeholder:text-ink-3"
       />
       <button
         id="search-modal-close"
@@ -92,6 +96,41 @@
     let lastFocused: HTMLElement | null = null;
     let activeIndex = -1;
     let debounceTimer: number | undefined;
+    let searchSeq = 0;
+    let inertedElements: HTMLElement[] = [];
+
+    const FOCUSABLE_SELECTOR =
+      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+    function getFocusableInModal(): HTMLElement[] {
+      if (!modal) return [];
+      return Array.from(modal.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+        (el) => !el.hidden && el.offsetParent !== null
+      );
+    }
+
+    function setBackgroundInert(active: boolean) {
+      if (!modal) return;
+      if (active) {
+        const targets: HTMLElement[] = [];
+        let cur: HTMLElement | null = modal;
+        while (cur && cur !== document.body && cur.parentElement) {
+          for (const sibling of Array.from(cur.parentElement.children)) {
+            if (sibling !== cur && sibling instanceof HTMLElement && !sibling.inert) {
+              sibling.inert = true;
+              targets.push(sibling);
+            }
+          }
+          cur = cur.parentElement;
+        }
+        inertedElements = targets;
+      } else {
+        for (const el of inertedElements) {
+          el.inert = false;
+        }
+        inertedElements = [];
+      }
+    }
 
     function isEditableTarget(target: EventTarget | null): boolean {
       if (!(target instanceof HTMLElement)) return false;
@@ -134,6 +173,8 @@
       }
       resultsEl.appendChild(box);
       activeIndex = -1;
+      input?.removeAttribute('aria-activedescendant');
+      input?.setAttribute('aria-expanded', 'false');
     }
 
     function appendHighlightedExcerpt(parent: HTMLElement, excerptHtml: string) {
@@ -162,11 +203,16 @@
         item.classList.toggle('border-transparent', !isActive);
       });
       if (activeIndex >= 0 && items[activeIndex]) {
-        items[activeIndex].scrollIntoView({ block: 'nearest' });
+        const activeItem = items[activeIndex];
+        input?.setAttribute('aria-activedescendant', activeItem.id);
+        activeItem.scrollIntoView({ block: 'nearest' });
+      } else {
+        input?.removeAttribute('aria-activedescendant');
       }
     }
 
     async function runSearch(query: string) {
+      const seq = ++searchSeq;
       const trimmed = query.trim();
       if (!trimmed) {
         clearResultsWithMessage('Type to search guides, runtime contracts, and Go packages.');
@@ -175,6 +221,7 @@
       }
 
       const engine = await ensurePagefind();
+      if (seq !== searchSeq) return;
       if (!engine) {
         clearResultsWithMessage(
           'Search index is generated during production build (npm run build).',
@@ -185,6 +232,7 @@
       }
 
       const searchResponse = await engine.search(trimmed);
+      if (seq !== searchSeq) return;
       const topHits = searchResponse.results.slice(0, 8);
       if (topHits.length === 0) {
         clearResultsWithMessage(`No documentation matches “${trimmed}”.`);
@@ -193,10 +241,11 @@
       }
 
       const itemsData = await Promise.all(topHits.map((hit) => hit.data()));
-      if (!resultsEl) return;
+      if (seq !== searchSeq || !resultsEl) return;
       resultsEl.replaceChildren();
 
       const list = document.createElement('div');
+      list.id = 'search-results-listbox';
       list.setAttribute('role', 'listbox');
       list.className = 'flex flex-col gap-1';
 
@@ -207,6 +256,7 @@
           .replace(/\/+$/, '');
         const cleanUrl = normalizedPath || '/';
         const link = document.createElement('a');
+        link.id = `search-result-option-${idx}`;
         link.href = cleanUrl;
         link.setAttribute('role', 'option');
         link.setAttribute('aria-selected', idx === 0 ? 'true' : 'false');
@@ -243,6 +293,8 @@
 
       resultsEl.appendChild(list);
       activeIndex = 0;
+      input?.setAttribute('aria-expanded', 'true');
+      input?.setAttribute('aria-activedescendant', 'search-result-option-0');
       if (statusEl) {
         statusEl.textContent = `${itemsData.length} result${itemsData.length === 1 ? '' : 's'} shown`;
       }
@@ -253,6 +305,7 @@
       if (!modal.hidden) return;
       lastFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       modal.hidden = false;
+      setBackgroundInert(true);
       input.focus();
       void ensurePagefind();
       requestAnimationFrame(() => input.focus());
@@ -260,7 +313,12 @@
 
     function closeModal() {
       if (!modal || modal.hidden) return;
+      searchSeq++;
+      window.clearTimeout(debounceTimer);
+      setBackgroundInert(false);
       modal.hidden = true;
+      input?.removeAttribute('aria-activedescendant');
+      input?.setAttribute('aria-expanded', 'false');
       if (lastFocused) {
         lastFocused.focus();
       }
@@ -279,6 +337,7 @@
     });
 
     input?.addEventListener('input', () => {
+      searchSeq++;
       window.clearTimeout(debounceTimer);
       debounceTimer = window.setTimeout(() => {
         void runSearch(input.value);
@@ -307,6 +366,25 @@
       if (event.key === 'Escape') {
         event.preventDefault();
         closeModal();
+        return;
+      }
+
+      if (event.key === 'Tab') {
+        const focusable = getFocusableInModal();
+        if (focusable.length > 0) {
+          const first = focusable[0];
+          const last = focusable[focusable.length - 1];
+          const current = document.activeElement;
+          if (event.shiftKey) {
+            if (current === first || !modal.contains(current)) {
+              event.preventDefault();
+              last.focus();
+            }
+          } else if (current === last || !modal.contains(current)) {
+            event.preventDefault();
+            first.focus();
+          }
+        }
         return;
       }
 

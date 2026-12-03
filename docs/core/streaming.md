@@ -71,7 +71,7 @@ func main() {
 
 Understanding the `*agent.Run` contract avoids goroutine leaks and blocked dispatchers:
 
-- **`Run.Events()`** returns `<-chan agent.Event`, which always terminates with `agent.RunEnd` and closes immediately afterward. Events are observations only and cannot alter execution.
+- **`Run.Events()`** returns `<-chan agent.Event`, which terminates with `agent.RunEnd` and closes afterward on normal, drained completion. If the run or context is canceled before events are drained, the channel may close before `agent.RunEnd` is delivered—call `Run.Wait` with a live context when you need the final `(*agent.Response, error)` after cancellation. Events are observations only and cannot alter execution.
 - **`Run.Wait(ctx)`** blocks until the run finishes or `ctx` expires and returns the final `(*agent.Response, error)`. **`Wait` does not drain `Events()`**—if you ignore `Events()` without draining or canceling, the internal event dispatcher can block. Always either drain `run.Events()` or call `run.Cancel(...)` (or `run.Close()`) when abandoning a run.
 - **`Run.Cancel(cause)`** cancels the run with an explicit cause (`agent.ErrRunCanceled` when `cause` is `nil`). `Run.Close()` calls `Cancel(agent.ErrRunCanceled)` to satisfy `io.Closer`.
 - **`Run.Response()`** returns the cached response and error non-blockingly once the run has completed.

@@ -13,7 +13,7 @@ Gojent policies (`agent.Policy`) govern model and tool calls at runtime with fai
 Without a policy configured on `agent.Config` or `agent.RunOptions`, tool calls execute directly. As soon as a policy is attached, the runner enforces every verdict defensively:
 
 - `agent.DecisionUnknown` (the zero value) and any out-of-range `Decision` value are treated as `agent.Deny`.
-- `agent.Ask` delegates to the configured `agent.Approver`. If no approver is configured, or if the approver returns `false` or an error, the call is denied.
+- `agent.Ask` delegates to the configured `agent.Approver`. If no approver is configured or `Approver.Approve` returns `(false, nil)`, the call is denied and the model can recover. If `Approver.Approve` returns a non-nil error, the error propagates out of the tool gate and aborts the run without recording `llm.ToolStatusDenied` or emitting `agent.ErrToolDenied`.
 - Denied tool calls never invoke the tool handler; the runtime records a denied tool result (`llm.ToolStatusDenied`) and emits `agent.ErrToolDenied` on `ToolEnd.Err` so the model can recover without leaving unanswered tool calls in the session transcript.
 - `agent.Terminate` aborts the run immediately with `agent.ErrTerminated` and prevents dangling assistant tool-call messages from being persisted.
 
@@ -58,8 +58,30 @@ func main() {
 		},
 	})
 
-	model := mockllm.New("Build directory cleaned.").ApplyOptions(
-		mockllm.WithToolCalls(llm.ToolCall{CallID: "c1", Name: "clean_build", Input: []byte(`{}`)}),
+	turn := 0
+	model := mockllm.New().ApplyOptions(
+		mockllm.WithCustomStreamHandler(func(ctx context.Context, _ *llm.Request) (llm.Stream, error) {
+			turn++
+			if turn == 1 {
+				return llm.NewSliceStream(ctx, []llm.StreamEvent{
+					llm.MessageStart{Model: "mock-llm"},
+					llm.PartStart{Index: 0, Part: llm.NewToolCallPart(llm.ToolCall{
+						CallID: "c1",
+						Name:   "clean_build",
+						Input:  []byte(`{}`),
+					})},
+					llm.PartEnd{Index: 0},
+					llm.MessageEnd{Status: llm.MessageStatusCompleted, FinishReason: llm.FinishReasonTool},
+				}), nil
+			}
+			return llm.NewSliceStream(ctx, []llm.StreamEvent{
+				llm.MessageStart{Model: "mock-llm"},
+				llm.PartStart{Index: 0, Part: llm.NewTextPart("")},
+				llm.PartDelta{Index: 0, Kind: llm.PartTypeText, Text: "Build directory cleaned."},
+				llm.PartEnd{Index: 0},
+				llm.MessageEnd{Status: llm.MessageStatusCompleted, FinishReason: llm.FinishReasonStop},
+			}), nil
+		}),
 	)
 
 	assistant, err := agent.New(agent.Config{

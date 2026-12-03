@@ -21,27 +21,52 @@ import (
 	"log"
 
 	"github.com/ijaidev/gojent/core/agent"
+	"github.com/ijaidev/gojent/core/llm"
 	"github.com/ijaidev/gojent/core/tool"
 	"github.com/ijaidev/gojent/providers/mockllm"
 )
 
 func main() {
-	model := mockllm.New("Primary source confirmed.")
-
 	researcher, err := agent.New(agent.Config{
 		Name:         "researcher",
 		Description:  "Finds primary sources",
 		Instructions: "Find and cite primary sources.",
-		Model:        model,
+		Model:        mockllm.New("Primary source confirmed."),
 	})
 	if err != nil {
 		log.Fatal(err)
 	}
 
+	turn := 0
+	writerModel := mockllm.New().ApplyOptions(
+		mockllm.WithCustomStreamHandler(func(ctx context.Context, _ *llm.Request) (llm.Stream, error) {
+			turn++
+			if turn == 1 {
+				return llm.NewSliceStream(ctx, []llm.StreamEvent{
+					llm.MessageStart{Model: "mock-llm"},
+					llm.PartStart{Index: 0, Part: llm.NewToolCallPart(llm.ToolCall{
+						CallID: "c1",
+						Name:   "researcher",
+						Input:  []byte(`{"prompt":"Summarize Gojent's core packages."}`),
+					})},
+					llm.PartEnd{Index: 0},
+					llm.MessageEnd{Status: llm.MessageStatusCompleted, FinishReason: llm.FinishReasonTool},
+				}), nil
+			}
+			return llm.NewSliceStream(ctx, []llm.StreamEvent{
+				llm.MessageStart{Model: "mock-llm"},
+				llm.PartStart{Index: 0, Part: llm.NewTextPart("")},
+				llm.PartDelta{Index: 0, Kind: llm.PartTypeText, Text: "Article drafted from primary sources."},
+				llm.PartEnd{Index: 0},
+				llm.MessageEnd{Status: llm.MessageStatusCompleted, FinishReason: llm.FinishReasonStop},
+			}), nil
+		}),
+	)
+
 	writer, err := agent.New(agent.Config{
 		Name:         "writer",
 		Instructions: "Draft an article using the researcher's findings.",
-		Model:        mockllm.New("Article drafted."),
+		Model:        writerModel,
 		Tools:        []tool.Tool{researcher.AsTool()},
 	})
 	if err != nil {

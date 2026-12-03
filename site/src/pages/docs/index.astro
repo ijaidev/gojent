@@ -37,7 +37,7 @@ const groupedSections = await getGroupedDocs();
           <h2 class="border-t border-border pt-6 font-display text-xl font-semibold text-ink">
             {group.label}
           </h2>
-          <p class="mt-1.5 text-sm text-ink-2">{group.description}</p>
+          <p class="mt-1.5 text-base leading-[1.68] text-ink-2">{group.description}</p>
 
           <ul class="mt-4 grid gap-3 sm:grid-cols-2 !list-none !pl-0">
             {group.docs.map((doc) => (
@@ -50,7 +50,7 @@ const groupedSections = await getGroupedDocs();
                     <div class="font-display text-base font-semibold text-ink group-hover:text-teal">
                       {doc.data.title}
                     </div>
-                    <p class="mt-1.5 text-sm leading-relaxed text-ink-2">
+                    <p class="mt-1.5 text-[0.9375rem] leading-[1.65] text-ink-2">
                       {doc.data.description}
                     </p>
                   </div>
