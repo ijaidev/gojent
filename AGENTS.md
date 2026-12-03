@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Gojent is a public Apache-2.0 Go agent runtime with a stdlib-only root module and independent child modules (`codjent`, `mcp`, `providers/*`, `stores/*`, `examples/google`). Scoped rules live in `core/AGENTS.md` and `codjent/AGENTS.md`; setup, test commands, commits, PRs, dependencies, and releases are in `CONTRIBUTING.md` and `justfile`.
+Gojent is a public Apache-2.0 Go agent runtime with a stdlib-only root module and independent child modules (`codjent`, `mcp`, `providers/*`, `stores/*`, `examples/google`). Scoped rules live in `core/AGENTS.md`, `codjent/AGENTS.md`, and `site/AGENTS.md` (required reading before changing `docs/` or `site/`); setup, test commands, commits, PRs, dependencies, and releases are in `CONTRIBUTING.md` and `justfile`.
 
 ## Where a change goes
 
@@ -19,6 +19,7 @@ Gojent is a public Apache-2.0 Go agent runtime with a stdlib-only root module an
 | Provider configuration, catalog, and presets | `codjent/internal/provider` (`catalog`, `presets`) |
 | Provider manager TUI | `codjent/internal/tui`; Bubble Tea UI, never imported by `app` or `acp` |
 | A runnable example | `examples/<name>/`, or a self-contained module `examples/` command; must compile and match current APIs |
+| Documentation & `gojent.com` site | `docs/` & `site/` (read `site/AGENTS.md` and `site/DESIGN.md` first) |
 
 ## Architecture & conventions
 
