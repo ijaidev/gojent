@@ -2,6 +2,7 @@ import { deflateSync } from 'node:zlib';
 import { writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { rasterizeLogoIntoRGBA } from './brand-mark.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const OUT_PATH = resolve(__dirname, '../public/og-default.png');
@@ -179,16 +180,8 @@ fillRect(fx + fw + 2, fy + fh - 6, 2, 10, C.borderStrong);
 const padX = fx + 48;
 const topY = fy + 44;
 
-// Geometric Gojent mark (48x48)
-fillRect(padX, topY, 48, 48, C.canvas);
-strokeRect(padX, topY, 48, 48, 2, C.borderStrong);
-// Inner geometric G path
-fillRect(padX + 12, topY + 12, 22, 4, C.teal);
-fillRect(padX + 12, topY + 12, 4, 24, C.teal);
-fillRect(padX + 12, topY + 32, 24, 4, C.teal);
-fillRect(padX + 32, topY + 22, 4, 14, C.teal);
-fillRect(padX + 22, topY + 22, 14, 4, C.teal);
-fillRect(padX + 32, topY + 10, 6, 6, C.ink);
+// Unified Gojent A1 00-Go Visor mark (52x52, identical to favicon.svg & Header)
+rasterizeLogoIntoRGBA(buf, WIDTH, HEIGHT, padX, topY - 2, 52, 4);
 
 // Brand wordmark
 drawText('GOJENT', padX + 68, topY + 10, 4, C.ink, 1.5);
