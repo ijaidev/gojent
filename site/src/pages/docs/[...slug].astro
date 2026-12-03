@@ -1,0 +1,38 @@
+---
+import { render } from 'astro:content';
+import DocsLayout from '../../layouts/DocsLayout.astro';
+import {
+  getDocMarkdownUrl,
+  getDocUrl,
+  getOrderedDocs,
+  getPrevNextDocs,
+  normalizeDocSlug,
+} from '../../lib/docs';
+
+export async function getStaticPaths() {
+  const docs = await getOrderedDocs();
+  return docs.map((entry) => ({
+    params: { slug: normalizeDocSlug(entry.id) },
+    props: { entry },
+  }));
+}
+
+const { entry } = Astro.props;
+const { Content, headings } = await render(entry);
+const allDocs = await getOrderedDocs();
+const { prev, next } = getPrevNextDocs(allDocs, entry.id);
+---
+
+<DocsLayout
+  title={entry.data.title}
+  description={entry.data.description}
+  section={entry.data.section}
+  pkg={entry.data.pkg}
+  headings={headings}
+  markdownUrl={getDocMarkdownUrl(entry)}
+  canonicalPath={getDocUrl(entry)}
+  prev={prev}
+  next={next}
+>
+  <Content />
+</DocsLayout>

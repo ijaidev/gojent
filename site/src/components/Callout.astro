@@ -1,0 +1,71 @@
+---
+interface Props {
+  variant?: 'info' | 'policy';
+  title?: string;
+  gate?: 'Ask' | 'Deny' | 'Warning' | 'Policy Gate';
+}
+
+const { variant = 'info', title, gate } = Astro.props;
+const isPolicy = variant === 'policy';
+const resolvedTitle = title ?? (isPolicy ? 'Fail-Closed Policy Gate' : 'Note');
+const resolvedGate = gate ?? (isPolicy ? 'Policy Gate' : undefined);
+---
+
+<aside
+  role={isPolicy ? 'note' : undefined}
+  class:list={[
+    'my-6 rounded-[var(--radius-lg)] border bg-surface p-4 sm:p-5',
+    isPolicy ? 'border-amber/60' : 'border-border',
+  ]}
+>
+  <div class="flex items-center gap-2.5">
+    {
+      isPolicy ? (
+        <svg
+          width="18"
+          height="18"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="square"
+          aria-hidden="true"
+          class="shrink-0 text-amber"
+        >
+          <path d="M12 2 4 5v6c0 5 3.5 9.4 8 11 4.5-1.6 8-6 8-11V5l-8-3Z" />
+          <path d="M12 8v5M12 16.5h.01" />
+        </svg>
+      ) : (
+        <svg
+          width="18"
+          height="18"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="square"
+          aria-hidden="true"
+          class="shrink-0 text-teal"
+        >
+          <circle cx="12" cy="12" r="9" />
+          <path d="M12 11v5M12 7.5h.01" />
+        </svg>
+      )
+    }
+
+    <div class="flex flex-wrap items-center gap-2">
+      {
+        isPolicy && resolvedGate && (
+          <span class="rounded-[var(--radius-sm)] border border-amber/50 bg-surface-2 px-1.5 py-0.5 font-mono text-xs font-medium uppercase tracking-wide text-amber">
+            {resolvedGate}
+          </span>
+        )
+      }
+      <p class="m-0 font-display text-sm font-semibold text-ink">{resolvedTitle}</p>
+    </div>
+  </div>
+
+  <div class="mt-2.5 text-base leading-[1.68] text-ink-2 [&>p:last-child]:mb-0">
+    <slot />
+  </div>
+</aside>

@@ -1,0 +1,317 @@
+---
+import { Code } from 'astro:components';
+
+interface SeamItem {
+  id: string;
+  symbol: string;
+  pkg: string;
+  summary: string;
+  invariant: string;
+  isPolicy?: boolean;
+  docHref: string;
+  docLabel: string;
+  pkgGoDevHref: string;
+  code: string;
+}
+
+const SEAMS: SeamItem[] = [
+  {
+    id: 'llm-model',
+    symbol: 'llm.Model',
+    pkg: 'core/llm',
+    summary:
+      'Provider-neutral generation contract with mandatory static capability reporting via Info().',
+    invariant:
+      'The runner inspects Info().Features before issuing a request and rejects unsupported options with llm.ErrUnsupported rather than probing or silently dropping fields.',
+    docHref: '/docs/modules/providers',
+    docLabel: 'Model Providers',
+    pkgGoDevHref: 'https://pkg.go.dev/github.com/ijaidev/gojent/core/llm',
+    code: `type Model interface {
+	ModelID() string
+	Info() Info
+	Generate(ctx context.Context, req *Request) (*Response, error)
+}
+
+// Optional incremental streaming capability checked by the runner.
+type Streamer interface {
+	Model
+	Stream(ctx context.Context, req *Request) (Stream, error)
+}`,
+  },
+  {
+    id: 'tool-tool',
+    symbol: 'tool.Tool',
+    pkg: 'core/tool',
+    summary:
+      'Typed executable capability with build-time JSON Schema generation and pre-handler validation.',
+    invariant:
+      'Constructors derive JSON Schema from Go struct tags (json, description, enum) and validate non-empty JSON arguments before Execute runs. Empty or null arguments skip schema checks and decode to the zero value—implement tool.Validator when required fields must be rejected.',
+    docHref: '/docs/core/tools',
+    docLabel: 'Typed Tools',
+    pkgGoDevHref: 'https://pkg.go.dev/github.com/ijaidev/gojent/core/tool',
+    code: `type Tool interface {
+	Spec() Spec
+	Execute(ctx context.Context, call Call) (Result, error)
+}
+
+func New[In any, Out any](cfg Config[In, Out]) (*BaseTool[In, Out], error)
+
+type Annotations struct {
+	ReadOnly    bool // does not mutate state
+	Destructive bool // may delete or overwrite data
+	Idempotent  bool // repeating the call has the same effect
+	OpenWorld   bool // talks to an unbounded external system
+}`,
+  },
+  {
+    id: 'session-store',
+    symbol: 'session.Store',
+    pkg: 'core/session',
+    summary:
+      'Minimal two-operation transcript persistence scoped by conversation ID and tenant ResourceID.',
+    invariant:
+      'Append is atomic: the runner persists an assistant message and all of its tool results in one call so a crash cannot leave unanswered tool calls in history.',
+    docHref: '/docs/core/sessions',
+    docLabel: 'Sessions & Stores',
+    pkgGoDevHref: 'https://pkg.go.dev/github.com/ijaidev/gojent/core/session',
+    code: `type Session struct {
+	ID         string \`json:"id"\`
+	ResourceID string \`json:"resource_id,omitempty"\`
+}
+
+type Store interface {
+	Load(ctx context.Context, session Session) ([]llm.Message, error)
+	Append(ctx context.Context, session Session, messages ...llm.Message) error
+}`,
+  },
+  {
+    id: 'agent-policy',
+    symbol: 'agent.Policy',
+    pkg: 'core/agent',
+    summary:
+      'Fail-closed runtime gate controlling model requests and tool execution before side effects run.',
+    invariant:
+      'Once a policy is attached, DecisionUnknown resolves to Deny and Ask without an Approver is denied. PolicyChain picks the most restrictive verdict.',
+    isPolicy: true,
+    docHref: '/docs/core/policies',
+    docLabel: 'Policies & Approvals',
+    pkgGoDevHref: 'https://pkg.go.dev/github.com/ijaidev/gojent/core/agent',
+    code: `type Decision int
+
+const (
+	DecisionUnknown Decision = iota // fails closed as Deny
+	Allow
+	Deny
+	Ask       // requires an Approver; denied when nil
+	Terminate // aborts the run with ErrTerminated
+)
+
+type Policy interface {
+	BeforeModel(ctx context.Context, req *ModelRequest) error
+	AfterModel(ctx context.Context, result *ModelResult) error
+	BeforeTool(ctx context.Context, req *ToolRequest) (Decision, error)
+	AfterTool(ctx context.Context, result *ToolResult) error
+}`,
+  },
+];
+---
+
+<div
+  class="four-seams overflow-hidden rounded-[var(--radius-lg)] border border-border bg-surface"
+  data-four-seams
+>
+  <div class="grid lg:grid-cols-[300px_minmax(0,1fr)]">
+    <div
+      role="tablist"
+      aria-label="Gojent core extension seams"
+      aria-orientation="vertical"
+      class="flex flex-row overflow-x-auto border-b border-border bg-surface-2/60 p-2 lg:flex-col lg:gap-1 lg:overflow-x-visible lg:border-r lg:border-b-0 lg:p-3"
+    >
+      {
+        SEAMS.map((seam, index) => (
+          <button
+            id={`seam-tab-${seam.id}`}
+            type="button"
+            role="tab"
+            aria-selected={index === 0 ? 'true' : 'false'}
+            aria-controls={`seam-panel-${seam.id}`}
+            tabindex={index === 0 ? 0 : -1}
+            data-seam-btn={seam.id}
+            data-is-policy={seam.isPolicy ? 'true' : 'false'}
+            class:list={[
+              'group flex min-w-[180px] shrink-0 flex-col items-start rounded-[var(--radius-md)] border px-3.5 py-3 text-left transition-colors lg:min-w-0 lg:w-full',
+              index === 0
+                ? seam.isPolicy
+                  ? 'border-amber/60 bg-surface text-ink'
+                  : 'border-border-strong bg-surface text-ink'
+                : 'border-transparent text-ink-2 hover:bg-surface/70 hover:text-ink',
+            ]}
+          >
+            <div class="flex w-full items-center justify-between gap-2">
+              <span class="font-mono text-sm font-semibold text-ink" translate="no">
+                {seam.symbol}
+              </span>
+              {seam.isPolicy ? (
+                <span class="rounded-[var(--radius-sm)] border border-amber/50 bg-surface-2 px-1.5 py-0.5 font-mono text-xs font-medium text-amber">
+                  Ask / Deny
+                </span>
+              ) : (
+                <span class="font-mono text-xs text-ink-3" translate="no">
+                  {seam.pkg}
+                </span>
+              )}
+            </div>
+            <span class="mt-1.5 line-clamp-2 text-[0.9375rem] leading-[1.5] text-ink-2">
+              {seam.summary}
+            </span>
+          </button>
+        ))
+      }
+    </div>
+
+    <div class="divide-y divide-border" data-seam-panels>
+      {
+        SEAMS.map((seam) => (
+          <section
+            id={`seam-panel-${seam.id}`}
+            role="tabpanel"
+            aria-labelledby={`seam-tab-${seam.id}`}
+            data-seam-panel={seam.id}
+            class="flex flex-col justify-between p-5 sm:p-7"
+          >
+            <div>
+              <div class="flex flex-wrap items-center justify-between gap-3">
+                <div class="flex flex-wrap items-center gap-2.5">
+                  <h3 class="font-mono text-base font-semibold text-ink" translate="no">
+                    {seam.symbol}
+                  </h3>
+                  <span class="rounded-[var(--radius-sm)] border border-border bg-surface-2 px-2 py-0.5 font-mono text-xs text-ink-2" translate="no">
+                    github.com/ijaidev/gojent/{seam.pkg}
+                  </span>
+                </div>
+
+                {seam.isPolicy && (
+                  <span class="rounded-[var(--radius-sm)] border border-amber/50 bg-surface-2 px-2 py-0.5 font-mono text-xs font-medium text-amber">
+                    Fail-Closed Gate
+                  </span>
+                )}
+              </div>
+
+              <p class="mt-3 max-w-[68ch] text-base leading-[1.65] text-ink-2">
+                {seam.summary}
+              </p>
+
+              <div class="mt-4 overflow-x-auto rounded-[var(--radius-lg)] border border-border bg-code p-4 text-sm leading-relaxed">
+                <Code
+                  code={seam.code}
+                  lang="go"
+                  themes={{ light: 'github-light', dark: 'github-dark-default' }}
+                  defaultColor={false}
+                />
+              </div>
+
+              <div
+                class:list={[
+                  'mt-4 rounded-[var(--radius-md)] border px-4 py-3 text-base leading-[1.68] text-ink-2',
+                  seam.isPolicy
+                    ? 'border-amber/55 bg-surface-2/60'
+                    : 'border-border bg-canvas/70',
+                ]}
+              >
+                <span class:list={['font-semibold', seam.isPolicy ? 'text-amber' : 'text-ink']}>
+                  {seam.isPolicy ? 'Fail-closed invariant: ' : 'Contract invariant: '}
+                </span>
+                {seam.invariant}
+              </div>
+            </div>
+
+            <div class="mt-5 flex flex-wrap items-center gap-4 border-t border-border pt-4 text-sm">
+              <a
+                href={seam.docHref}
+                class="font-medium text-teal transition-colors hover:text-teal-bright"
+              >
+                {seam.docLabel} →
+              </a>
+              <a
+                href={seam.pkgGoDevHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="inline-flex items-center gap-1 font-mono text-xs text-ink-2 transition-colors hover:text-ink"
+              >
+                <span translate="no">pkg.go.dev/{seam.pkg}</span>
+                <span aria-hidden="true">↗</span>
+                <span class="sr-only">(opens in a new tab)</span>
+              </a>
+            </div>
+          </section>
+        ))
+      }
+    </div>
+  </div>
+</div>
+
+<script>
+  (() => {
+    document.querySelectorAll<HTMLElement>('[data-four-seams]').forEach((root) => {
+      if (root.dataset.seamsReady === 'true') return;
+      root.dataset.seamsReady = 'true';
+
+      const buttons = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-seam-btn]'));
+      const panels = Array.from(root.querySelectorAll<HTMLElement>('[data-seam-panel]'));
+      const panelsWrap = root.querySelector<HTMLElement>('[data-seam-panels]');
+
+      if (buttons.length === 0 || panels.length === 0) return;
+
+      // Remove multi-panel dividers once JS switches into single-panel tab mode.
+      panelsWrap?.classList.remove('divide-y', 'divide-border');
+
+      function activate(id: string, focusTab = false) {
+        buttons.forEach((btn) => {
+          const active = btn.dataset.seamBtn === id;
+          const isPolicy = btn.dataset.isPolicy === 'true';
+          btn.setAttribute('aria-selected', String(active));
+          btn.tabIndex = active ? 0 : -1;
+
+          btn.classList.toggle('bg-surface', active);
+          btn.classList.toggle('text-ink', active);
+          btn.classList.toggle('text-ink-2', !active);
+          btn.classList.toggle('border-transparent', !active);
+          btn.classList.toggle('border-border-strong', active && !isPolicy);
+          btn.classList.toggle('border-amber/60', active && isPolicy);
+
+          if (active && focusTab) btn.focus();
+        });
+
+        panels.forEach((panel) => {
+          panel.hidden = panel.dataset.seamPanel !== id;
+        });
+      }
+
+      activate(buttons[0].dataset.seamBtn || 'llm-model');
+
+      buttons.forEach((btn, idx) => {
+        btn.addEventListener('click', () => {
+          activate(btn.dataset.seamBtn || '');
+        });
+
+        btn.addEventListener('keydown', (event) => {
+          let nextIdx = -1;
+          if (event.key === 'ArrowDown' || event.key === 'ArrowRight') {
+            nextIdx = (idx + 1) % buttons.length;
+          } else if (event.key === 'ArrowUp' || event.key === 'ArrowLeft') {
+            nextIdx = (idx - 1 + buttons.length) % buttons.length;
+          } else if (event.key === 'Home') {
+            nextIdx = 0;
+          } else if (event.key === 'End') {
+            nextIdx = buttons.length - 1;
+          }
+
+          if (nextIdx >= 0) {
+            event.preventDefault();
+            activate(buttons[nextIdx].dataset.seamBtn || '', true);
+          }
+        });
+      });
+    });
+  })();
+</script>

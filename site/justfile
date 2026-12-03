@@ -1,0 +1,17 @@
+# Install npm dependencies from lockfile
+install:
+    npm ci
+
+# Start local Astro development server
+dev:
+    npm run dev
+
+# Build static site and Pagefind search index
+build:
+    npm run build
+
+# Run Astro type/template diagnostics, build static site + Pagefind, and audit dist output
+check:
+    npx astro check
+    npm run build
+    node scripts/audit-dist.mjs

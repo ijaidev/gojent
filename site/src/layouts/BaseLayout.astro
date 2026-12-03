@@ -1,0 +1,133 @@
+---
+import '../styles/global.css';
+import Header from '../components/Header.astro';
+import Footer from '../components/Footer.astro';
+import SearchModal from '../components/SearchModal.astro';
+
+interface Props {
+  title: string;
+  description: string;
+  ogType?: 'website' | 'article';
+  markdownUrl?: string;
+  jsonLd?: Record<string, unknown> | Record<string, unknown>[];
+  showDocsDrawerToggle?: boolean;
+  canonicalPath?: string;
+}
+
+const {
+  title,
+  description,
+  ogType = 'website',
+  markdownUrl,
+  jsonLd,
+  showDocsDrawerToggle = false,
+  canonicalPath = Astro.url.pathname,
+} = Astro.props;
+
+const siteBase = (Astro.site?.toString() ?? 'https://gojent.com').replace(/\/+$/, '');
+
+function normalizeCanonicalPath(path: string): string {
+  const withoutHtml = path.replace(/\.html$/i, '');
+  if (withoutHtml === '' || withoutHtml === '/') return '/';
+  const clean = withoutHtml.replace(/\/+$/, '');
+  return clean.startsWith('/') ? clean : `/${clean}`;
+}
+
+const cleanPath = normalizeCanonicalPath(canonicalPath);
+const canonicalUrl = cleanPath === '/' ? `${siteBase}/` : `${siteBase}${cleanPath}`;
+const ogImageUrl = `${siteBase}/og-default.png`;
+const fullMarkdownUrl = markdownUrl
+  ? `${siteBase}${markdownUrl.startsWith('/') ? markdownUrl : `/${markdownUrl}`}`
+  : undefined;
+
+const defaultJsonLd = {
+  '@context': 'https://schema.org',
+  '@type': 'SoftwareSourceCode',
+  name: 'Gojent',
+  description,
+  url: `${siteBase}/`,
+  codeRepository: 'https://github.com/ijaidev/gojent',
+  programmingLanguage: 'Go',
+  license: 'https://opensource.org/licenses/Apache-2.0',
+};
+
+const structuredData = jsonLd ?? defaultJsonLd;
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#0b0e12" id="meta-theme-color" />
+    <script is:inline>
+      (() => {
+        try {
+          const saved = localStorage.getItem('gojent-theme');
+          const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+          const theme = saved === 'dark' || saved === 'light' ? saved : prefersDark ? 'dark' : 'light';
+          document.documentElement.setAttribute('data-theme', theme);
+          const meta = document.getElementById('meta-theme-color');
+          if (meta) {
+            meta.setAttribute('content', theme === 'dark' ? '#0b0e12' : '#f8f6f1');
+          }
+        } catch {
+          document.documentElement.setAttribute('data-theme', 'dark');
+        }
+      })();
+    </script>
+
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <link rel="canonical" href={canonicalUrl} />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" href="/favicon.ico" sizes="32x32" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    {
+      fullMarkdownUrl && (
+        <link rel="alternate" type="text/markdown" href={fullMarkdownUrl} />
+      )
+    }
+
+    <meta property="og:site_name" content="Gojent" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:type" content={ogType} />
+    <meta property="og:url" content={canonicalUrl} />
+    <meta property="og:image" content={ogImageUrl} />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="Gojent — Typed Go Agent Runtime" />
+
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content={title} />
+    <meta name="twitter:description" content={description} />
+    <meta name="twitter:image" content={ogImageUrl} />
+
+    <script type="application/ld+json" set:html={JSON.stringify(structuredData)} />
+
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body class="flex min-h-screen flex-col overflow-x-clip bg-canvas text-ink antialiased">
+    <a
+      href="#main-content"
+      class="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-[var(--radius-md)] focus:border focus:border-teal focus:bg-surface focus:px-4 focus:py-2 focus:text-sm focus:font-medium focus:text-ink"
+    >
+      Skip to main content
+    </a>
+
+    <Header showDocsDrawerToggle={showDocsDrawerToggle} currentPath={cleanPath} />
+
+    <div class="flex-1">
+      <slot />
+    </div>
+
+    <Footer />
+    <SearchModal />
+  </body>
+</html>

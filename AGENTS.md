@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Gojent is a public Apache-2.0 Go agent runtime with a stdlib-only root module and independent child modules (`codjent`, `mcp`, `providers/*`, `stores/*`, `examples/google`). Scoped rules live in `core/AGENTS.md` and `codjent/AGENTS.md`; setup, test commands, commits, PRs, dependencies, and releases are in `CONTRIBUTING.md` and `justfile`.
+Gojent is a public Apache-2.0 Go agent runtime with a stdlib-only root module and independent child modules (`codjent`, `mcp`, `providers/*`, `stores/*`, `examples/google`). Scoped rules live in `core/AGENTS.md`, `codjent/AGENTS.md`, and `site/AGENTS.md` (required reading before changing `docs/` or `site/`); setup, test commands, commits, PRs, dependencies, and releases are in `CONTRIBUTING.md` and `justfile`.
 
 ## Where a change goes
 
@@ -19,6 +19,7 @@ Gojent is a public Apache-2.0 Go agent runtime with a stdlib-only root module an
 | Provider configuration, catalog, and presets | `codjent/internal/provider` (`catalog`, `presets`) |
 | Provider manager TUI | `codjent/internal/tui`; Bubble Tea UI, never imported by `app` or `acp` |
 | A runnable example | `examples/<name>/`, or a self-contained module `examples/` command; must compile and match current APIs |
+| Documentation & `gojent.com` site | `docs/` & `site/` (read `site/AGENTS.md` and `site/DESIGN.md` first) |
 
 ## Architecture & conventions
 
@@ -27,7 +28,7 @@ Gojent is a public Apache-2.0 Go agent runtime with a stdlib-only root module an
 - Standard library first (`no testify`); add interfaces only where implementations vary. Public JSON uses `snake_case` and never exposes secrets, internal paths, or vendor SDK types.
 - Unit tests must be deterministic and offline (`mockllm`, `httptest`, `t.TempDir`, injected errors; no `sleep` or timing guesses). Run `llmtest.Run` in providers and `sessiontest.Run` in stores.
 - Run the narrowest recipe during work and `just check` before handoff on mixed or cross-module changes.
-- Keep the public surface small; update `README.md` (preserving the key-free `mockllm` quickstart) and the touched module's `CHANGELOG.md` when behavior or public APIs change.
+- Keep the public surface small; when behavior or public APIs change, update the matching guide in `docs/` (read `site/AGENTS.md` first and run `just doc-check`), keep `README.md` concise (preserving the key-free `mockllm` quickstart), and update the touched module's `CHANGELOG.md`.
 
 ## Boundaries
 

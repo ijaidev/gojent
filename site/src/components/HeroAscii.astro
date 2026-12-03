@@ -1,0 +1,564 @@
+---
+// Cardless, theme-adaptive, 60fps cursor-interactive Ghostty-grade ASCII art
+// of Gojent's A1 "00-Go Visor" mascot rendered directly on the main page canvas.
+// Includes a matching static <pre> inside <noscript> for JS-free visitors.
+
+const COLS = 64;
+const ROWS = 30;
+const ASPECT = 1.92;
+
+function sdCircle(x: number, y: number, cx: number, cy: number, r: number): number {
+  return Math.hypot(x - cx, y - cy) - r;
+}
+
+function sdRoundedBox(
+  x: number,
+  y: number,
+  cx: number,
+  cy: number,
+  hx: number,
+  hy: number,
+  r: number
+): number {
+  const qx = Math.abs(x - cx) - hx + r;
+  const qy = Math.abs(y - cy) - hy + r;
+  return (
+    Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) +
+    Math.min(Math.max(qx, qy), 0) -
+    r
+  );
+}
+
+function sdHead(x: number, y: number): number {
+  const topDome = sdCircle(x * 0.94, (y + 0.08) * 1.15, 0, 0, 0.52);
+  const lowerBox = sdRoundedBox(x, y - 0.16, 0, 0, 0.54, 0.42, 0.24);
+  const k = 0.12;
+  const h = Math.max(k - Math.abs(topDome - lowerBox), 0) / k;
+  return Math.min(topDome, lowerBox) - h * h * k * 0.25;
+}
+
+function sdMascot(x: number, y: number): number {
+  const head = sdHead(x, y);
+  const leftEar = sdCircle(x, y, -0.43, -0.46, 0.19);
+  const rightEar = sdCircle(x, y, 0.43, -0.46, 0.19);
+  return Math.min(head, leftEar, rightEar);
+}
+
+function buildStaticAscii(): string {
+  const auraGlyphs = ['+', '=', '*', '=', '+', 'x', ':', '~'];
+  const lines: string[] = [];
+  for (let row = 0; row < ROWS; row++) {
+    let line = '';
+    const y = ((row + 0.5) / ROWS) * 2 - 1;
+    for (let col = 0; col < COLS; col++) {
+      const x = (((col + 0.5) / COLS) * 2 - 1) * (COLS / (ROWS * ASPECT));
+      const d = sdMascot(x, y);
+      const innerEarL = sdCircle(x, y, -0.43, -0.46, 0.085);
+      const innerEarR = sdCircle(x, y, 0.43, -0.46, 0.085);
+      const frameL = sdRoundedBox(x, y, -0.25, -0.07, 0.21, 0.155, 0.055);
+      const frameR = sdRoundedBox(x, y, 0.25, -0.07, 0.21, 0.155, 0.055);
+      const bridge = sdRoundedBox(x, y, 0, -0.08, 0.09, 0.045, 0.02);
+      const lensL = sdRoundedBox(x, y, -0.25, -0.07, 0.13, 0.068, 0.03);
+      const lensR = sdRoundedBox(x, y, 0.25, -0.07, 0.13, 0.068, 0.03);
+      const nose = sdRoundedBox(x, y, 0, 0.23, 0.11, 0.055, 0.045);
+      const toothL = sdRoundedBox(x, y, -0.062, 0.37, 0.032, 0.062, 0.012);
+      const toothR = sdRoundedBox(x, y, 0.062, 0.37, 0.032, 0.062, 0.012);
+
+      if (lensL < 0 || lensR < 0) {
+        line += '=';
+      } else if (frameL < 0 || frameR < 0 || bridge < 0 || innerEarL < 0 || innerEarR < 0 || nose < 0) {
+        line += ' ';
+      } else if (toothL < 0 || toothR < 0) {
+        line += '#';
+      } else if (d < 0) {
+        const edge = Math.min(-d, Math.min(frameL, frameR, bridge, nose));
+        if (edge > 0.085) line += '$';
+        else if (edge > 0.045) line += '@';
+        else if (edge > 0.02) line += '%';
+        else line += '*';
+      } else if (d > 0.11 && d < 0.21) {
+        const idx = (col * 3 + row * 5) % auraGlyphs.length;
+        line += auraGlyphs[idx];
+      } else {
+        line += ' ';
+      }
+    }
+    lines.push(line);
+  }
+  return lines.join('\n');
+}
+
+const STATIC_ASCII = buildStaticAscii();
+---
+
+<div
+  class="hero-ascii relative flex w-full select-none flex-col items-center justify-center"
+  data-hero-ascii
+>
+  <canvas
+    data-hero-ascii-canvas
+    role="img"
+    aria-label="Interactive ASCII art of the Gojent 00-Go visor gopher mascot. Move pointer to track and ripple, or click to trigger a fail-closed policy pulse."
+    class="block w-full max-w-[600px] cursor-pointer touch-manipulation"
+    style="aspect-ratio: 64 / 52;"
+  ></canvas>
+
+  <noscript>
+    <pre
+      class="overflow-x-auto bg-transparent font-mono text-[9.5px] leading-[1.15] text-ink sm:text-[10.5px]"
+      translate="no"
+    >{STATIC_ASCII}</pre>
+  </noscript>
+</div>
+
+<script>
+  (() => {
+    const root = document.querySelector<HTMLElement>('[data-hero-ascii]');
+    const canvas = root?.querySelector<HTMLCanvasElement>('[data-hero-ascii-canvas]');
+    if (!root || !canvas) return;
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const COLS = 66;
+    const ROWS = 30;
+    const CHAR_RATIO = 0.59; // monospace char width / line height
+    const SCALE_X = (COLS * CHAR_RATIO) / ROWS;
+
+    function sdCircle(x: number, y: number, cx: number, cy: number, r: number): number {
+      return Math.hypot(x - cx, y - cy) - r;
+    }
+
+    function sdRoundedBox(
+      x: number,
+      y: number,
+      cx: number,
+      cy: number,
+      hx: number,
+      hy: number,
+      r: number
+    ): number {
+      const qx = Math.abs(x - cx) - hx + r;
+      const qy = Math.abs(y - cy) - hy + r;
+      return (
+        Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) +
+        Math.min(Math.max(qx, qy), 0) -
+        r
+      );
+    }
+
+    function sdHead(x: number, y: number): number {
+      const topDome = sdCircle(x * 0.92, (y + 0.08) * 1.14, 0, 0, 0.51);
+      const lowerBox = sdRoundedBox(x, y - 0.16, 0, 0, 0.52, 0.41, 0.24);
+      const k = 0.12;
+      const h = Math.max(k - Math.abs(topDome - lowerBox), 0) / k;
+      return Math.min(topDome, lowerBox) - h * h * k * 0.25;
+    }
+
+    function sdMascot(x: number, y: number): number {
+      const head = sdHead(x, y);
+      const leftEar = sdCircle(x, y, -0.42, -0.45, 0.185);
+      const rightEar = sdCircle(x, y, 0.42, -0.45, 0.185);
+      return Math.min(head, leftEar, rightEar);
+    }
+
+    // Precompute static SDF geometry per grid cell for fast 60fps rendering
+    const cellCount = COLS * ROWS;
+    const cellX = new Float32Array(cellCount);
+    const cellY = new Float32Array(cellCount);
+    const cellMascot = new Float32Array(cellCount);
+    const cellInnerEar = new Float32Array(cellCount);
+    const cellFrame = new Float32Array(cellCount);
+    const cellNose = new Float32Array(cellCount);
+    const cellTooth = new Float32Array(cellCount);
+    const cellAngle = new Float32Array(cellCount);
+
+    for (let row = 0; row < ROWS; row++) {
+      const y = ((row + 0.5) / ROWS) * 2 - 1;
+      for (let col = 0; col < COLS; col++) {
+        const idx = row * COLS + col;
+        const x = (((col + 0.5) / COLS) * 2 - 1) * SCALE_X;
+        cellX[idx] = x;
+        cellY[idx] = y;
+        cellMascot[idx] = sdMascot(x, y);
+        cellInnerEar[idx] = Math.min(
+          sdCircle(x, y, -0.42, -0.45, 0.082),
+          sdCircle(x, y, 0.42, -0.45, 0.082)
+        );
+        const frameL = sdRoundedBox(x, y, -0.245, -0.06, 0.205, 0.145, 0.055);
+        const frameR = sdRoundedBox(x, y, 0.245, -0.06, 0.205, 0.145, 0.055);
+        const bridge = sdRoundedBox(x, y, 0, -0.07, 0.085, 0.042, 0.02);
+        cellFrame[idx] = Math.min(frameL, frameR, bridge);
+        cellNose[idx] = sdRoundedBox(x, y, 0, 0.22, 0.105, 0.052, 0.042);
+        cellTooth[idx] = Math.min(
+          sdRoundedBox(x, y, -0.062, 0.365, 0.032, 0.06, 0.012),
+          sdRoundedBox(x, y, 0.062, 0.365, 0.032, 0.06, 0.012)
+        );
+        cellAngle[idx] = Math.atan2(y, x);
+      }
+    }
+
+    // Theme palette read live from CSS tokens (white on dark, deep ink on light)
+    interface Palette {
+      isDark: boolean;
+      bodyCore: string;
+      bodyEdge: string;
+      bodySoft: string;
+      teeth: string;
+      auraBright: string;
+      auraDim: string;
+      visor: string;
+      visorGlint: string;
+      amber: string;
+    }
+
+    function readPalette(): Palette {
+      const styles = getComputedStyle(document.documentElement);
+      const isDark = document.documentElement.getAttribute('data-theme') !== 'light';
+      const ink = styles.getPropertyValue('--color-ink').trim() || (isDark ? '#eef3f8' : '#12171d');
+      const ink2 = styles.getPropertyValue('--color-ink-2').trim() || (isDark ? '#a9b6c5' : '#46515e');
+      const ink3 = styles.getPropertyValue('--color-ink-3').trim() || (isDark ? '#6c7c8e' : '#75808d');
+      const teal = styles.getPropertyValue('--color-teal').trim() || (isDark ? '#2dd4bf' : '#0f766e');
+      const tealBright = styles.getPropertyValue('--color-teal-bright').trim() || (isDark ? '#5eead4' : '#0d9488');
+      const amber = styles.getPropertyValue('--color-amber').trim() || (isDark ? '#fbbf24' : '#b45309');
+
+      return {
+        isDark,
+        bodyCore: ink,
+        bodyEdge: ink2,
+        bodySoft: ink3,
+        teeth: ink3,
+        auraBright: teal,
+        auraDim: isDark ? '#148f82' : '#539e96',
+        visor: teal,
+        visorGlint: isDark ? '#ccfbf1' : tealBright,
+        amber,
+      };
+    }
+
+    let palette = readPalette();
+
+    const themeObserver = new MutationObserver(() => {
+      palette = readPalette();
+      if (reducedMotion) renderFrame(0);
+    });
+    themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme'],
+    });
+
+    // Pointer & click shockwave state
+    let pointerActive = false;
+    let pointerX = 0;
+    let pointerY = 0;
+    let targetLookX = 0;
+    let targetLookY = 0;
+    let lookX = 0;
+    let lookY = 0;
+
+    interface Pulse {
+      x: number;
+      y: number;
+      start: number;
+    }
+    let activePulse: Pulse | null = null;
+
+    function updatePointerFromClient(clientX: number, clientY: number) {
+      const rect = canvas!.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const nx = ((clientX - rect.left) / rect.width) * 2 - 1;
+      const ny = ((clientY - rect.top) / rect.height) * 2 - 1;
+      pointerX = nx * SCALE_X;
+      pointerY = ny;
+      targetLookX = Math.max(-1, Math.min(1, nx));
+      targetLookY = Math.max(-1, Math.min(1, ny));
+      pointerActive = Math.abs(nx) <= 1.15 && Math.abs(ny) <= 1.15;
+    }
+
+    window.addEventListener(
+      'pointermove',
+      (e) => {
+        updatePointerFromClient(e.clientX, e.clientY);
+      },
+      { passive: true }
+    );
+
+    canvas.addEventListener('pointerleave', () => {
+      pointerActive = false;
+    });
+
+    canvas.addEventListener('click', (e) => {
+      const rect = canvas.getBoundingClientRect();
+      const nx = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      const ny = ((e.clientY - rect.top) / rect.height) * 2 - 1;
+      activePulse = {
+        x: nx * SCALE_X,
+        y: ny,
+        start: performance.now(),
+      };
+      if (reducedMotion) {
+        renderFrame(performance.now());
+      }
+    });
+
+    // Responsive HiDPI canvas sizing
+    let cssWidth = 560;
+    let cssHeight = 455;
+    let fontSize = 14;
+    let cellW = 8.4;
+    let cellH = 14.8;
+    let offsetX = 0;
+    let offsetY = 0;
+
+    function resize() {
+      const rect = canvas!.getBoundingClientRect();
+      cssWidth = Math.max(280, Math.round(rect.width));
+      cssHeight = Math.max(220, Math.round(rect.height));
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas!.width = Math.round(cssWidth * dpr);
+      canvas!.height = Math.round(cssHeight * dpr);
+      ctx!.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      cellW = cssWidth / COLS;
+      cellH = cssHeight / ROWS;
+      fontSize = Math.max(8, Math.min(cellH * 0.96, (cellW / CHAR_RATIO) * 0.96));
+      const gridW = cellW * COLS;
+      const gridH = cellH * ROWS;
+      offsetX = (cssWidth - gridW) / 2;
+      offsetY = (cssHeight - gridH) / 2;
+    }
+
+    const resizeObserver = new ResizeObserver(() => {
+      resize();
+      if (reducedMotion) renderFrame(0);
+    });
+    resizeObserver.observe(canvas);
+    resize();
+
+    const AURA_CHARS_STRONG = ['+', '=', '*', '%', '=', '+', 'x', '='];
+    const AURA_CHARS_SOFT = ['+', ':', '~', '=', 'o', '+', '-', ':'];
+    const RIPPLE_CHARS = ['@', '#', '%', '*', '+', '=', '~'];
+
+    const reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+    let reducedMotion = reducedMotionQuery.matches;
+
+    function renderFrame(now: number) {
+      const t = reducedMotion ? 0 : now * 0.001;
+
+      // Smoothly ease visor eye tracking
+      lookX += (targetLookX - lookX) * 0.14;
+      lookY += (targetLookY - lookY) * 0.14;
+
+      ctx!.clearRect(0, 0, cssWidth, cssHeight);
+      ctx!.font = `600 ${fontSize.toFixed(2)}px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace`;
+      ctx!.textAlign = 'center';
+      ctx!.textBaseline = 'middle';
+
+      // Pulse wave progress (fail-closed amber shockwave on click)
+      let pulseRadius = -1;
+      let pulseStrength = 0;
+      if (activePulse) {
+        const elapsed = (now - activePulse.start) * 0.001;
+        if (elapsed > 1.35) {
+          activePulse = null;
+        } else {
+          pulseRadius = elapsed * 2.15;
+          pulseStrength = Math.max(0, 1 - elapsed / 1.35);
+        }
+      }
+
+      // Subtle breathing bob
+      const bobY = Math.sin(t * 1.9) * 0.018;
+      // Sweeping diagonal glint across visor lenses
+      const glintCycle = ((t * 0.55) % 2.4) - 0.6;
+      const glintCenter = glintCycle;
+
+      const pupilShiftX = lookX * 0.042;
+      const pupilShiftY = lookY * 0.022;
+
+      for (let row = 0; row < ROWS; row++) {
+        const py = offsetY + (row + 0.5) * cellH;
+        for (let col = 0; col < COLS; col++) {
+          const idx = row * COLS + col;
+          const x = cellX[idx];
+          const y = cellY[idx] - bobY;
+          const d = cellMascot[idx];
+          const frameD = cellFrame[idx];
+          const innerEarD = cellInnerEar[idx];
+          const noseD = cellNose[idx];
+          const toothD = cellTooth[idx];
+
+          // Pointer proximity for subtle interactive shimmer & repulsion
+          let mouseBoost = 0;
+          let pushX = 0;
+          let pushY = 0;
+          if (pointerActive) {
+            const mdx = x - pointerX;
+            const mdy = y - pointerY;
+            const mdist = Math.hypot(mdx, mdy);
+            if (mdist < 0.34) {
+              const f = 1 - mdist / 0.34;
+              mouseBoost = f * f;
+              if (mdist > 0.001) {
+                pushX = (mdx / mdist) * mouseBoost * 2.6;
+                pushY = (mdy / mdist) * mouseBoost * 2.6;
+              }
+            }
+          }
+
+          // Click shockwave ring
+          let inShockwave = false;
+          if (activePulse && pulseRadius >= 0) {
+            const pdist = Math.hypot(x - activePulse.x, y - activePulse.y);
+            if (Math.abs(pdist - pulseRadius) < 0.13) {
+              inShockwave = true;
+            }
+          }
+
+          // Visor lenses track cursor subtly inside the sunglasses cutouts
+          const lensL = sdRoundedBox(
+            x,
+            y,
+            -0.245 + pupilShiftX,
+            -0.06 + pupilShiftY,
+            0.125,
+            0.064,
+            0.028
+          );
+          const lensR = sdRoundedBox(
+            x,
+            y,
+            0.245 + pupilShiftX,
+            -0.06 + pupilShiftY,
+            0.125,
+            0.064,
+            0.028
+          );
+
+          let ch = '';
+          let color = palette.bodyCore;
+
+          if (lensL < 0 || lensR < 0) {
+            // Glowing visor bars inside dark shades
+            const localX = lensL < 0 ? x + 0.245 : x - 0.245;
+            const diag = localX + (y + 0.06) * 0.7 - glintCenter * 0.28;
+            const isGlint = Math.abs(diag) < 0.045;
+            if (activePulse && pulseStrength > 0.35) {
+              ch = isGlint ? '!' : '=';
+              color = palette.amber;
+            } else if (isGlint) {
+              ch = '/';
+              color = palette.visorGlint;
+            } else {
+              ch = lensL < -0.025 || lensR < -0.025 ? '#' : '=';
+              color = palette.visor;
+            }
+          } else if (frameD < 0 || innerEarD < 0 || noseD < 0) {
+            // Clean high-contrast negative-space cutouts (just like Ghostty's eyes)
+            if (inShockwave) {
+              ch = '·';
+              color = palette.amber;
+            } else {
+              continue;
+            }
+          } else if (toothD < 0) {
+            // Twin buck teeth
+            ch = toothD < -0.014 ? '@' : '#';
+            color = inShockwave ? palette.amber : palette.teeth;
+          } else if (d < 0) {
+            // Solid Ghostty-style dense silhouette body
+            const edgeDist = Math.min(-d, frameD, innerEarD, noseD);
+            if (inShockwave) {
+              ch = RIPPLE_CHARS[(col + row + Math.floor(t * 16)) % RIPPLE_CHARS.length];
+              color = palette.amber;
+            } else if (mouseBoost > 0.32) {
+              const rIdx = (col * 2 + row + Math.floor(t * 14)) % RIPPLE_CHARS.length;
+              ch = RIPPLE_CHARS[rIdx];
+              color = mouseBoost > 0.62 ? palette.auraBright : palette.bodyCore;
+            } else if (edgeDist > 0.062) {
+              ch = '$';
+              color = palette.bodyCore;
+            } else if (edgeDist > 0.032) {
+              ch = '@';
+              color = palette.bodyCore;
+            } else if (edgeDist > 0.012) {
+              ch = '%';
+              color = palette.bodyEdge;
+            } else {
+              ch = '·';
+              color = palette.bodySoft;
+            }
+          } else {
+            // Contoured Ghostty-style outer aura halo hugging the exact gopher SDF
+            const angle = cellAngle[idx];
+            const waveOffset = Math.sin(angle * 4 - t * 2.2) * 0.018;
+            const ringCenter = 0.145 + waveOffset;
+            const ringDist = Math.abs(d - ringCenter);
+            const outerShimmer = Math.abs(d - (0.235 - waveOffset));
+
+            if (ringDist < 0.048) {
+              const flow = Math.floor((angle * 4 + t * 3.5 + col * 0.35 + row * 0.35 + 100) * 1.4);
+              ch = AURA_CHARS_STRONG[Math.abs(flow) % AURA_CHARS_STRONG.length];
+              color = inShockwave ? palette.amber : mouseBoost > 0.25 ? palette.visorGlint : palette.auraBright;
+            } else if (outerShimmer < 0.026) {
+              const flow = Math.floor((angle * 3 - t * 2.4 + col * 0.25 + 100) * 1.2);
+              const pulseMask = Math.sin(angle * 6 + t * 2.8);
+              if (pulseMask > -0.15 || mouseBoost > 0.2 || inShockwave) {
+                ch = AURA_CHARS_SOFT[Math.abs(flow) % AURA_CHARS_SOFT.length];
+                color = inShockwave ? palette.amber : palette.auraDim;
+              }
+            } else if (inShockwave && d < 0.38) {
+              ch = '+';
+              color = palette.amber;
+            }
+          }
+
+          if (!ch) continue;
+          const px = offsetX + (col + 0.5) * cellW + pushX;
+          ctx!.fillStyle = color;
+          ctx!.fillText(ch, px, py + pushY);
+        }
+      }
+    }
+
+    let rafId = 0;
+    let isVisible = true;
+
+    function loop(now: number) {
+      if (!isVisible) return;
+      renderFrame(now);
+      if (!reducedMotion) {
+        rafId = window.requestAnimationFrame(loop);
+      }
+    }
+
+    const visObserver = new IntersectionObserver(
+      (entries) => {
+        isVisible = entries.some((e) => e.isIntersecting);
+        if (isVisible) {
+          window.cancelAnimationFrame(rafId);
+          rafId = window.requestAnimationFrame(loop);
+        } else {
+          window.cancelAnimationFrame(rafId);
+        }
+      },
+      { threshold: 0.05 }
+    );
+    visObserver.observe(canvas);
+
+    reducedMotionQuery.addEventListener('change', (e) => {
+      reducedMotion = e.matches;
+      window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(loop);
+    });
+
+    // Wait briefly for JetBrains Mono to finish loading if available, then kick off 60fps loop
+    if (document.fonts && document.fonts.ready) {
+      void document.fonts.ready.then(() => {
+        resize();
+        renderFrame(performance.now());
+      });
+    }
+    rafId = window.requestAnimationFrame(loop);
+  })();
+</script>
