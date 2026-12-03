@@ -58,13 +58,13 @@ Struct tags on `In` drive schema generation:
 - `description` becomes the JSON Schema `description` shown to the model.
 - `enum` constrains accepted values, for example `enum:"low,medium,high"`.
 
-If your input type implements [`tool.Validator`](https://pkg.go.dev/github.com/ijaidev/gojent/core/tool#Validator) (`Validate() error`), the runtime invokes `Validate()` after JSON decoding and schema validation and before calling `Execute`. Pass `tool.WithStrictSchema(true)` in `Config.SchemaOptions` (or set `Config.Strict: true`) when targeting providers that enforce strict JSON Schemas.
+If your input type implements [`tool.Validator`](https://pkg.go.dev/github.com/ijaidev/gojent/core/tool#Validator) (`Validate() error`), the runtime invokes `Validate()` after JSON decoding and schema validation and before calling `Execute`. When targeting providers that enforce strict JSON Schemas, configure **both** `Config.Strict: true` (marks the tool specification strict) and `Config.SchemaOptions: []tool.SchemaOption{tool.WithStrictSchema(true)}` (emits a strict JSON Schema with `additionalProperties: false` and all properties required).
 
 ## Runtime execution guarantees
 
 When an agent invokes a tool, the runtime enforces four isolation guarantees:
 
-1. **Pre-handler validation:** Invalid JSON or schema mismatches are returned to the model as a tool error (`tool.ErrInvalidInput`); your `Execute` handler never runs.
+1. **Pre-handler validation:** Explicit JSON arguments (including `{}`) are validated against the generated JSON Schema before decoding; mismatches return `tool.ErrInvalidInput` to the model and your `Execute` handler never runs. Empty or `null` arguments mean "no arguments" and skip schema validation (passing the zero value of `In`), so implement [`tool.Validator`](https://pkg.go.dev/github.com/ijaidev/gojent/core/tool#Validator) when a field must be rejected even if the model sends `null` or empty arguments—`Validate()` always runs before `Execute`.
 2. **Panic and cancellation containment:** Panics inside a tool handler are recovered and surfaced as tool errors rather than crashing the process. Context cancellation and timeouts are reported cleanly.
 3. **Default tool timeout:** Each tool call is bounded by `agent.DefaultToolTimeout` (**2 minutes**) when `ToolTimeout` is zero. Override it on `agent.Config.ToolTimeout` or per run with `agent.WithToolTimeout`; set a negative duration to disable the timeout.
 4. **Atomic persistence:** Tool results are grouped into one user message (`llm.ToolResultsMessage`) and persisted together with the assistant tool-call message in a single `Store.Append` call.

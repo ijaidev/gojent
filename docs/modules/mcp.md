@@ -59,13 +59,18 @@ func connectStdioMCP(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	fmt.Println(assistant.Name(), len(mcpTools))
+	resp, err := assistant.Generate(ctx, "List workspace files.")
+	if err != nil {
+		return err
+	}
+	fmt.Println(resp.Text)
 	return nil
 }
 
 func main() {
-	_ = connectStdioMCP
-	log.SetFlags(0)
+	if err := connectStdioMCP(context.Background()); err != nil {
+		log.Fatal(err)
+	}
 }
 ```
 
@@ -102,20 +107,29 @@ func (a tokenAuth) Challenge(_ context.Context, _ *http.Request, _ *http.Respons
 	return mcp.ErrAuthRequired
 }
 
-func connectHTTPMCP(ctx context.Context, apiKey string) ([]mcp.ServerStatus, error) {
+func connectHTTPMCP(ctx context.Context, apiKey string) (*mcp.Client, []mcp.ServerStatus, error) {
 	client := mcp.New()
-	defer func() { _ = client.Close() }()
-
-	return client.Connect(ctx, []mcp.ServerConfig{{
+	statuses, err := client.Connect(ctx, []mcp.ServerConfig{{
 		Name:    "remote",
 		URL:     "https://mcp.example.com/mcp",
 		Headers: map[string]string{"X-API-Key": apiKey},
 		Auth:    tokenAuth{token: "secret-token"},
 	}})
+	if err != nil {
+		_ = client.Close()
+		return nil, nil, err
+	}
+	return client, statuses, nil
 }
 
 func main() {
-	_ = connectHTTPMCP
+	client, statuses, err := connectHTTPMCP(context.Background(), "api-key")
+	if err != nil {
+		return
+	}
+	defer func() { _ = client.Close() }()
+	_, _ = client.Tools()
+	_ = statuses
 }
 ```
 

@@ -347,9 +347,9 @@ func compileBlocks(repoRoot string, blocks []codeBlock) ([]compileFailure, error
 	var workBuf strings.Builder
 	fmt.Fprintf(&workBuf, "go %s\n\nuse (\n", goVersion)
 	for _, dir := range modDirs {
-		fmt.Fprintf(&workBuf, "\t%s\n", dir)
+		fmt.Fprintf(&workBuf, "\t%s\n", strconv.Quote(dir))
 	}
-	fmt.Fprintf(&workBuf, "\t%s\n)\n", snippetsDir)
+	fmt.Fprintf(&workBuf, "\t%s\n)\n", strconv.Quote(snippetsDir))
 	goWorkPath := filepath.Join(tmpRoot, "go.work")
 	if err := os.WriteFile(goWorkPath, []byte(workBuf.String()), 0o644); err != nil {
 		return nil, fmt.Errorf("write go.work: %w", err)

@@ -159,6 +159,26 @@ func TestRunSkipsNoCompileBlocks(t *testing.T) {
 	}
 }
 
+func TestRunHandlesPathsWithSpaces(t *testing.T) {
+	t.Setenv("GOPROXY", "off")
+
+	root := filepath.Join(t.TempDir(), "Go Projects", "gojent")
+	writeDocFile(t, root, "go.mod", "module github.com/ijaidev/gojent\n\ngo 1.25.5\n")
+	writeDocFile(t, root, "core/agent/agent.go", "package agent\n\ntype Config struct{ Name string }\nfunc New(c Config) string { return c.Name }\n")
+	writeDocFile(t, root, "README.md", "```go\n_ = agent.New(agent.Config{Name: \"space-safe\"})\n```\n")
+
+	res, failures, err := run(root)
+	if err != nil {
+		t.Fatalf("run() error = %v", err)
+	}
+	if len(failures) != 0 {
+		t.Fatalf("run() failures = %d:\n%s", len(failures), joinFailures(failures))
+	}
+	if res.compiled != 1 {
+		t.Fatalf("compiled = %d, want 1", res.compiled)
+	}
+}
+
 func newSyntheticGojentRepo(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
