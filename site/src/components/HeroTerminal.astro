@@ -1,0 +1,481 @@
+---
+import { ASCII_FRAMES, type HeroMode } from '../lib/ascii-frames';
+
+const INITIAL_MODE: HeroMode = 'gojent';
+const INITIAL_STATIC_FRAME = 2;
+
+const MODE_TABS: Array<{ id: HeroMode; label: string; isAlert?: boolean }> = [
+  { id: 'gojent', label: '00-Gojent' },
+  { id: 'alert', label: 'rm -rf /', isAlert: true },
+  { id: 'no-yaml', label: 'No YAML' },
+];
+
+const QUICK_COMMANDS = ['deps', 'policy', 'help'] as const;
+---
+
+<div
+  class="hero-terminal overflow-hidden rounded-[var(--radius-lg)] border border-border-strong bg-terminal text-[#eef3f8]"
+  data-hero-terminal
+>
+  <!-- Terminal Chrome + Mode Tabs -->
+  <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[#202a35] bg-[#0b0e14] px-3.5 py-2.5 sm:px-4">
+    <div class="flex min-w-0 items-center gap-2.5">
+      <span
+        data-hero-led
+        aria-hidden="true"
+        class="h-2 w-2 shrink-0 rounded-full bg-[#2dd4bf] transition-colors"
+      ></span>
+      <span
+        data-hero-title
+        class="truncate font-mono text-xs text-[#a9b6c5]"
+        translate="no"
+      >
+        gojent — agent://00-go
+      </span>
+    </div>
+
+    <div class="flex flex-wrap items-center gap-1.5">
+      <div role="tablist" aria-label="Hero terminal modes" class="flex items-center gap-1">
+        {
+          MODE_TABS.map((tab, index) => (
+            <button
+              id={`hero-mode-tab-${tab.id}`}
+              type="button"
+              role="tab"
+              aria-selected={index === 0 ? 'true' : 'false'}
+              aria-controls={`hero-mode-note-${tab.id}`}
+              tabindex={index === 0 ? 0 : -1}
+              data-hero-mode-btn={tab.id}
+              data-is-alert={tab.isAlert ? 'true' : 'false'}
+              class:list={[
+                'rounded-[var(--radius-sm)] border px-2.5 py-1 font-mono text-xs transition-colors',
+                index === 0
+                  ? 'border-[#2dd4bf]/60 bg-[#121a24] text-[#5eead4]'
+                  : 'border-transparent text-[#a9b6c5] hover:border-[#314050] hover:text-[#eef3f8]',
+              ]}
+              translate="no"
+            >
+              {tab.label}
+            </button>
+          ))
+        }
+      </div>
+
+      <button
+        type="button"
+        data-hero-pause
+        aria-pressed="false"
+        aria-label="Pause ASCII animation"
+        class="rounded-[var(--radius-sm)] border border-[#202a35] bg-[#0d1218] px-2 py-1 font-mono text-xs text-[#a9b6c5] transition-colors hover:border-[#314050] hover:text-[#eef3f8]"
+      >
+        Pause
+      </button>
+    </div>
+  </div>
+
+  <!-- Ghostty-Density ASCII Art Stage -->
+  <div class="overflow-x-auto px-2.5 py-3.5 sm:px-4 sm:py-4">
+    <pre
+      data-hero-stage
+      aria-label="Animated Ghostty-density ASCII artwork of Gojent secret-agent gopher"
+      class="hero-ascii mx-auto w-max font-mono text-[9px] leading-[1.2] tracking-normal whitespace-pre select-none sm:text-[10.5px] md:text-[11.5px]"
+      translate="no"
+      set:html={ASCII_FRAMES[INITIAL_MODE][INITIAL_STATIC_FRAME]}
+    />
+  </div>
+
+  <!-- Mode Telemetry & Deadpan Log -->
+  <div class="border-t border-[#202a35] bg-[#090c10] px-3.5 py-3 font-mono text-xs leading-relaxed sm:px-4">
+    <div
+      id="hero-mode-note-gojent"
+      role="tabpanel"
+      aria-labelledby="hero-mode-tab-gojent"
+      data-hero-note="gojent"
+      class="flex flex-wrap items-center justify-between gap-2 text-[#a9b6c5]"
+    >
+      <span translate="no">
+        <span class="text-[#2dd4bf]">stream: ok</span>
+        <span class="text-[#6c7c8e]"> · </span>
+        <span>4 core pkgs</span>
+        <span class="text-[#6c7c8e]"> · </span>
+        <span>0 root deps</span>
+        <span class="text-[#6c7c8e]"> · </span>
+        <span class="text-[#eef3f8]">fail-closed</span>
+      </span>
+      <span class="text-[#6c7c8e]" translate="no">agent.New(Config&#123;Model, Tools&#125;)</span>
+    </div>
+
+    <div
+      id="hero-mode-note-alert"
+      role="tabpanel"
+      aria-labelledby="hero-mode-tab-alert"
+      data-hero-note="alert"
+      hidden
+      class="space-y-1"
+      translate="no"
+    >
+      <div>
+        <span class="text-[#6c7c8e]">model  → </span>
+        <span class="text-[#eef3f8]">execute_command("rm -rf / --no-preserve-root")</span>
+      </div>
+      <div>
+        <span class="text-[#6c7c8e]">policy → </span>
+        <span class="text-[#a9b6c5]">Annotations&#123;Destructive: true&#125; ⇒ </span>
+        <span class="font-semibold text-[#fbbf24]">agent.Ask</span>
+      </div>
+      <div>
+        <span class="text-[#6c7c8e]">gate   → </span>
+        <span class="text-[#a9b6c5]">no Approver ⇒ </span>
+        <span class="font-semibold text-[#f87171]">DENIED</span>
+      </div>
+      <div>
+        <span class="text-[#6c7c8e]">agent  → </span>
+        <span class="text-[#fbbf24]">"Nice try, LLM. Gojent failed closed."</span>
+      </div>
+    </div>
+
+    <div
+      id="hero-mode-note-no-yaml"
+      role="tabpanel"
+      aria-labelledby="hero-mode-tab-no-yaml"
+      data-hero-note="no-yaml"
+      hidden
+      class="space-y-1"
+      translate="no"
+    >
+      <div>
+        <span class="text-[#6c7c8e]">them: </span>
+        <span class="text-[#a9b6c5]">14-file AbstractGraphNodeFactory.yaml</span>
+      </div>
+      <div>
+        <span class="text-[#6c7c8e]">you:  </span>
+        <span class="text-[#5eead4]">agent.New(agent.Config&#123;Model, Tools&#125;)</span>
+      </div>
+      <div>
+        <span class="text-[#6c7c8e]">note: </span>
+        <span class="text-[#eef3f8]">"goroutines and if-statements already exist."</span>
+      </div>
+    </div>
+
+    <div
+      data-hero-cli-out
+      aria-live="polite"
+      hidden
+      class="mt-2.5 border-t border-[#202a35] pt-2 text-[#5eead4]"
+      translate="no"
+    ></div>
+  </div>
+
+  <!-- Mini Interactive Command Bar -->
+  <form
+    data-hero-cli
+    class="flex flex-wrap items-center justify-between gap-2 border-t border-[#202a35] bg-[#07090c] px-3.5 py-2.5 sm:px-4"
+  >
+    <div class="flex min-w-0 flex-1 items-center gap-2 font-mono text-xs">
+      <span class="shrink-0 text-[#2dd4bf]" aria-hidden="true" translate="no">$ gojent&gt;</span>
+      <label for="hero-cli-input" class="sr-only">Run Gojent terminal command</label>
+      <input
+        id="hero-cli-input"
+        data-hero-input
+        name="cmd"
+        type="text"
+        autocomplete="off"
+        spellcheck="false"
+        placeholder="rm -rf /, no-yaml, deps, help…"
+        class="min-w-0 flex-1 bg-transparent text-xs text-[#eef3f8] placeholder:text-[#6c7c8e] focus:outline-none"
+      />
+    </div>
+
+    <div class="flex items-center gap-1.5">
+      {
+        QUICK_COMMANDS.map((cmd) => (
+          <button
+            type="button"
+            data-hero-chip={cmd}
+            class="rounded-[var(--radius-sm)] border border-[#202a35] bg-[#0d1218] px-2 py-0.5 font-mono text-xs text-[#a9b6c5] transition-colors hover:border-[#314050] hover:text-[#eef3f8]"
+            translate="no"
+          >
+            {cmd}
+          </button>
+        ))
+      }
+    </div>
+  </form>
+
+  <script
+    type="application/json"
+    data-hero-frames
+    set:html={JSON.stringify(ASCII_FRAMES)}
+  />
+</div>
+
+<style>
+  :global(.hero-ascii .a-t) {
+    color: #0e7490;
+  }
+  :global(.hero-ascii .a-c) {
+    color: #22d3ee;
+  }
+  :global(.hero-ascii .a-g) {
+    color: #eef3f8;
+  }
+  :global(.hero-ascii .a-s) {
+    color: #64748b;
+  }
+  :global(.hero-ascii .a-m) {
+    color: #94a3b8;
+  }
+  :global(.hero-ascii .a-w) {
+    color: #eef3f8;
+  }
+  :global(.hero-ascii .a-d) {
+    color: #334155;
+  }
+  :global(.hero-ascii .a-a) {
+    color: #fbbf24;
+  }
+  :global(.hero-ascii .a-r) {
+    color: #f87171;
+  }
+  :global(.hero-ascii .a-k) {
+    color: #cbd5e1;
+  }
+</style>
+
+<script>
+  (() => {
+    type Mode = 'gojent' | 'alert' | 'no-yaml';
+
+    const MODE_META: Record<Mode, { title: string; aria: string; staticFrame: number }> = {
+      gojent: {
+        title: 'gojent — agent://00-go',
+        aria: 'Animated Ghostty-density ASCII artwork of Gojent secret-agent gopher',
+        staticFrame: 2,
+      },
+      alert: {
+        title: 'gojent — policy://fail-closed',
+        aria: 'Fail-closed policy alert mode blocking destructive rm -rf command',
+        staticFrame: 1,
+      },
+      'no-yaml': {
+        title: 'gojent — plain-go://no-yaml',
+        aria: 'Shaded ASCII coffee mug illustrating ordinary Go without YAML config',
+        staticFrame: 0,
+      },
+    };
+
+    document.querySelectorAll<HTMLElement>('[data-hero-terminal]').forEach((root) => {
+      if (root.dataset.heroReady === 'true') return;
+      root.dataset.heroReady = 'true';
+
+      const framesScript = root.querySelector<HTMLScriptElement>('[data-hero-frames]');
+      const stageEl = root.querySelector<HTMLElement>('[data-hero-stage]');
+      const titleEl = root.querySelector<HTMLElement>('[data-hero-title]');
+      const ledEl = root.querySelector<HTMLElement>('[data-hero-led]');
+      const pauseBtn = root.querySelector<HTMLButtonElement>('[data-hero-pause]');
+      const modeBtns = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-hero-mode-btn]'));
+      const notePanels = Array.from(root.querySelectorAll<HTMLElement>('[data-hero-note]'));
+      const cliForm = root.querySelector<HTMLFormElement>('[data-hero-cli]');
+      const cliInput = root.querySelector<HTMLInputElement>('[data-hero-input]');
+      const cliOut = root.querySelector<HTMLElement>('[data-hero-cli-out]');
+      const chips = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-hero-chip]'));
+
+      if (!framesScript || !stageEl) return;
+
+      let framesData: Record<Mode, string[]>;
+      try {
+        framesData = JSON.parse(framesScript.textContent || '{}') as Record<Mode, string[]>;
+      } catch {
+        return;
+      }
+
+      const reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+      let activeMode: Mode = 'gojent';
+      let frameIndex = MODE_META.gojent.staticFrame;
+      let userPaused = false;
+      let timerId: number | undefined;
+
+      function isReducedMotion(): boolean {
+        return reducedMotionQuery.matches;
+      }
+
+      function renderFrame() {
+        const frames = framesData[activeMode];
+        if (!frames || frames.length === 0 || !stageEl) return;
+        const safeIdx = frameIndex % frames.length;
+        stageEl.innerHTML = frames[safeIdx];
+      }
+
+      function syncPauseControl() {
+        if (!pauseBtn) return;
+        const effectivelyPaused = userPaused || isReducedMotion();
+        pauseBtn.setAttribute('aria-pressed', String(effectivelyPaused));
+        pauseBtn.textContent = effectivelyPaused ? 'Play' : 'Pause';
+        pauseBtn.setAttribute(
+          'aria-label',
+          effectivelyPaused ? 'Play ASCII animation' : 'Pause ASCII animation'
+        );
+      }
+
+      function restartLoop() {
+        if (timerId !== undefined) {
+          window.clearInterval(timerId);
+          timerId = undefined;
+        }
+        syncPauseControl();
+        if (userPaused || isReducedMotion()) {
+          frameIndex = MODE_META[activeMode].staticFrame;
+          renderFrame();
+          return;
+        }
+        timerId = window.setInterval(() => {
+          const frames = framesData[activeMode];
+          if (!frames || frames.length === 0) return;
+          frameIndex = (frameIndex + 1) % frames.length;
+          renderFrame();
+        }, 160);
+      }
+
+      function setMode(mode: Mode, focusTab = false) {
+        activeMode = mode;
+        const meta = MODE_META[mode];
+        frameIndex = meta.staticFrame;
+        renderFrame();
+
+        if (titleEl) titleEl.textContent = meta.title;
+        if (stageEl) stageEl.setAttribute('aria-label', meta.aria);
+
+        if (ledEl) {
+          ledEl.classList.toggle('bg-[#fbbf24]', mode === 'alert');
+          ledEl.classList.toggle('bg-[#2dd4bf]', mode !== 'alert');
+        }
+
+        modeBtns.forEach((btn) => {
+          const selected = btn.dataset.heroModeBtn === mode;
+          const isAlert = btn.dataset.isAlert === 'true';
+          btn.setAttribute('aria-selected', String(selected));
+          btn.tabIndex = selected ? 0 : -1;
+
+          btn.classList.toggle('bg-[#121a24]', selected);
+          btn.classList.toggle('border-[#2dd4bf]/60', selected && !isAlert);
+          btn.classList.toggle('text-[#5eead4]', selected && !isAlert);
+          btn.classList.toggle('border-[#fbbf24]/70', selected && isAlert);
+          btn.classList.toggle('text-[#fbbf24]', selected && isAlert);
+          btn.classList.toggle('border-transparent', !selected);
+          btn.classList.toggle('text-[#a9b6c5]', !selected);
+
+          if (selected && focusTab) btn.focus();
+        });
+
+        notePanels.forEach((panel) => {
+          panel.hidden = panel.dataset.heroNote !== mode;
+        });
+
+        restartLoop();
+      }
+
+      function printCli(message: string, tone: 'teal' | 'amber' = 'teal') {
+        if (!cliOut) return;
+        cliOut.textContent = message;
+        cliOut.hidden = false;
+        cliOut.classList.toggle('text-[#fbbf24]', tone === 'amber');
+        cliOut.classList.toggle('text-[#5eead4]', tone === 'teal');
+      }
+
+      function runCommand(raw: string) {
+        const cmd = raw.trim().toLowerCase();
+        if (!cmd) return;
+
+        if (cmd === '00-gojent' || cmd === 'gojent' || cmd === 'reset') {
+          setMode('gojent');
+          printCli('$ 00-gojent -> stream ready (4 core packages, 0 root deps).');
+          return;
+        }
+        if (cmd === 'rm -rf /' || cmd === 'rm' || cmd === 'alert' || cmd === 'deny') {
+          setMode('alert');
+          printCli('$ rm -rf / -> policy intercepted destructive tool call (fail-closed).', 'amber');
+          return;
+        }
+        if (cmd === 'no-yaml' || cmd === 'no yaml' || cmd === 'yaml' || cmd === 'coffee') {
+          setMode('no-yaml');
+          printCli('$ no-yaml -> goroutines and if-statements already exist.');
+          return;
+        }
+        if (cmd === 'deps' || cmd === 'go.mod') {
+          printCli('$ deps -> go.mod: 0 requires. Just Go 1.25.5 stdlib.');
+          return;
+        }
+        if (cmd === 'policy' || cmd === 'ask') {
+          printCli(
+            '$ policy -> DecisionUnknown => Deny; Ask without Approver => Deny (fail-closed).',
+            'amber'
+          );
+          return;
+        }
+        if (cmd === 'whoami') {
+          printCli('$ whoami -> agent://00-go · runtime: core/agent · posture: fail-closed');
+          return;
+        }
+        if (cmd === 'help' || cmd === '?') {
+          printCli('$ help -> commands: 00-gojent | rm -rf / | no-yaml | deps | policy | clear');
+          return;
+        }
+        if (cmd === 'clear') {
+          if (cliOut) {
+            cliOut.textContent = '';
+            cliOut.hidden = true;
+          }
+          return;
+        }
+
+        printCli(`$ ${cmd} -> unknown command. Try: rm -rf /, no-yaml, deps, policy, help`);
+      }
+
+      modeBtns.forEach((btn, idx) => {
+        btn.addEventListener('click', () => {
+          const target = (btn.dataset.heroModeBtn as Mode) || 'gojent';
+          setMode(target);
+        });
+
+        btn.addEventListener('keydown', (event) => {
+          let nextIdx = -1;
+          if (event.key === 'ArrowRight') nextIdx = (idx + 1) % modeBtns.length;
+          else if (event.key === 'ArrowLeft') nextIdx = (idx - 1 + modeBtns.length) % modeBtns.length;
+          else if (event.key === 'Home') nextIdx = 0;
+          else if (event.key === 'End') nextIdx = modeBtns.length - 1;
+
+          if (nextIdx >= 0) {
+            event.preventDefault();
+            const target = (modeBtns[nextIdx].dataset.heroModeBtn as Mode) || 'gojent';
+            setMode(target, true);
+          }
+        });
+      });
+
+      pauseBtn?.addEventListener('click', () => {
+        userPaused = !userPaused;
+        restartLoop();
+      });
+
+      reducedMotionQuery.addEventListener('change', () => {
+        restartLoop();
+      });
+
+      cliForm?.addEventListener('submit', (event) => {
+        event.preventDefault();
+        if (!cliInput) return;
+        runCommand(cliInput.value);
+        cliInput.value = '';
+      });
+
+      chips.forEach((chip) => {
+        chip.addEventListener('click', () => {
+          const cmd = chip.dataset.heroChip || '';
+          runCommand(cmd);
+        });
+      });
+
+      setMode('gojent');
+    });
+  })();
+</script>
