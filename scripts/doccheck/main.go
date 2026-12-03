@@ -302,7 +302,7 @@ func trimLeadingIndent(s string, maxSpaces int) string {
 	return s[i:]
 }
 
-func parseGoInfo(info string) (isGo bool, noCompile bool) {
+func parseGoInfo(info string) (isGo, noCompile bool) {
 	if info == "" {
 		return false, false
 	}
