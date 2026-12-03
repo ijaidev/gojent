@@ -27,6 +27,8 @@ Full documentation lives at **[gojent.com/docs](https://gojent.com/docs)** (cano
 
 Go 1.25.5 or newer is required.
 
+> **Beta (`v0.x`):** Gojent is pre-`v1.0.0`; minor releases may include breaking changes. Pin explicit versions in `go.mod` and check [`CHANGELOG.md`](CHANGELOG.md) when upgrading.
+
 ```bash
 go get github.com/ijaidev/gojent@latest
 ```

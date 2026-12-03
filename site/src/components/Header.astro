@@ -30,13 +30,24 @@ const isDocs = currentPath === '/docs' || currentPath.startsWith('/docs/');
         )
       }
 
-      <a
-        href="/"
-        class="inline-flex items-center gap-2.5 rounded-[var(--radius-md)] py-1 pr-2 font-display text-base font-semibold tracking-tight text-ink transition-colors hover:text-teal"
-      >
-        <LogoMark size={26} />
-        <span translate="no">gojent</span>
-      </a>
+      <div class="flex min-w-0 items-center gap-2">
+        <a
+          href="/"
+          class="inline-flex shrink-0 items-center gap-2.5 rounded-[var(--radius-md)] py-1 pr-1 font-display text-base font-semibold tracking-tight text-ink transition-colors hover:text-teal"
+        >
+          <LogoMark size={26} />
+          <span translate="no">gojent</span>
+        </a>
+
+        <a
+          href="/docs/guides/development#versioning-and-submodule-tags"
+          title="Pre-1.0 beta — minor releases may include breaking changes"
+          aria-label="Pre-1.0 beta versioning policy"
+          class="inline-flex shrink-0 items-center rounded-[var(--radius-sm)] border border-border bg-surface-2 px-1.5 py-0.5 font-mono text-[11px] font-medium leading-none tracking-wide text-ink-2 transition-colors hover:border-border-strong hover:text-ink"
+        >
+          beta
+        </a>
+      </div>
 
       <nav aria-label="Primary" class="ml-3 hidden items-center gap-1 md:flex">
         <a

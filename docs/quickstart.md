@@ -10,6 +10,8 @@ Gojent is a strongly typed, streaming-first Go agent runtime built around explic
 
 ## Requirements
 
+> **Beta (`v0.x`):** Gojent is pre-`v1.0.0`. Minor releases may introduce breaking changes while APIs settle—pin explicit module versions in `go.mod` and check [Versioning and submodule tags](/docs/guides/development#versioning-and-submodule-tags) and [`CHANGELOG.md`](https://github.com/ijaidev/gojent/blob/main/CHANGELOG.md) before upgrading.
+
 Gojent requires **Go 1.25.5** or newer. Install the root module to get `core/agent`, `core/llm`, `core/tool`, `core/session`, `tools`, and the deterministic `providers/mockllm` model:
 
 ```bash

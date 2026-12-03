@@ -57,7 +57,7 @@ The root module and every child module are versioned independently:
   - `stores/sqlite/vX.Y.Z`, `stores/postgres/vX.Y.Z`
   - `codjent/vX.Y.Z`
 
-Optional modules declare a released root module version in their `go.mod`. Whenever the root core API changes, bump that `go.mod` requirement and tidy dependent modules before tagging them so downstream consumers do not resolve an older core. Until `v1.0.0`, minor versions may introduce breaking changes.
+Optional modules declare a released root module version in their `go.mod`. Whenever the root core API changes, bump that `go.mod` requirement and tidy dependent modules before tagging them so downstream consumers do not resolve an older core. Gojent is currently in **beta (`v0.x`)**: until `v1.0.0`, minor versions may introduce breaking changes, called out explicitly in each module's `CHANGELOG.md`.
 
 ## Changelog and release automation
 

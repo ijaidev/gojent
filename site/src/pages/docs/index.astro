@@ -1,4 +1,5 @@
 ---
+import Callout from '../../components/Callout.astro';
 import DocsLayout from '../../layouts/DocsLayout.astro';
 import { getDocUrl, getGroupedDocs } from '../../lib/docs';
 
@@ -17,6 +18,17 @@ const groupedSections = await getGroupedDocs();
     contracts, one-way module dependencies, and fail-closed policies. Browse installation
     guides, core runtime semantics, and machine-readable specifications below.
   </p>
+
+  <Callout variant="info" title="Beta (v0.x)">
+    <p>
+      Gojent is pre-<code>v1.0.0</code>. Minor releases may include breaking changes while APIs
+      settle—pin explicit versions in <code>go.mod</code> and see{' '}
+      <a href="/docs/guides/development#versioning-and-submodule-tags">
+        Versioning &amp; submodule tags
+      </a>{' '}
+      before upgrading.
+    </p>
+  </Callout>
 
   <div class="mt-8 space-y-8">
     {

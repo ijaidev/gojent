@@ -17,6 +17,8 @@ export const GET: APIRoute = async ({ site }) => {
     '',
     'Gojent has zero third-party dependencies in its root module (`core/agent`, `core/llm`, `core/tool`, `core/session`, `tools`, `providers/mockllm`). Model adapters (`providers/google`, `providers/openai`, `providers/anthropic`), durable stores (`stores/sqlite`, `stores/postgres`), and the `mcp` client live in independent child Go modules.',
     '',
+    'Status: Pre-1.0 beta (`v0.x`). Minor releases before `v1.0.0` may introduce breaking changes; pin explicit module versions in `go.mod` and check `CHANGELOG.md`.',
+    '',
   ];
 
   for (const section of sections) {
