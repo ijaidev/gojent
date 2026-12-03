@@ -1,0 +1,8 @@
+{
+  "name": "gojent",
+  "compatibility_date": "2026-11-29",
+  "assets": {
+    "directory": "./dist",
+    "html_handling": "drop-trailing-slash"
+  }
+}
