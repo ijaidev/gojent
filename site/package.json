@@ -10,10 +10,10 @@
     "check": "astro check && npm run build && node scripts/audit-dist.mjs"
   },
   "dependencies": {
-    "@astrojs/mdx": "^4.3.13",
+    "@astrojs/mdx": "^8.1.6",
     "@astrojs/sitemap": "^3.7.0",
     "@tailwindcss/vite": "^4.1.0",
-    "astro": "^5.17.1",
+    "astro": "^7.4.14",
     "pagefind": "^1.4.0",
     "tailwindcss": "^4.1.0"
   },
