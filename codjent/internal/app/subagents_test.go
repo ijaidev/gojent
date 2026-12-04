@@ -808,20 +808,14 @@ func TestDeleteThreadPreservesThreadWhenSubagentCloseFails(t *testing.T) {
 	childEntered := make(chan struct{})
 	childRelease := make(chan struct{})
 	var releaseOnce sync.Once
-	t.Cleanup(func() {
-		releaseOnce.Do(func() { close(childRelease) })
-	})
 
 	svc, _, _ := newCallbackService(t, AccessFull, workspace, func(_ context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
-		lastUser := ""
-		for i := len(req.Messages) - 1; i >= 0; i-- {
-			if req.Messages[i].Role == llm.RoleUser {
-				lastUser = req.Messages[i].Text()
-				break
-			}
-		}
+		lastUser := lastNonEmptyUserText(req)
 		switch lastUser {
 		case "spawn bg":
+			if _, ok := allCallbackToolResults(req)["c_bg"]; ok {
+				return llm.AssistantMessage("parent done"), llm.FinishReasonStop, nil
+			}
 			return llm.AssistantMessageWithParts(llm.NewToolCallPart(llm.ToolCall{
 				CallID: "c_bg",
 				Name:   "subagent_spawn",
@@ -835,6 +829,9 @@ func TestDeleteThreadPreservesThreadWhenSubagentCloseFails(t *testing.T) {
 			return llm.AssistantMessage("parent done"), llm.FinishReasonStop, nil
 		}
 	})
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(childRelease) })
+	})
 	svc.subagentCloseTimeout = 25 * time.Millisecond
 
 	ctx := context.Background()
@@ -847,8 +844,9 @@ func TestDeleteThreadPreservesThreadWhenSubagentCloseFails(t *testing.T) {
 		t.Fatalf("StartMessage: %v", err)
 	}
 	r := subscribe(t, svc, run.ID)
-	r.drain(t)
+	events := r.drain(t)
 	r.cancel()
+	assertEvent(t, events, EventRunCompleted)
 
 	<-childEntered
 
@@ -877,20 +875,14 @@ func TestUpdateThreadAbortsWorkspaceUpdateWhenSubagentCloseTimesOut(t *testing.T
 	childEntered := make(chan struct{})
 	childRelease := make(chan struct{})
 	var releaseOnce sync.Once
-	t.Cleanup(func() {
-		releaseOnce.Do(func() { close(childRelease) })
-	})
 
 	svc, _, _ := newCallbackService(t, AccessFull, dirA, func(_ context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
-		lastUser := ""
-		for i := len(req.Messages) - 1; i >= 0; i-- {
-			if req.Messages[i].Role == llm.RoleUser {
-				lastUser = req.Messages[i].Text()
-				break
-			}
-		}
+		lastUser := lastNonEmptyUserText(req)
 		switch lastUser {
 		case "spawn bg":
+			if _, ok := allCallbackToolResults(req)["c_bg"]; ok {
+				return llm.AssistantMessage("parent done"), llm.FinishReasonStop, nil
+			}
 			return llm.AssistantMessageWithParts(llm.NewToolCallPart(llm.ToolCall{
 				CallID: "c_bg",
 				Name:   "subagent_spawn",
@@ -904,6 +896,9 @@ func TestUpdateThreadAbortsWorkspaceUpdateWhenSubagentCloseTimesOut(t *testing.T
 			return llm.AssistantMessage("parent done"), llm.FinishReasonStop, nil
 		}
 	})
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(childRelease) })
+	})
 	svc.subagentCloseTimeout = 25 * time.Millisecond
 
 	ctx := context.Background()
@@ -916,8 +911,9 @@ func TestUpdateThreadAbortsWorkspaceUpdateWhenSubagentCloseTimesOut(t *testing.T
 		t.Fatalf("StartMessage: %v", err)
 	}
 	r := subscribe(t, svc, run.ID)
-	r.drain(t)
+	events := r.drain(t)
 	r.cancel()
+	assertEvent(t, events, EventRunCompleted)
 
 	<-childEntered
 
@@ -949,20 +945,14 @@ func TestDeleteThreadBlocksConcurrentRunDuringClose(t *testing.T) {
 	childCloseObserved := make(chan struct{})
 	childRelease := make(chan struct{})
 	var releaseOnce sync.Once
-	t.Cleanup(func() {
-		releaseOnce.Do(func() { close(childRelease) })
-	})
 
 	svc, _, _ := newCallbackService(t, AccessFull, workspace, func(ctx context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
-		lastUser := ""
-		for i := len(req.Messages) - 1; i >= 0; i-- {
-			if req.Messages[i].Role == llm.RoleUser {
-				lastUser = req.Messages[i].Text()
-				break
-			}
-		}
+		lastUser := lastNonEmptyUserText(req)
 		switch lastUser {
 		case "spawn bg":
+			if _, ok := allCallbackToolResults(req)["c_bg"]; ok {
+				return llm.AssistantMessage("parent done"), llm.FinishReasonStop, nil
+			}
 			return llm.AssistantMessageWithParts(llm.NewToolCallPart(llm.ToolCall{
 				CallID: "c_bg",
 				Name:   "subagent_spawn",
@@ -978,6 +968,9 @@ func TestDeleteThreadBlocksConcurrentRunDuringClose(t *testing.T) {
 			return llm.AssistantMessage("parent done"), llm.FinishReasonStop, nil
 		}
 	})
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(childRelease) })
+	})
 	svc.subagentCloseTimeout = 500 * time.Millisecond
 
 	ctx := context.Background()
@@ -990,8 +983,9 @@ func TestDeleteThreadBlocksConcurrentRunDuringClose(t *testing.T) {
 		t.Fatalf("StartMessage: %v", err)
 	}
 	r := subscribe(t, svc, run.ID)
-	r.drain(t)
+	events := r.drain(t)
 	r.cancel()
+	assertEvent(t, events, EventRunCompleted)
 
 	<-childEntered
 
@@ -1095,27 +1089,14 @@ func TestDeleteThreadRetryKeepsGuardAfterCloseTimeout(t *testing.T) {
 	childExited := make(chan struct{})
 	var childStarted atomic.Bool
 	var releaseOnce sync.Once
-	t.Cleanup(func() {
-		releaseOnce.Do(func() { close(childRelease) })
-		if childStarted.Load() {
-			select {
-			case <-childExited:
-			case <-time.After(2 * time.Second):
-				t.Errorf("timed out waiting for child callback to exit")
-			}
-		}
-	})
 
 	svc, _, _ := newCallbackService(t, AccessFull, workspace, func(ctx context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
-		lastUser := ""
-		for i := len(req.Messages) - 1; i >= 0; i-- {
-			if req.Messages[i].Role == llm.RoleUser {
-				lastUser = req.Messages[i].Text()
-				break
-			}
-		}
+		lastUser := lastNonEmptyUserText(req)
 		switch lastUser {
 		case "spawn bg":
+			if _, ok := allCallbackToolResults(req)["c_bg"]; ok {
+				return llm.AssistantMessage("parent done"), llm.FinishReasonStop, nil
+			}
 			return llm.AssistantMessageWithParts(llm.NewToolCallPart(llm.ToolCall{
 				CallID: "c_bg",
 				Name:   "subagent_spawn",
@@ -1132,6 +1113,16 @@ func TestDeleteThreadRetryKeepsGuardAfterCloseTimeout(t *testing.T) {
 			return llm.AssistantMessage("parent done"), llm.FinishReasonStop, nil
 		}
 	})
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(childRelease) })
+		if childStarted.Load() {
+			select {
+			case <-childExited:
+			case <-time.After(2 * time.Second):
+				t.Errorf("timed out waiting for child callback to exit")
+			}
+		}
+	})
 	svc.subagentCloseTimeout = 30 * time.Millisecond
 
 	ctx := context.Background()
@@ -1144,8 +1135,9 @@ func TestDeleteThreadRetryKeepsGuardAfterCloseTimeout(t *testing.T) {
 		t.Fatalf("StartMessage: %v", err)
 	}
 	r := subscribe(t, svc, run.ID)
-	r.drain(t)
+	events := r.drain(t)
 	r.cancel()
+	assertEvent(t, events, EventRunCompleted)
 
 	select {
 	case <-childEntered:
@@ -1224,6 +1216,9 @@ func TestServiceCloseCoordinatesWithInFlightUpdateThreadSubagentClose(t *testing
 		}
 		switch lastUser {
 		case "spawn bg":
+			if _, ok := allCallbackToolResults(req)["c_bg"]; ok {
+				return llm.AssistantMessage("parent done"), llm.FinishReasonStop, nil
+			}
 			return llm.AssistantMessageWithParts(llm.NewToolCallPart(llm.ToolCall{
 				CallID: "c_bg",
 				Name:   "subagent_spawn",
@@ -1274,8 +1269,9 @@ func TestServiceCloseCoordinatesWithInFlightUpdateThreadSubagentClose(t *testing
 		t.Fatalf("StartMessage: %v", err)
 	}
 	r := subscribe(t, svc, run.ID)
-	r.drain(t)
+	events := r.drain(t)
 	r.cancel()
+	assertEvent(t, events, EventRunCompleted)
 
 	select {
 	case <-childEntered:
@@ -1345,21 +1341,14 @@ func TestSessionSubagentsCloseCoordinatesConcurrentCalls(t *testing.T) {
 	childExited := make(chan struct{})
 	var childStarted atomic.Bool
 	var releaseOnce sync.Once
-	t.Cleanup(func() {
-		releaseOnce.Do(func() { close(childRelease) })
-		if childStarted.Load() {
-			select {
-			case <-childExited:
-			case <-time.After(2 * time.Second):
-				t.Errorf("timed out waiting for child callback to exit")
-			}
-		}
-	})
 
 	svc, _, _ := newCallbackService(t, AccessFull, workspace, func(ctx context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
 		lastUser := lastNonEmptyUserText(req)
 		switch lastUser {
 		case "spawn bg":
+			if _, ok := allCallbackToolResults(req)["c_bg"]; ok {
+				return llm.AssistantMessage("parent done"), llm.FinishReasonStop, nil
+			}
 			return llm.AssistantMessageWithParts(llm.NewToolCallPart(llm.ToolCall{
 				CallID: "c_bg",
 				Name:   "subagent_spawn",
@@ -1376,6 +1365,16 @@ func TestSessionSubagentsCloseCoordinatesConcurrentCalls(t *testing.T) {
 			return llm.AssistantMessage("parent done"), llm.FinishReasonStop, nil
 		}
 	})
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(childRelease) })
+		if childStarted.Load() {
+			select {
+			case <-childExited:
+			case <-time.After(2 * time.Second):
+				t.Errorf("timed out waiting for child callback to exit")
+			}
+		}
+	})
 
 	ctx := context.Background()
 	thread, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: workspace, AccessMode: AccessFull})
@@ -1387,8 +1386,9 @@ func TestSessionSubagentsCloseCoordinatesConcurrentCalls(t *testing.T) {
 		t.Fatalf("StartMessage: %v", err)
 	}
 	r := subscribe(t, svc, run.ID)
-	r.drain(t)
+	events := r.drain(t)
 	r.cancel()
+	assertEvent(t, events, EventRunCompleted)
 
 	select {
 	case <-childEntered:
@@ -1434,22 +1434,15 @@ func TestUpdateThreadCloseTimeoutDrainsAndRecoversFreshHost(t *testing.T) {
 	childExited := make(chan struct{})
 	var childStarted atomic.Bool
 	var releaseOnce sync.Once
-	t.Cleanup(func() {
-		releaseOnce.Do(func() { close(childRelease) })
-		if childStarted.Load() {
-			select {
-			case <-childExited:
-			case <-time.After(2 * time.Second):
-				t.Errorf("timed out waiting for child callback to exit")
-			}
-		}
-	})
 
 	svc, _, _ := newCallbackService(t, AccessFull, dirA, func(ctx context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
 		lastUser := lastNonEmptyUserText(req)
 		results := allCallbackToolResults(req)
 		switch lastUser {
 		case "spawn bg":
+			if _, ok := results["c_bg"]; ok {
+				return llm.AssistantMessage("parent done"), llm.FinishReasonStop, nil
+			}
 			return llm.AssistantMessageWithParts(llm.NewToolCallPart(llm.ToolCall{
 				CallID: "c_bg",
 				Name:   "subagent_spawn",
@@ -1480,6 +1473,16 @@ func TestUpdateThreadCloseTimeoutDrainsAndRecoversFreshHost(t *testing.T) {
 			return llm.AssistantMessage("parent done"), llm.FinishReasonStop, nil
 		}
 	})
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(childRelease) })
+		if childStarted.Load() {
+			select {
+			case <-childExited:
+			case <-time.After(2 * time.Second):
+				t.Errorf("timed out waiting for child callback to exit")
+			}
+		}
+	})
 	svc.subagentCloseTimeout = 30 * time.Millisecond
 	t.Cleanup(func() {
 		svc.subagentCloseTimeout = 2 * time.Second
@@ -1495,8 +1498,9 @@ func TestUpdateThreadCloseTimeoutDrainsAndRecoversFreshHost(t *testing.T) {
 		t.Fatalf("StartMessage: %v", err)
 	}
 	r := subscribe(t, svc, run.ID)
-	r.drain(t)
+	events := r.drain(t)
 	r.cancel()
+	assertEvent(t, events, EventRunCompleted)
 
 	select {
 	case <-childEntered:
@@ -1540,7 +1544,7 @@ func TestUpdateThreadCloseTimeoutDrainsAndRecoversFreshHost(t *testing.T) {
 	}
 	freshReader := subscribe(t, svc, freshRun.ID)
 	defer freshReader.cancel()
-	events := freshReader.drain(t)
+	events = freshReader.drain(t)
 	assertEvent(t, events, EventRunCompleted)
 	detail, err := svc.GetThread(ctx, thread.ID)
 	if err != nil {
@@ -1548,5 +1552,143 @@ func TestUpdateThreadCloseTimeoutDrainsAndRecoversFreshHost(t *testing.T) {
 	}
 	if len(detail.Messages) == 0 || !strings.Contains(detail.Messages[len(detail.Messages)-1].ToLLM().Text(), "fresh parent ok") {
 		t.Fatalf("last thread message = %+v, want %q (subagent spawn must succeed on fresh host)", detail.Messages, "fresh parent ok")
+	}
+}
+
+func TestStartMessageWithRejectsCallerSubagentsWhileDefaultHostDraining(t *testing.T) {
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	childEntered := make(chan struct{})
+	childRelease := make(chan struct{})
+	childExited := make(chan struct{})
+	var childStarted atomic.Bool
+	var releaseOnce sync.Once
+
+	svc, _, _ := newCallbackService(t, AccessFull, dirA, func(ctx context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
+		lastUser := lastNonEmptyUserText(req)
+		results := allCallbackToolResults(req)
+		switch lastUser {
+		case "spawn bg":
+			if _, ok := results["c_bg"]; ok {
+				return llm.AssistantMessage("parent done"), llm.FinishReasonStop, nil
+			}
+			return llm.AssistantMessageWithParts(llm.NewToolCallPart(llm.ToolCall{
+				CallID: "c_bg",
+				Name:   "subagent_spawn",
+				Input:  json.RawMessage(`{"profile":"explorer","prompt":"block bg","background":true}`),
+			})), llm.FinishReasonTool, nil
+		case "block bg":
+			childStarted.Store(true)
+			defer close(childExited)
+			close(childEntered)
+			<-ctx.Done()
+			<-childRelease
+			return llm.AssistantMessage("released"), llm.FinishReasonStop, nil
+		case "use custom host":
+			if res, ok := results["c_custom"]; ok {
+				if res.Status != llm.ToolStatusCompleted {
+					return llm.AssistantMessage("spawn failed: " + res.Text()), llm.FinishReasonStop, nil
+				}
+				return llm.AssistantMessage("custom parent ok"), llm.FinishReasonStop, nil
+			}
+			return llm.AssistantMessageWithParts(llm.NewToolCallPart(llm.ToolCall{
+				CallID: "c_custom",
+				Name:   "subagent_spawn",
+				Input:  json.RawMessage(`{"profile":"explorer","prompt":"custom child"}`),
+			})), llm.FinishReasonTool, nil
+		case "custom child":
+			return llm.AssistantMessage("custom child ok"), llm.FinishReasonStop, nil
+		default:
+			return llm.AssistantMessage("parent done"), llm.FinishReasonStop, nil
+		}
+	})
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(childRelease) })
+		if childStarted.Load() {
+			select {
+			case <-childExited:
+			case <-time.After(2 * time.Second):
+				t.Errorf("timed out waiting for child callback to exit")
+			}
+		}
+	})
+	svc.subagentCloseTimeout = 30 * time.Millisecond
+	t.Cleanup(func() {
+		svc.subagentCloseTimeout = 2 * time.Second
+	})
+
+	ctx := context.Background()
+	thread, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: dirA, AccessMode: AccessFull})
+	if err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+	run, err := svc.StartMessage(ctx, thread.ID, "spawn bg")
+	if err != nil {
+		t.Fatalf("StartMessage: %v", err)
+	}
+	r := subscribe(t, svc, run.ID)
+	events := r.drain(t)
+	r.cancel()
+	assertEvent(t, events, EventRunCompleted)
+
+	select {
+	case <-childEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for background child to start")
+	}
+
+	if _, err := svc.UpdateThread(ctx, thread.ID, UpdateThreadInput{Cwd: &dirB}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("UpdateThread err = %v, want context.DeadlineExceeded", err)
+	}
+
+	customHost, err := svc.NewSessionSubagents(SessionSubagentConfig{
+		ParentThreadID: thread.ID,
+		Cwd:            dirB,
+	})
+	if err != nil {
+		t.Fatalf("NewSessionSubagents: %v", err)
+	}
+	t.Cleanup(func() { _ = customHost.Close(context.Background()) })
+
+	// While default host is draining, StartMessageWith with caller-supplied Subagents must still reject.
+	if _, err := svc.StartMessageWith(ctx, thread.ID, StartMessageInput{
+		Content:   "use custom host",
+		Subagents: customHost,
+	}); !errors.Is(err, ErrThreadBusy) {
+		t.Fatalf("StartMessageWith with caller Subagents while draining err = %v, want ErrThreadBusy", err)
+	}
+
+	// Once drained, StartMessageWith with caller-supplied Subagents succeeds.
+	releaseOnce.Do(func() { close(childRelease) })
+	select {
+	case <-childExited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for draining child to exit")
+	}
+	svc.subagentsMu.Lock()
+	draining := append([]*SessionSubagents(nil), svc.drainingSubagents[thread.ID]...)
+	svc.subagentsMu.Unlock()
+	for _, host := range draining {
+		closeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		if closeErr := host.Close(closeCtx); closeErr != nil {
+			cancel()
+			t.Fatalf("draining host Close: %v", closeErr)
+		}
+		cancel()
+	}
+
+	afterRun, err := svc.StartMessageWith(ctx, thread.ID, StartMessageInput{
+		Content:   "use custom host",
+		Subagents: customHost,
+	})
+	if err != nil {
+		t.Fatalf("StartMessageWith after drain: %v", err)
+	}
+	afterReader := subscribe(t, svc, afterRun.ID)
+	defer afterReader.cancel()
+	afterEvents := afterReader.drain(t)
+	assertEvent(t, afterEvents, EventRunCompleted)
+	if got := len(customHost.Manager().List()); got != 1 {
+		t.Fatalf("customHost subagent count = %d, want 1", got)
 	}
 }

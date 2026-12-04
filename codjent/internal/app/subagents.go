@@ -239,30 +239,41 @@ func (h *SessionSubagents) Close(ctx context.Context) error {
 		if h.closeDone == nil {
 			h.closeDone = make(chan struct{})
 		}
+		h.closed = true
+		execSets := h.execTools
+		h.execTools = nil
 		done := h.closeDone
 		h.mu.Unlock()
 
 		go func() {
-			var closeErr error
-			if h.tools != nil {
-				closeErr = h.tools.Close(context.Background())
-			} else if h.manager != nil {
-				closeErr = h.manager.Close(context.Background())
-			}
+			var (
+				wg       sync.WaitGroup
+				toolsErr error
+				execErr  error
+			)
 
-			h.mu.Lock()
-			h.closed = true
-			execSets := h.execTools
-			h.execTools = nil
-			h.mu.Unlock()
-
-			for _, set := range execSets {
-				if set != nil {
-					closeErr = errors.Join(closeErr, set.Close(context.Background()))
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if h.tools != nil {
+					toolsErr = h.tools.Close(context.Background())
+				} else if h.manager != nil {
+					toolsErr = h.manager.Close(context.Background())
 				}
-			}
+			}()
 
-			h.closeErr = closeErr
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for _, set := range execSets {
+					if set != nil {
+						execErr = errors.Join(execErr, set.Close(context.Background()))
+					}
+				}
+			}()
+
+			wg.Wait()
+			h.closeErr = errors.Join(toolsErr, execErr)
 			close(done)
 		}()
 	})
@@ -882,11 +893,24 @@ func (s *Service) closeAllThreadSubagents(ctx context.Context) error {
 	s.closingSubagents = make(map[*SessionSubagents]struct{})
 	s.subagentsMu.Unlock()
 
-	var closeErr error
-	for _, host := range hosts {
-		closeErr = errors.Join(closeErr, host.Close(ctx))
+	return errors.Join(closeSubagentHosts(ctx, hosts)...)
+}
+
+func closeSubagentHosts(ctx context.Context, hosts []*SessionSubagents) []error {
+	if len(hosts) == 0 {
+		return nil
 	}
-	return closeErr
+	errs := make([]error, len(hosts))
+	var wg sync.WaitGroup
+	for i, host := range hosts {
+		wg.Add(1)
+		go func(idx int, h *SessionSubagents) {
+			defer wg.Done()
+			errs[idx] = h.Close(ctx)
+		}(i, host)
+	}
+	wg.Wait()
+	return errs
 }
 
 // threadSessionStore adapts app.Store onto core/session.Store so subagent runs

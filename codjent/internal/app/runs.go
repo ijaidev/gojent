@@ -309,7 +309,7 @@ func (s *Service) StartMessageWith(ctx context.Context, threadID string, input S
 		s.mu.Unlock()
 		return nil, ErrClosed
 	}
-	if s.deleting[threadID] || s.updating[threadID] || (input.Subagents == nil && s.hasActiveDrainingSubagents(threadID)) {
+	if s.deleting[threadID] || s.updating[threadID] || s.hasActiveDrainingSubagents(threadID) {
 		s.mu.Unlock()
 		return nil, ErrThreadBusy
 	}

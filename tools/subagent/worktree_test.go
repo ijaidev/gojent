@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	osExec "os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -828,5 +830,182 @@ func TestWorktreePartialCleanup_BlocksSendAndRemainsRetryable(t *testing.T) {
 	}
 	if gitBranchExists(t, repoDir, snap.Branch) {
 		t.Fatalf("expected branch %q deleted after retry", snap.Branch)
+	}
+}
+
+func TestWorktreeCleanup_LockedWorktreeRemainsUsable(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	repoDir := initTestGitRepo(t)
+	wtRoot := filepath.Join(t.TempDir(), "wt")
+	wsProvider, err := subagent.NewGitWorktreeProvider(subagent.GitWorktreeConfig{
+		RepoDir:      repoDir,
+		WorktreeRoot: wtRoot,
+	})
+	if err != nil {
+		t.Fatalf("NewGitWorktreeProvider: %v", err)
+	}
+
+	m, err := subagent.NewManager(subagent.ManagerConfig{
+		Workspace: wsProvider,
+		ToolBuilder: func(_ context.Context, req subagent.ToolBuildRequest) ([]tool.Tool, error) {
+			return tools.StandardFilesystemTools(fs.Config{BaseDir: req.Workspace.ResolvedPath})
+		},
+		Profiles: []subagent.Profile{{
+			Name:      "writer",
+			Workspace: subagent.WorkspaceWorktree,
+			Model: &scriptModel{steps: []modelStep{
+				toolCallStep(llm.ToolCall{CallID: "w1", Name: "write_file", Input: json.RawMessage(`{"path":"dirty.txt","content":"v1"}`)}),
+				finalText("dirty-done"),
+				finalText("still-usable"),
+			}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = m.Close(ctx) }()
+
+	snap, err := m.Spawn(ctx, subagent.SpawnInput{Profile: "writer", Prompt: "write"})
+	if err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+
+	runGit(t, repoDir, "worktree", "lock", snap.WorkspacePath)
+	locked := true
+	t.Cleanup(func() {
+		if locked {
+			_ = osExec.Command("git", "-C", repoDir, "worktree", "unlock", snap.WorkspacePath).Run()
+		}
+	})
+
+	if _, err := m.CleanupWorkspace(ctx, snap.SubagentID); err == nil {
+		t.Fatal("expected CleanupWorkspace to fail while worktree is locked")
+	}
+	if _, statErr := os.Stat(filepath.Join(snap.WorkspacePath, "dirty.txt")); statErr != nil {
+		t.Fatalf("expected locked worktree files untouched, stat err=%v", statErr)
+	}
+	statusAfterFail, err := m.Status(snap.SubagentID)
+	if err != nil {
+		t.Fatalf("Status after locked cleanup failure: %v", err)
+	}
+	if strings.HasPrefix(statusAfterFail.WorkspaceSummary, "cleanup failed") {
+		t.Fatalf("WorkspaceSummary = %q, must not mark locked untouched worktree as partially cleaned", statusAfterFail.WorkspaceSummary)
+	}
+
+	sendSnap, err := m.Send(ctx, subagent.SendInput{SubagentID: snap.SubagentID, Prompt: "continue"})
+	if err != nil {
+		t.Fatalf("Send after locked cleanup failure: %v", err)
+	}
+	if sendSnap.Status != subagent.StatusCompleted || sendSnap.Output != "still-usable" {
+		t.Fatalf("Send snapshot = %+v, want completed still-usable", sendSnap)
+	}
+
+	runGit(t, repoDir, "worktree", "unlock", snap.WorkspacePath)
+	locked = false
+	cleaned, err := m.CleanupWorkspace(ctx, snap.SubagentID)
+	if err != nil {
+		t.Fatalf("CleanupWorkspace after unlock: %v", err)
+	}
+	if cleaned.WorkspaceSummary != "cleaned" {
+		t.Fatalf("cleaned WorkspaceSummary = %q, want cleaned", cleaned.WorkspaceSummary)
+	}
+}
+
+func TestWorktreeCleanup_PartialRemoveLeavesDirBehindMarksCleaned(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX shell wrapper for git")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	realGit, err := osExec.LookPath("git")
+	if err != nil {
+		t.Fatalf("LookPath git: %v", err)
+	}
+
+	repoDir := initTestGitRepo(t)
+	wtRoot := filepath.Join(t.TempDir(), "wt")
+	wsProvider, err := subagent.NewGitWorktreeProvider(subagent.GitWorktreeConfig{
+		RepoDir:      repoDir,
+		WorktreeRoot: wtRoot,
+	})
+	if err != nil {
+		t.Fatalf("NewGitWorktreeProvider: %v", err)
+	}
+
+	m, err := subagent.NewManager(subagent.ManagerConfig{
+		Workspace: wsProvider,
+		ToolBuilder: func(_ context.Context, req subagent.ToolBuildRequest) ([]tool.Tool, error) {
+			return tools.StandardFilesystemTools(fs.Config{BaseDir: req.Workspace.ResolvedPath})
+		},
+		Profiles: []subagent.Profile{{
+			Name:      "writer",
+			Workspace: subagent.WorkspaceWorktree,
+			Model: &scriptModel{steps: []modelStep{
+				toolCallStep(llm.ToolCall{CallID: "w1", Name: "write_file", Input: json.RawMessage(`{"path":"dirty.txt","content":"v1"}`)}),
+				finalText("dirty-done"),
+			}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = m.Close(ctx) }()
+
+	snap, err := m.Spawn(ctx, subagent.SpawnInput{Profile: "writer", Prompt: "write"})
+	if err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+
+	binDir := t.TempDir()
+	failMarker := filepath.Join(t.TempDir(), "fail-remove")
+	if err := os.WriteFile(failMarker, []byte("1"), 0o600); err != nil {
+		t.Fatalf("write failMarker: %v", err)
+	}
+	wrapper := fmt.Sprintf(`#!/bin/sh
+if [ -f %q ] && [ "$1" = "-C" ] && [ "$3" = "worktree" ] && [ "$4" = "remove" ] && [ "$5" = "--force" ]; then
+  rm -f "$6/README.md"
+  echo "simulated partial removal failure" >&2
+  exit 1
+fi
+exec %q "$@"
+`, failMarker, realGit)
+	if err := os.WriteFile(filepath.Join(binDir, "git"), []byte(wrapper), 0o755); err != nil {
+		t.Fatalf("write git wrapper: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	if _, err := m.CleanupWorkspace(ctx, snap.SubagentID); err == nil {
+		t.Fatal("expected CleanupWorkspace to fail on simulated partial worktree removal")
+	}
+	if _, statErr := os.Stat(snap.WorkspacePath); statErr != nil {
+		t.Fatalf("expected wtDir to still exist in simulated partial failure, stat err=%v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(snap.WorkspacePath, "README.md")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected README.md deleted inside wtDir, stat err=%v", statErr)
+	}
+
+	statusAfterFail, err := m.Status(snap.SubagentID)
+	if err != nil {
+		t.Fatalf("Status after partial removal: %v", err)
+	}
+	if !strings.HasPrefix(statusAfterFail.WorkspaceSummary, "cleanup failed (retryable): ") {
+		t.Fatalf("WorkspaceSummary = %q, want prefix %q", statusAfterFail.WorkspaceSummary, "cleanup failed (retryable): ")
+	}
+	if _, err := m.Send(ctx, subagent.SendInput{SubagentID: snap.SubagentID, Prompt: "after partial"}); !errors.Is(err, subagent.ErrInvalidInput) {
+		t.Fatalf("Send after partial removal err = %v, want ErrInvalidInput", err)
+	}
+
+	if err := os.Remove(failMarker); err != nil {
+		t.Fatalf("remove failMarker: %v", err)
+	}
+	cleaned, err := m.CleanupWorkspace(ctx, snap.SubagentID)
+	if err != nil {
+		t.Fatalf("CleanupWorkspace retry: %v", err)
+	}
+	if cleaned.WorkspaceSummary != "cleaned" {
+		t.Fatalf("cleaned WorkspaceSummary = %q, want cleaned", cleaned.WorkspaceSummary)
 	}
 }

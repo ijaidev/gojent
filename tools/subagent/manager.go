@@ -2241,7 +2241,12 @@ func (m *Manager) scanWaitTargets(ids []string, prev []waitTarget) (waitScanResu
 		allDone:   true,
 	}
 	for i, id := range ids {
-		if i < len(prev) && !prev[i].waitingCleanup && prev[i].runDone != nil && isChannelClosed(prev[i].runDone.done) {
+		if i < len(prev) && !prev[i].running {
+			res.targets[i] = prev[i]
+			res.anyDone = true
+			continue
+		}
+		if i < len(prev) && prev[i].running && !prev[i].waitingCleanup && prev[i].runDone != nil && isChannelClosed(prev[i].runDone.done) {
 			res.targets[i] = waitTarget{
 				id:          id,
 				running:     false,
@@ -2251,17 +2256,13 @@ func (m *Manager) scanWaitTargets(ids []string, prev []waitTarget) (waitScanResu
 			res.anyDone = true
 			continue
 		}
-		if i < len(prev) && prev[i].waitingCleanup && prev[i].cleanResult != nil && isChannelClosed(prev[i].cleanResult.done) {
-			snap := prev[i].cleanResult.snapshot
-			if s := m.subagents[id]; s != nil {
-				snap = s.snapshotLocked()
-			}
+		if i < len(prev) && prev[i].running && prev[i].waitingCleanup && prev[i].cleanResult != nil && isChannelClosed(prev[i].cleanResult.done) {
 			res.targets[i] = waitTarget{
 				id:             id,
 				running:        false,
 				waitingCleanup: true,
 				cleanResult:    prev[i].cleanResult,
-				initialSnap:    snap,
+				initialSnap:    prev[i].cleanResult.snapshot,
 			}
 			res.anyDone = true
 			continue
@@ -2361,10 +2362,10 @@ func (m *Manager) buildWaitResult(targets []waitTarget, mode string, timerExpire
 			snap = target.initialSnap
 		case target.waitingCleanup:
 			switch {
-			case s != nil:
-				snap = s.snapshotLocked()
 			case target.cleanResult != nil && isChannelClosed(target.cleanResult.done):
 				snap = target.cleanResult.snapshot
+			case s != nil:
+				snap = s.snapshotLocked()
 			default:
 				snap = target.initialSnap
 			}

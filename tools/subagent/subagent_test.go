@@ -2476,7 +2476,15 @@ func TestManager_CleanedParentPrunedStillBlocksInheritedChildSend(t *testing.T) 
 	if err != nil {
 		t.Fatalf("Spawn parent: %v", err)
 	}
-	childID := <-childIDCh
+	if parentSnap.Status != subagent.StatusCompleted {
+		t.Fatalf("parent status = %s, want completed (err=%q)", parentSnap.Status, parentSnap.Error)
+	}
+	var childID string
+	select {
+	case childID = <-childIDCh:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for childID: %v", ctx.Err())
+	}
 	select {
 	case <-childEntered:
 	case <-ctx.Done():

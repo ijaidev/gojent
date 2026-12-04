@@ -399,12 +399,8 @@ func (s *Service) UpdateThread(ctx context.Context, id string, input UpdateThrea
 	}()
 
 	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.closeTimeout())
-	closeErrs := make([]error, len(staleSubagents))
-	var closeErr error
-	for i, sub := range staleSubagents {
-		closeErrs[i] = sub.Close(closeCtx)
-		closeErr = errors.Join(closeErr, closeErrs[i])
-	}
+	closeErrs := closeSubagentHosts(closeCtx, staleSubagents)
+	closeErr := errors.Join(closeErrs...)
 	cancel()
 
 	s.mu.Lock()
@@ -608,12 +604,8 @@ func (s *Service) DeleteThread(ctx context.Context, id string) error {
 
 	if len(subs) > 0 {
 		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.closeTimeout())
-		closeErrs := make([]error, len(subs))
-		var closeErr error
-		for i, sub := range subs {
-			closeErrs[i] = sub.Close(closeCtx)
-			closeErr = errors.Join(closeErr, closeErrs[i])
-		}
+		closeErrs := closeSubagentHosts(closeCtx, subs)
+		closeErr := errors.Join(closeErrs...)
 		cancel()
 		s.mu.Lock()
 		for i, sub := range subs {

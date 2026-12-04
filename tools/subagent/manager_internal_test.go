@@ -201,8 +201,16 @@ func TestWaitAny_RetainsCompletedRunAWhenRunBStartsBeforeRescan(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Spawn b: %v", err)
 	}
-	<-runA1Started
-	<-runBStarted
+	select {
+	case <-runA1Started:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for run A1 to start: %v", ctx.Err())
+	}
+	select {
+	case <-runBStarted:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for run B to start: %v", ctx.Err())
+	}
 
 	ids := []string{snapA.SubagentID, snapB.SubagentID}
 	scan, err := m.scanWaitTargets(ids, nil)
@@ -215,12 +223,20 @@ func TestWaitAny_RetainsCompletedRunAWhenRunBStartsBeforeRescan(t *testing.T) {
 
 	// Finish run A1, then immediately start run A2 before rescanning.
 	a1Once.Do(func() { close(runA1Release) })
-	<-scan.targets[0].runDone.done
+	select {
+	case <-scan.targets[0].runDone.done:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for run A1 completion: %v", ctx.Err())
+	}
 
 	if _, err := m.Send(ctx, SendInput{SubagentID: snapA.SubagentID, Prompt: "a2", Background: true}); err != nil {
 		t.Fatalf("Send a2: %v", err)
 	}
-	<-runA2Started
+	select {
+	case <-runA2Started:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for run A2 to start: %v", ctx.Err())
+	}
 
 	rescan, err := m.scanWaitTargets(ids, scan.targets)
 	if err != nil {
@@ -356,14 +372,22 @@ func TestWait_CanceledAfterExplicitCleanupReturnsCleanedSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Spawn blocker: %v", err)
 	}
-	<-t2Entered
+	select {
+	case <-t2Entered:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for blocker to start: %v", ctx.Err())
+	}
 
 	cleanErrCh := make(chan error, 1)
 	go func() {
 		_, cleanErr := m.CleanupWorkspace(ctx, wtSnap.SubagentID)
 		cleanErrCh <- cleanErr
 	}()
-	<-cleanupEntered
+	select {
+	case <-cleanupEntered:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for cleanup to start: %v", ctx.Err())
+	}
 
 	waitScanned := make(chan struct{})
 	var scanOnce sync.Once
@@ -384,7 +408,11 @@ func TestWait_CanceledAfterExplicitCleanupReturnsCleanedSnapshot(t *testing.T) {
 		waitResCh <- res
 	}()
 
-	<-waitScanned
+	select {
+	case <-waitScanned:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for initial wait scan: %v", ctx.Err())
+	}
 	releaseCleanupOnce.Do(func() { close(cleanupRelease) })
 	if cleanErr := <-cleanErrCh; cleanErr != nil {
 		t.Fatalf("CleanupWorkspace: %v", cleanErr)
@@ -463,8 +491,16 @@ func TestWaitAll_ReportsPrunedTargetCompletion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Spawn p2: %v", err)
 	}
-	<-t1Entered
-	<-t2Entered
+	select {
+	case <-t1Entered:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for p1 to start: %v", ctx.Err())
+	}
+	select {
+	case <-t2Entered:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for p2 to start: %v", ctx.Err())
+	}
 
 	waitScanned := make(chan struct{})
 	var scanOnce sync.Once
@@ -485,11 +521,19 @@ func TestWaitAll_ReportsPrunedTargetCompletion(t *testing.T) {
 	}()
 
 	// Wait until Wait(all) has performed its initial scan before releasing s1 and s2.
-	<-waitScanned
+	select {
+	case <-waitScanned:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for initial wait scan: %v", ctx.Err())
+	}
 
 	r1Once.Do(func() { close(t1Release) })
-	if _, err := m.Wait(ctx, WaitInput{SubagentIDs: []string{s1.SubagentID}, Timeout: 2 * time.Second}); err != nil {
+	s1WaitRes, err := m.Wait(ctx, WaitInput{SubagentIDs: []string{s1.SubagentID}, Timeout: 2 * time.Second})
+	if err != nil {
 		t.Fatalf("Wait s1: %v", err)
+	}
+	if s1WaitRes.TimedOut || len(s1WaitRes.CompletedIDs) != 1 || s1WaitRes.CompletedIDs[0] != s1.SubagentID || s1WaitRes.Snapshots[0].Status != StatusCompleted {
+		t.Fatalf("Wait s1 result = %+v, want s1 completed before releasing s2", s1WaitRes)
 	}
 	r2Once.Do(func() { close(t2Release) })
 
@@ -497,6 +541,9 @@ func TestWaitAll_ReportsPrunedTargetCompletion(t *testing.T) {
 		t.Fatalf("Wait all: %v", waitErr)
 	}
 	waitRes := <-waitResCh
+	if _, err := m.Status(s1.SubagentID); !errors.Is(err, ErrSubagentNotFound) {
+		t.Fatalf("Status(s1) err = %v, want ErrSubagentNotFound (evicted under MaxFinished=1)", err)
+	}
 	if waitRes.TimedOut {
 		t.Fatalf("Wait all TimedOut = true, want false: %+v", waitRes)
 	}
@@ -508,5 +555,299 @@ func TestWaitAll_ReportsPrunedTargetCompletion(t *testing.T) {
 	}
 	if waitRes.Snapshots[1].Status != StatusCompleted || waitRes.Snapshots[1].Output != "p2 done" {
 		t.Fatalf("s2 snapshot = %+v, want completed p2 done", waitRes.Snapshots[1])
+	}
+}
+
+func TestWaitAll_PreservesAlreadyCleanedEntrySnapshotWhenPeerFinishes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	wtPath := t.TempDir()
+	ws := &internalStubWorkspace{
+		prepareFn: func(_ context.Context, _ WorkspaceRequest) (WorkspaceHandle, error) {
+			return WorkspaceHandle{
+				Mode:         WorkspaceWorktree,
+				Path:         wtPath,
+				ResolvedPath: wtPath,
+				WorktreeRoot: wtPath,
+				Isolated:     true,
+			}, nil
+		},
+		inspectFn: func(_ context.Context, handle WorkspaceHandle) (WorkspaceSummary, error) {
+			return WorkspaceSummary{
+				Path:    handle.Path,
+				Dirty:   true,
+				Summary: "1 dirty file(s)",
+			}, nil
+		},
+	}
+
+	bEntered := make(chan struct{})
+	bRelease := make(chan struct{})
+	var releaseBOnce sync.Once
+
+	m, err := NewManager(ManagerConfig{
+		Workspace: ws,
+		Profiles: []Profile{
+			{
+				Name:      "wt",
+				Workspace: WorkspaceWorktree,
+				Model: &internalFuncModel{fn: func(_ context.Context, _ *llm.Request) (*llm.Response, error) {
+					return &llm.Response{Message: llm.AssistantMessage("wt done"), FinishReason: llm.FinishReasonStop}, nil
+				}},
+			},
+			{
+				Name:      "blocker",
+				Workspace: WorkspaceInherit,
+				Model: &internalFuncModel{fn: func(runCtx context.Context, _ *llm.Request) (*llm.Response, error) {
+					close(bEntered)
+					select {
+					case <-bRelease:
+						return &llm.Response{Message: llm.AssistantMessage("b done"), FinishReason: llm.FinishReasonStop}, nil
+					case <-runCtx.Done():
+						return nil, runCtx.Err()
+					}
+				}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() {
+		releaseBOnce.Do(func() { close(bRelease) })
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer closeCancel()
+		if closeErr := m.Close(closeCtx); closeErr != nil {
+			t.Errorf("Manager.Close: %v", closeErr)
+		}
+	}()
+
+	aSnap, err := m.Spawn(ctx, SpawnInput{Profile: "wt", Prompt: "go"})
+	if err != nil {
+		t.Fatalf("Spawn wt: %v", err)
+	}
+	bSnap, err := m.Spawn(ctx, SpawnInput{Profile: "blocker", Prompt: "block", Background: true})
+	if err != nil {
+		t.Fatalf("Spawn blocker: %v", err)
+	}
+	select {
+	case <-bEntered:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for blocker to start: %v", ctx.Err())
+	}
+
+	cleanedSnap, err := m.CleanupWorkspace(ctx, aSnap.SubagentID)
+	if err != nil {
+		t.Fatalf("CleanupWorkspace: %v", err)
+	}
+	if cleanedSnap.WorkspaceSummary != "cleaned" {
+		t.Fatalf("cleaned WorkspaceSummary = %q, want cleaned", cleanedSnap.WorkspaceSummary)
+	}
+
+	waitScanned := make(chan struct{})
+	var scanOnce sync.Once
+	m.waitScanHook = func() {
+		scanOnce.Do(func() { close(waitScanned) })
+	}
+
+	waitResCh := make(chan WaitResult, 1)
+	waitErrCh := make(chan error, 1)
+	go func() {
+		res, waitErr := m.Wait(ctx, WaitInput{
+			SubagentIDs: []string{aSnap.SubagentID, bSnap.SubagentID},
+			Mode:        "all",
+			Timeout:     5 * time.Second,
+		})
+		waitErrCh <- waitErr
+		waitResCh <- res
+	}()
+
+	select {
+	case <-waitScanned:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for initial wait scan: %v", ctx.Err())
+	}
+	releaseBOnce.Do(func() { close(bRelease) })
+
+	if waitErr := <-waitErrCh; waitErr != nil {
+		t.Fatalf("Wait all: %v", waitErr)
+	}
+	waitRes := <-waitResCh
+	if waitRes.TimedOut || len(waitRes.CompletedIDs) != 2 {
+		t.Fatalf("Wait all result = %+v, want both completed without timeout", waitRes)
+	}
+	if waitRes.Snapshots[0].WorkspaceSummary != "cleaned" {
+		t.Fatalf("Snapshots[0].WorkspaceSummary = %q, want cleaned (must not revert to pre-cleanup runDone snapshot)", waitRes.Snapshots[0].WorkspaceSummary)
+	}
+}
+
+func TestWaitAny_CleanupFailureFollowedBySendReturnsCapturedCleanupSnapshot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	wtPath := t.TempDir()
+	cleanupEntered := make(chan struct{})
+	cleanupRelease := make(chan struct{})
+	var releaseCleanupOnce sync.Once
+
+	ws := &internalStubWorkspace{
+		prepareFn: func(_ context.Context, _ WorkspaceRequest) (WorkspaceHandle, error) {
+			return WorkspaceHandle{
+				Mode:         WorkspaceWorktree,
+				Path:         wtPath,
+				ResolvedPath: wtPath,
+				WorktreeRoot: wtPath,
+				Isolated:     true,
+			}, nil
+		},
+		inspectFn: func(_ context.Context, handle WorkspaceHandle) (WorkspaceSummary, error) {
+			return WorkspaceSummary{
+				Path:    handle.Path,
+				Dirty:   true,
+				Summary: "1 dirty file(s)",
+			}, nil
+		},
+		cleanupFn: func(cleanCtx context.Context, _ WorkspaceHandle) error {
+			close(cleanupEntered)
+			select {
+			case <-cleanupRelease:
+				return errors.New("worktree locked")
+			case <-cleanCtx.Done():
+				return cleanCtx.Err()
+			}
+		},
+	}
+
+	var callA atomic.Int32
+	runA2Started := make(chan struct{})
+	runA2Release := make(chan struct{})
+	bEntered := make(chan struct{})
+	bRelease := make(chan struct{})
+	var releaseA2Once, releaseBOnce sync.Once
+
+	m, err := NewManager(ManagerConfig{
+		Workspace: ws,
+		Profiles: []Profile{
+			{
+				Name:      "wt",
+				Workspace: WorkspaceWorktree,
+				Model: &internalFuncModel{fn: func(runCtx context.Context, _ *llm.Request) (*llm.Response, error) {
+					if callA.Add(1) == 1 {
+						return &llm.Response{Message: llm.AssistantMessage("wt-run-1"), FinishReason: llm.FinishReasonStop}, nil
+					}
+					close(runA2Started)
+					select {
+					case <-runA2Release:
+						return &llm.Response{Message: llm.AssistantMessage("wt-run-2"), FinishReason: llm.FinishReasonStop}, nil
+					case <-runCtx.Done():
+						return nil, runCtx.Err()
+					}
+				}},
+			},
+			{
+				Name:      "blocker",
+				Workspace: WorkspaceInherit,
+				Model: &internalFuncModel{fn: func(runCtx context.Context, _ *llm.Request) (*llm.Response, error) {
+					close(bEntered)
+					select {
+					case <-bRelease:
+						return &llm.Response{Message: llm.AssistantMessage("b-done"), FinishReason: llm.FinishReasonStop}, nil
+					case <-runCtx.Done():
+						return nil, runCtx.Err()
+					}
+				}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() {
+		releaseCleanupOnce.Do(func() { close(cleanupRelease) })
+		releaseA2Once.Do(func() { close(runA2Release) })
+		releaseBOnce.Do(func() { close(bRelease) })
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer closeCancel()
+		if closeErr := m.Close(closeCtx); closeErr != nil {
+			t.Errorf("Manager.Close: %v", closeErr)
+		}
+	}()
+
+	aSnap, err := m.Spawn(ctx, SpawnInput{Profile: "wt", Prompt: "run-1"})
+	if err != nil {
+		t.Fatalf("Spawn wt: %v", err)
+	}
+	bSnap, err := m.Spawn(ctx, SpawnInput{Profile: "blocker", Prompt: "block", Background: true})
+	if err != nil {
+		t.Fatalf("Spawn blocker: %v", err)
+	}
+	select {
+	case <-bEntered:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for blocker to start: %v", ctx.Err())
+	}
+
+	cleanErrCh := make(chan error, 1)
+	go func() {
+		_, cleanErr := m.CleanupWorkspace(ctx, aSnap.SubagentID)
+		cleanErrCh <- cleanErr
+	}()
+	select {
+	case <-cleanupEntered:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for cleanup to start: %v", ctx.Err())
+	}
+
+	ids := []string{aSnap.SubagentID, bSnap.SubagentID}
+	scan, err := m.scanWaitTargets(ids, nil)
+	if err != nil {
+		t.Fatalf("scanWaitTargets: %v", err)
+	}
+	if !scan.targets[0].waitingCleanup || scan.targets[0].cleanResult == nil {
+		t.Fatalf("expected target 0 waiting on cleanup, got %+v", scan.targets[0])
+	}
+
+	releaseCleanupOnce.Do(func() { close(cleanupRelease) })
+	if cleanErr := <-cleanErrCh; cleanErr == nil {
+		t.Fatal("expected CleanupWorkspace to fail with locked worktree error")
+	}
+	select {
+	case <-scan.targets[0].cleanResult.done:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for cleanResult.done: %v", ctx.Err())
+	}
+
+	// Immediately start a new run on A before Wait(any) rescans.
+	if _, err := m.Send(ctx, SendInput{SubagentID: aSnap.SubagentID, Prompt: "run-2", Background: true}); err != nil {
+		t.Fatalf("Send run-2: %v", err)
+	}
+	select {
+	case <-runA2Started:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for run-2 to start: %v", ctx.Err())
+	}
+
+	rescan, err := m.scanWaitTargets(ids, scan.targets)
+	if err != nil {
+		t.Fatalf("rescan scanWaitTargets: %v", err)
+	}
+	if !rescan.anyDone {
+		t.Fatal("rescan.anyDone = false, want true when cleanup finished before Send")
+	}
+	res := m.buildWaitResult(rescan.targets, "any", true)
+	if res.TimedOut || len(res.CompletedIDs) != 1 || res.CompletedIDs[0] != aSnap.SubagentID {
+		t.Fatalf("buildWaitResult(rescan) = %+v, want [%s] completed without timeout", res, aSnap.SubagentID)
+	}
+	if res.Snapshots[0].Status != StatusCompleted || res.Snapshots[0].Output != "wt-run-1" {
+		t.Fatalf("rescan Snapshot[0] = %+v, want captured cleanup snapshot wt-run-1", res.Snapshots[0])
+	}
+
+	direct := m.buildWaitResult(scan.targets, "any", true)
+	if direct.TimedOut || len(direct.CompletedIDs) != 1 || direct.CompletedIDs[0] != aSnap.SubagentID {
+		t.Fatalf("buildWaitResult(pre-rescan) = %+v, want [%s] completed without timeout", direct, aSnap.SubagentID)
+	}
+	if direct.Snapshots[0].Status != StatusCompleted || direct.Snapshots[0].Output != "wt-run-1" {
+		t.Fatalf("pre-rescan Snapshot[0] = %+v, want captured cleanup snapshot wt-run-1", direct.Snapshots[0])
 	}
 }

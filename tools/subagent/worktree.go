@@ -8,6 +8,7 @@ import (
 	"os"
 	osExec "os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -298,8 +299,9 @@ func (p *GitWorktreeProvider) Cleanup(ctx context.Context, handle WorkspaceHandl
 	wtRemovedOrMissing := false
 	if wtDir != "" {
 		if _, statErr := os.Stat(wtDir); statErr == nil {
+			before := captureWorktreeState(ctx, wtDir)
 			if _, err := gitOutput(ctx, topLevel, "worktree", "remove", "--force", wtDir); err != nil {
-				if _, missingErr := os.Stat(wtDir); errors.Is(missingErr, os.ErrNotExist) {
+				if worktreeMutatedAfterRemoveFailure(ctx, wtDir, before) {
 					return fmt.Errorf("subagent: remove git worktree (%w): %w", errPartialWorkspaceCleanup, err)
 				}
 				return fmt.Errorf("subagent: remove git worktree: %w", err)
@@ -341,6 +343,64 @@ func worktreeDir(handle WorkspaceHandle) string {
 		return handle.ResolvedPath
 	}
 	return handle.Path
+}
+
+type worktreePreRemoveState struct {
+	gitEntryExists bool
+	entries        []string
+	entriesErr     error
+	status         string
+	statusErr      error
+}
+
+func captureWorktreeState(ctx context.Context, wtDir string) worktreePreRemoveState {
+	_, gitErr := os.Lstat(filepath.Join(wtDir, ".git"))
+	entries, entriesErr := readSortedDirNames(wtDir)
+	status, statusErr := gitOutputRaw(ctx, wtDir, "status", "--porcelain", "-z", "--untracked-files=all")
+	return worktreePreRemoveState{
+		gitEntryExists: gitErr == nil,
+		entries:        entries,
+		entriesErr:     entriesErr,
+		status:         status,
+		statusErr:      statusErr,
+	}
+}
+
+func worktreeMutatedAfterRemoveFailure(ctx context.Context, wtDir string, before worktreePreRemoveState) bool {
+	if _, missingErr := os.Stat(wtDir); errors.Is(missingErr, os.ErrNotExist) {
+		return true
+	}
+	if before.gitEntryExists {
+		if _, gitErr := os.Lstat(filepath.Join(wtDir, ".git")); errors.Is(gitErr, os.ErrNotExist) {
+			return true
+		}
+	}
+	entriesAfter, entriesAfterErr := readSortedDirNames(wtDir)
+	if before.entriesErr != nil || entriesAfterErr != nil || !slices.Equal(before.entries, entriesAfter) {
+		return true
+	}
+	if before.statusErr == nil {
+		checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultCleanupTimeout)
+		defer cancel()
+		statusAfter, statusAfterErr := gitOutputRaw(checkCtx, wtDir, "status", "--porcelain", "-z", "--untracked-files=all")
+		if statusAfterErr != nil || statusAfter != before.status {
+			return true
+		}
+	}
+	return false
+}
+
+func readSortedDirNames(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, len(entries))
+	for i, entry := range entries {
+		names[i] = entry.Name()
+	}
+	slices.Sort(names)
+	return names, nil
 }
 
 func branchExists(ctx context.Context, repoDir, branch string) (bool, error) {
