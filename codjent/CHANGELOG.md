@@ -9,6 +9,34 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 ## [Unreleased]
 
+### Added
+
+- Persisted parent-child thread lineage in SQLite (`parent_thread_id`,
+  `subagent_profile`, `subagent_description`, `subagent_branch`, and
+  `idx_threads_parent` via additive, idempotent migration), omitting child
+  threads from top-level listings by default and recursively deleting
+  descendant threads and messages when a parent thread is deleted.
+- Session-scoped subagent hosting (`app.Service.NewSessionSubagents`) with
+  built-in code-defined `explorer` (read-only) and `worker` profiles plus
+  opt-in capability-attenuated runtime `subagent_define` (capped at `worker`
+  tools and 16 dynamic profiles; workspace/home agent files are not loaded).
+- Git worktree isolation for `workspace: "worktree"` subagents via
+  `subagent.GitWorktreeProvider`, isolated `additionalDirs`, per-worktree `exec`
+  tool cleanup on session close, and permission-gated `subagent_cleanup` in
+  `ask` mode.
+- Native ACP v2 Subagent Sessions:
+  - Causal `subagent_update` announcements on the immediate parent session,
+    `session_message` deliveries for parent-to-child prompts, and
+    `type: "session"` content items on `subagent_spawn`/`subagent_send`/
+    `subagent_wait`/`subagent_status`/`subagent_cancel` tool calls (both live
+    and on `session/resume` `replayFrom: "start"`).
+  - Direct `session/cancel` support on child session IDs, `-32602` rejection on
+    client-initiated `session/prompt`, `session/resume`, `session/fork`,
+    `session/delete`, `session/close`, and `session/set_config_option` for
+    child sessions, child `session/request_permission` gating under `ask` mode
+    (respecting ancestor `plan` mode and session-memory rejections), and
+    nested subagent lineage.
+
 ## [0.4.0] - 2026-12-02
 
 ### Added

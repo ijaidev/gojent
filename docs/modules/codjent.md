@@ -6,7 +6,7 @@ order: 5
 pkg: codjent
 ---
 
-Codjent (`github.com/ijaidev/gojent/codjent`) is an ACP-first local coding agent built on the Gojent runtime to exercise the loop, typed tools, MCP client, policies, and persistence end to end. **Codjent is a sample application, not a supported product**—it omits authentication, multi-tenant isolation, and hosted deployment features, and exists as a concrete reference you can inspect or copy from.
+Codjent (`github.com/ijaidev/gojent/codjent`) is an ACP-first local coding agent built on the Gojent runtime to exercise the loop, typed tools, MCP client, policies, managed subagents, and persistence end to end. **Codjent is a sample application, not a supported product**—it omits authentication, multi-tenant isolation, and hosted deployment features, and exists as a concrete reference you can inspect or copy from.
 
 ## Install and run
 
@@ -33,11 +33,23 @@ On first run, press `a` in the TUI to configure a provider preset (or `c` for a 
 - **ACP v2 stdio server (`codjent acp`):** Newline-delimited JSON-RPC 2.0 over stdin/stdout (diagnostics on stderr) supporting `initialize`, `session/new`, `session/set_config_option`, `session/prompt` (text, PNG/JPEG/WebP images, resources), `session/cancel`, `session/list`, `session/resume`, `session/fork`, `session/delete`, and `session/close`.
 - **Workspace tools & approvals:** Sandboxed filesystem read/write/edit/list/glob/grep tools, foreground-to-background `execute_command` with live output streaming (`terminal_update` / `terminal_output_chunk`), client-supplied stdio/HTTP MCP servers, workspace skills (`<root>/.agents/skills/*/SKILL.md`), `/compact` summarization, and `session/request_permission` approval gates with inline diffs.
 
+## Subagents, thread lineage, and ACP v2 sessions
+
+Every root session in `codjent acp` wires a session-scoped `tools/subagent` host backed by SQLite thread persistence:
+
+- **Persisted thread lineage:** An additive, idempotent SQLite migration adds `parent_thread_id`, `subagent_profile`, `subagent_description`, and `subagent_branch` (indexed by `idx_threads_parent`) to `threads`. Child threads are omitted by default from top-level listings (`session/list`, `ListThreads`), and `session/delete` (`DeleteThread`) recursively deletes all descendant threads and messages in SQLite.
+- **Built-in profiles and dynamic definition:** Codjent defines two built-in Go profiles—`explorer` (read-only `read_file`, `list_files`, `glob_files`, `grep_files`, `AllowNested: false`) and `worker` (filesystem, search, and managed `exec` tools, `AllowNested: true`)—plus capability-attenuated runtime `subagent_define` capped at `worker` tools and 16 dynamic profiles per session. Workspace or home-directory agent files are **not** loaded.
+- **Git worktree isolation:** Subagents using `workspace: "worktree"` run inside isolated git worktrees and temporary branches via `subagent.GitWorktreeProvider` (keeping `additionalDirectories` isolated), with per-worktree `exec` managers closed on session shutdown and `subagent_cleanup` gated in `ask` mode.
+- **Native ACP v2 subagent sessions:**
+  - Child sessions are announced to their immediate parent via `subagent_update` before child updates or tool links, receive prompts via `session_message`, and are linked from `subagent_spawn`/`subagent_send`/`subagent_wait`/`subagent_status`/`subagent_cancel` tool results via `type: "session"` content items (both live and during `session/resume` `replayFrom: "start"`).
+  - Clients can cancel an active child session directly with `session/cancel`, while client-initiated `session/prompt`, `session/resume`, `session/fork`, `session/delete`, `session/close`, and `session/set_config_option` targeting a child session are rejected with JSON-RPC `-32602`.
+  - Under `ask` mode, mutating tool calls inside child and nested grandchild runs trigger `session/request_permission` on the child's `sessionId` while inheriting parent/ancestor `plan` mode blocks and session-memory rejections.
+
 ## Internal layout and configuration
 
 Codjent follows the same one-way dependency rules as the rest of Gojent:
 
-- `codjent/internal/app`: Thread/run lifecycle, approval gate, event log, and transcript persistence contract.
+- `codjent/internal/app`: Thread/run lifecycle, approval gate, subagent host (`NewSessionSubagents`), event log, and transcript persistence contract.
 - `codjent/internal/store/sqlite`: `app.Store` and provider catalog persistence (using `modernc.org/sqlite`).
 - `codjent/internal/provider`: Provider seam, SQLite-backed dynamic catalog, and embedded/cached presets.
 - `codjent/internal/acp`: Stdlib-only ACP v2 stdio server calling `app`, never imported by `app` or `tui`.
