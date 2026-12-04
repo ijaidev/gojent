@@ -1,7 +1,8 @@
-// Command archcheck enforces Gojent's module and package dependency boundaries.
+// Command archcheck enforces Gojent's module boundaries and static repo invariants.
 //
-// It parses imports instead of loading packages, so it is fast, works without a
-// Go workspace, and never downloads modules. Run it from the repository root:
+// It parses Go ASTs without type-checking or loading external packages, so it is
+// fast, works without a Go workspace, and never downloads modules. Run it from
+// the repository root:
 //
 //	go run ./scripts/archcheck
 package main
@@ -9,17 +10,24 @@ package main
 import (
 	"flag"
 	"fmt"
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 )
 
 const modulePath = "github.com/ijaidev/gojent"
+
+var snakeCaseTagRe = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
+
+var requiredModuleRecipes = []string{"test", "vet", "build", "lint", "tidy", "tidy-check"}
 
 type violation struct {
 	file       string
@@ -52,8 +60,8 @@ func main() {
 	_, _ = fmt.Println("archcheck: dependency boundaries are clean")
 }
 
-// run walks root, parses each Go file's imports, and returns every boundary
-// violation it finds. It does not execute or type-check the code.
+// run walks root, parses each Go file's AST, and returns every boundary and
+// repo-invariant violation it finds. It does not execute or type-check the code.
 func run(root string) ([]violation, error) {
 	var violations []violation
 
@@ -71,6 +79,21 @@ func run(root string) ([]violation, error) {
 		})
 	}
 
+	type providerInfo struct {
+		hasGoMod       bool
+		hasTestFiles   bool
+		hasLLMTestRun  bool
+		usesHTTPHeader bool
+	}
+	type storeInfo struct {
+		hasTestFiles      bool
+		hasSessionTestRun bool
+	}
+
+	providers := map[string]*providerInfo{}
+	stores := map[string]*storeInfo{}
+	var subModules []string
+
 	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -81,32 +104,120 @@ func run(root string) ([]violation, error) {
 			}
 			return nil
 		}
-		if !strings.HasSuffix(path, ".go") {
-			return nil
-		}
 
 		rel, err := filepath.Rel(root, path)
 		if err != nil {
 			return err
 		}
 		rel = filepath.ToSlash(rel)
+
+		if entry.Name() == "go.mod" {
+			if rel != "go.mod" {
+				modDir := filepath.ToSlash(filepath.Dir(rel))
+				subModules = append(subModules, modDir)
+				if strings.HasPrefix(modDir, "providers/") && !strings.HasPrefix(modDir, "providers/internal") {
+					name := pathSegment(modDir+"/", "providers/")
+					if providers[name] == nil {
+						providers[name] = &providerInfo{}
+					}
+					providers[name].hasGoMod = true
+				}
+			}
+			if line, found, err := goModContainsTestify(path); err != nil {
+				return err
+			} else if found {
+				violations = append(violations, violation{
+					file:       rel,
+					line:       line,
+					from:       areaFor(rel),
+					importPath: "github.com/stretchr/testify",
+					reason:     "testify is forbidden; use standard library testing",
+				})
+			}
+			return nil
+		}
+
+		if !strings.HasSuffix(path, ".go") {
+			return nil
+		}
+
 		from := areaFor(rel)
+		isTest := strings.HasSuffix(rel, "_test.go")
+
+		if strings.HasPrefix(from, "provider:") {
+			name := strings.TrimPrefix(from, "provider:")
+			if providers[name] == nil {
+				providers[name] = &providerInfo{}
+			}
+			if isTest {
+				providers[name].hasTestFiles = true
+			}
+		}
+		if strings.HasPrefix(from, "store:") {
+			name := strings.TrimPrefix(from, "store:")
+			if stores[name] == nil {
+				stores[name] = &storeInfo{}
+			}
+			if isTest {
+				stores[name].hasTestFiles = true
+			}
+		}
 
 		fset := token.NewFileSet()
-		file, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+		file, err := parser.ParseFile(fset, path, nil, 0)
 		if err != nil {
 			return fmt.Errorf("parse %s: %w", rel, err)
 		}
+
+		var fmtAliases = map[string]bool{}
 		for _, spec := range file.Imports {
 			importPath, err := strconv.Unquote(spec.Path.Value)
 			if err != nil {
 				return fmt.Errorf("%s: unquote import %s: %w", rel, spec.Path.Value, err)
 			}
+			impLine := fset.Position(spec.Pos()).Line
+
+			if importPath == "github.com/stretchr/testify" || strings.HasPrefix(importPath, "github.com/stretchr/testify/") {
+				violations = append(violations, violation{
+					file:       rel,
+					line:       impLine,
+					from:       from,
+					importPath: importPath,
+					reason:     "testify is forbidden; use standard library testing",
+				})
+			}
+
+			if from == "core" && !isTest {
+				if importPath == "log" || importPath == "log/slog" {
+					violations = append(violations, violation{
+						file:       rel,
+						line:       impLine,
+						from:       from,
+						importPath: importPath,
+						reason:     "core must not log; return package-prefixed errors or emit events",
+					})
+				}
+				if importPath == "fmt" {
+					alias := "fmt"
+					if spec.Name != nil {
+						alias = spec.Name.Name
+					}
+					if alias != "_" && alias != "." {
+						fmtAliases[alias] = true
+					}
+				}
+			}
+
+			if strings.HasPrefix(from, "provider:") && !isTest && importPath == modulePath+"/providers/internal/httpheader" {
+				name := strings.TrimPrefix(from, "provider:")
+				providers[name].usesHTTPHeader = true
+			}
+
 			if isThirdParty(importPath) {
 				if stdlibOnly(from) {
 					violations = append(violations, violation{
 						file:       rel,
-						line:       fset.Position(spec.Pos()).Line,
+						line:       impLine,
 						from:       from,
 						importPath: importPath,
 						reason:     "this package must stay standard-library only",
@@ -120,23 +231,149 @@ func run(root string) ([]violation, error) {
 			}
 			violations = append(violations, violation{
 				file:       rel,
-				line:       fset.Position(spec.Pos()).Line,
+				line:       impLine,
 				from:       from,
 				importPath: importPath,
 				reason:     fmt.Sprintf("dependency direction %s -> %s is not allowed", from, to),
 			})
 		}
+
+		// Check AST invariants: no fmt.Print* in core, snake_case JSON tags in core/tools,
+		// and conformance suite calls in providers/stores tests.
+		checkJSONTags := !isTest && (from == "core" || from == "tools") &&
+			!strings.HasPrefix(rel, "core/llm/llmtest/") &&
+			!strings.HasPrefix(rel, "core/session/sessiontest/")
+
+		if (from == "core" && !isTest && len(fmtAliases) > 0) || checkJSONTags ||
+			(isTest && (strings.HasPrefix(from, "provider:") || strings.HasPrefix(from, "store:"))) {
+			ast.Inspect(file, func(n ast.Node) bool {
+				switch node := n.(type) {
+				case *ast.CallExpr:
+					sel, ok := node.Fun.(*ast.SelectorExpr)
+					if !ok {
+						return true
+					}
+					ident, ok := sel.X.(*ast.Ident)
+					if !ok {
+						return true
+					}
+					if from == "core" && !isTest && fmtAliases[ident.Name] {
+						switch sel.Sel.Name {
+						case "Print", "Printf", "Println":
+							violations = append(violations, violation{
+								file:       rel,
+								line:       fset.Position(sel.Pos()).Line,
+								from:       from,
+								importPath: ident.Name + "." + sel.Sel.Name,
+								reason:     "core must not write directly to stdout; return errors or emit events",
+							})
+						}
+					}
+					if isTest && strings.HasPrefix(from, "provider:") && ident.Name == "llmtest" && sel.Sel.Name == "Run" {
+						providers[strings.TrimPrefix(from, "provider:")].hasLLMTestRun = true
+					}
+					if isTest && strings.HasPrefix(from, "store:") && ident.Name == "sessiontest" && sel.Sel.Name == "Run" {
+						stores[strings.TrimPrefix(from, "store:")].hasSessionTestRun = true
+					}
+				case *ast.StructType:
+					if !checkJSONTags || node.Fields == nil {
+						return true
+					}
+					for _, field := range node.Fields.List {
+						if field.Tag == nil || len(field.Names) == 0 {
+							continue
+						}
+						exported := false
+						for _, name := range field.Names {
+							if name.IsExported() {
+								exported = true
+								break
+							}
+						}
+						if !exported {
+							continue
+						}
+						rawTag, uErr := strconv.Unquote(field.Tag.Value)
+						if uErr != nil {
+							continue
+						}
+						jsonTag := reflect.StructTag(rawTag).Get("json")
+						if jsonTag == "" {
+							continue
+						}
+						name := strings.Split(jsonTag, ",")[0]
+						if name == "" || name == "-" {
+							continue
+						}
+						if !snakeCaseTagRe.MatchString(name) {
+							violations = append(violations, violation{
+								file:       rel,
+								line:       fset.Position(field.Tag.Pos()).Line,
+								from:       from,
+								importPath: fmt.Sprintf("json:%q", name),
+								reason:     "public JSON struct tags in core and tools must use snake_case",
+							})
+						}
+					}
+				}
+				return true
+			})
+		}
+
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 
+	// Enforce conformance test suites and shared httpheader in real provider/store trees.
+	for name, info := range providers {
+		if info.hasTestFiles && !info.hasLLMTestRun {
+			violations = append(violations, violation{
+				file:       "providers/" + name,
+				line:       1,
+				from:       "provider:" + name,
+				importPath: modulePath + "/core/llm/llmtest",
+				reason:     "every provider must run llmtest.Run in its test suite",
+			})
+		}
+		if info.hasGoMod && !info.usesHTTPHeader {
+			violations = append(violations, violation{
+				file:       "providers/" + name,
+				line:       1,
+				from:       "provider:" + name,
+				importPath: modulePath + "/providers/internal/httpheader",
+				reason:     "external providers must validate custom HTTP headers with providers/internal/httpheader",
+			})
+		}
+	}
+	for name, info := range stores {
+		if info.hasTestFiles && !info.hasSessionTestRun {
+			violations = append(violations, violation{
+				file:       "stores/" + name,
+				line:       1,
+				from:       "store:" + name,
+				importPath: modulePath + "/core/session/sessiontest",
+				reason:     "every session store must run sessiontest.Run in its test suite",
+			})
+		}
+	}
+
+	// Enforce root justfile module registry and per-module standard recipes when justfile exists.
+	justViolations, err := checkJustfiles(root, subModules)
+	if err != nil {
+		return nil, err
+	}
+	violations = append(violations, justViolations...)
+
 	sort.Slice(violations, func(i, j int) bool {
 		if violations[i].file != violations[j].file {
 			return violations[i].file < violations[j].file
 		}
-		return violations[i].line < violations[j].line
+		if violations[i].line != violations[j].line {
+			return violations[i].line < violations[j].line
+		}
+		return violations[i].reason < violations[j].reason
 	})
 	return violations, nil
 }
@@ -317,4 +554,96 @@ func firstSegment(value string) string {
 		return value[:index]
 	}
 	return value
+}
+
+func goModContainsTestify(path string) (line int, found bool, err error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, false, fmt.Errorf("read %s: %w", path, err)
+	}
+	for i, raw := range strings.Split(string(data), "\n") {
+		if strings.Contains(raw, "github.com/stretchr/testify") {
+			return i + 1, true, nil
+		}
+	}
+	return 0, false, nil
+}
+
+var justModulesRe = regexp.MustCompile(`(?m)^modules\s*:=\s*"([^"]*)"`)
+
+func checkJustfiles(root string, subModules []string) ([]violation, error) {
+	rootJustPath := filepath.Join(root, "justfile")
+	data, err := os.ReadFile(rootJustPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read %s: %w", rootJustPath, err)
+	}
+
+	m := justModulesRe.FindSubmatch(data)
+	if m == nil {
+		return nil, nil
+	}
+	listed := map[string]bool{}
+	for _, field := range strings.Fields(string(m[1])) {
+		listed[field] = true
+	}
+
+	var violations []violation
+	actual := map[string]bool{}
+	for _, dir := range subModules {
+		actual[dir] = true
+		if !listed[dir] {
+			violations = append(violations, violation{
+				file:       "justfile",
+				line:       1,
+				from:       "root",
+				importPath: dir,
+				reason:     "non-root Go module must be listed in root justfile modules",
+			})
+		}
+
+		modJustPath := filepath.Join(root, filepath.FromSlash(dir), "justfile")
+		modJust, err := os.ReadFile(modJustPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				violations = append(violations, violation{
+					file:       dir + "/justfile",
+					line:       1,
+					from:       areaFor(dir + "/go.mod"),
+					importPath: "justfile",
+					reason:     "every non-root Go module must have a justfile with standard recipes",
+				})
+				continue
+			}
+			return nil, fmt.Errorf("read %s: %w", modJustPath, err)
+		}
+		modJustStr := string(modJust)
+		for _, recipe := range requiredModuleRecipes {
+			re := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(recipe) + `\s*:`)
+			if !re.MatchString(modJustStr) {
+				violations = append(violations, violation{
+					file:       dir + "/justfile",
+					line:       1,
+					from:       areaFor(dir + "/go.mod"),
+					importPath: recipe,
+					reason:     fmt.Sprintf("module justfile is missing required %q recipe", recipe),
+				})
+			}
+		}
+	}
+
+	for dir := range listed {
+		if !actual[dir] {
+			violations = append(violations, violation{
+				file:       "justfile",
+				line:       1,
+				from:       "root",
+				importPath: dir,
+				reason:     "root justfile modules lists a directory without a go.mod",
+			})
+		}
+	}
+	return violations, nil
 }

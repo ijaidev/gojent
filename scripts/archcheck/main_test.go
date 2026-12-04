@@ -261,7 +261,7 @@ func TestRunReportsImportViolations(t *testing.T) {
 import _ "github.com/ijaidev/gojent/providers/openai"
 `)
 	writeFile(t, root, "core/third_party.go", `package core
-import _ "github.com/stretchr/testify/assert"
+import _ "github.com/example/thirdparty"
 `)
 	writeFile(t, root, "tools/bad.go", `package tools
 import _ "github.com/ijaidev/gojent/stores/sqlite"
@@ -310,7 +310,7 @@ func TestRunReportsRootRequire(t *testing.T) {
 
 go 1.25.5
 
-require github.com/stretchr/testify v1.10.0
+require github.com/example/thirdparty v1.0.0
 `)
 	writeFile(t, root, "core/ok.go", "package core\n")
 
@@ -326,6 +326,161 @@ require github.com/stretchr/testify v1.10.0
 	}
 	if !strings.Contains(violations[0].reason, "standard-library only") {
 		t.Errorf("violation reason = %q, want the standard-library rule", violations[0].reason)
+	}
+}
+
+func TestRunReportsNoTestify(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	writeFile(t, root, "go.mod", "module github.com/ijaidev/gojent\n\ngo 1.25.5\n")
+	writeFile(t, root, "codjent/go.mod", "module github.com/ijaidev/gojent/codjent\n\ngo 1.25.5\n\nrequire github.com/stretchr/testify v1.10.0\n")
+	writeFile(t, root, "codjent/internal/app/app_test.go", `package app
+import _ "github.com/stretchr/testify/require"
+`)
+
+	violations, err := run(root)
+	if err != nil {
+		t.Fatalf("run() error = %v", err)
+	}
+	if len(violations) != 2 {
+		t.Fatalf("run() violations = %d, want 2:\n%s", len(violations), joinViolations(violations))
+	}
+	for _, v := range violations {
+		if !strings.Contains(v.reason, "testify is forbidden") {
+			t.Errorf("unexpected reason: %v", v)
+		}
+	}
+}
+
+func TestRunReportsCoreLogging(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	writeFile(t, root, "go.mod", "module github.com/ijaidev/gojent\n\ngo 1.25.5\n")
+	writeFile(t, root, "core/agent/bad.go", `package agent
+import (
+	"fmt"
+	"log"
+	"log/slog"
+)
+func bad() {
+	log.Println("x")
+	slog.Info("y")
+	fmt.Println("z")
+}
+`)
+	// Logging in core test files is allowed.
+	writeFile(t, root, "core/agent/ok_test.go", `package agent
+import (
+	"fmt"
+	"log"
+)
+func helper() {
+	log.Println("ok")
+	fmt.Println("ok")
+}
+`)
+
+	violations, err := run(root)
+	if err != nil {
+		t.Fatalf("run() error = %v", err)
+	}
+	if len(violations) != 3 {
+		t.Fatalf("run() violations = %d, want 3:\n%s", len(violations), joinViolations(violations))
+	}
+}
+
+func TestRunReportsNonSnakeCaseJSON(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	writeFile(t, root, "go.mod", "module github.com/ijaidev/gojent\n\ngo 1.25.5\n")
+	writeFile(t, root, "core/llm/types.go", `package llm
+type Good struct {
+	UserID   string `+"`json:\"user_id,omitempty\"`"+`
+	Hidden   string `+"`json:\"-\"`"+`
+	internal string `+"`json:\"camelCaseOK\"`"+`
+}
+type Bad struct {
+	UserID string `+"`json:\"userId\"`"+`
+}
+`)
+	writeFile(t, root, "tools/fs/types.go", `package fs
+type BadToolInput struct {
+	MaxBytes int `+"`json:\"maxBytes\"`"+`
+}
+`)
+	// ACP uses external protocol camelCase and is allowed.
+	writeFile(t, root, "codjent/internal/acp/proto.go", `package acp
+type Req struct {
+	SessionID string `+"`json:\"sessionId\"`"+`
+}
+`)
+
+	violations, err := run(root)
+	if err != nil {
+		t.Fatalf("run() error = %v", err)
+	}
+	if len(violations) != 2 {
+		t.Fatalf("run() violations = %d, want 2:\n%s", len(violations), joinViolations(violations))
+	}
+	joined := joinViolations(violations)
+	if !strings.Contains(joined, "core/llm/types.go") || !strings.Contains(joined, "tools/fs/types.go") {
+		t.Fatalf("unexpected violations:\n%s", joined)
+	}
+}
+
+func TestRunReportsConformanceAndHTTPHeader(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	writeFile(t, root, "go.mod", "module github.com/ijaidev/gojent\n\ngo 1.25.5\n")
+	writeFile(t, root, "providers/acme/go.mod", "module github.com/ijaidev/gojent/providers/acme\n\ngo 1.25.5\n")
+	writeFile(t, root, "providers/acme/acme.go", "package acme\n")
+	writeFile(t, root, "providers/acme/acme_test.go", "package acme\n")
+	writeFile(t, root, "stores/redis/store.go", "package redis\n")
+	writeFile(t, root, "stores/redis/store_test.go", "package redis\n")
+
+	violations, err := run(root)
+	if err != nil {
+		t.Fatalf("run() error = %v", err)
+	}
+	if len(violations) != 3 {
+		t.Fatalf("run() violations = %d, want 3:\n%s", len(violations), joinViolations(violations))
+	}
+	joined := joinViolations(violations)
+	for _, want := range []string{"llmtest.Run", "httpheader", "sessiontest.Run"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("violations missing %q:\n%s", want, joined)
+		}
+	}
+}
+
+func TestRunReportsJustfileMismatch(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	writeFile(t, root, "go.mod", "module github.com/ijaidev/gojent\n\ngo 1.25.5\n")
+	writeFile(t, root, "justfile", "modules := \"mcp ghost\"\n")
+	writeFile(t, root, "mcp/go.mod", "module github.com/ijaidev/gojent/mcp\n\ngo 1.25.5\n")
+	writeFile(t, root, "mcp/justfile", "test:\n\tgo test ./...\n")
+	writeFile(t, root, "stores/sqlite/go.mod", "module github.com/ijaidev/gojent/stores/sqlite\n\ngo 1.25.5\n")
+
+	violations, err := run(root)
+	if err != nil {
+		t.Fatalf("run() error = %v", err)
+	}
+	joined := joinViolations(violations)
+	for _, want := range []string{
+		"non-root Go module must be listed",
+		"must have a justfile",
+		"missing required \"vet\" recipe",
+		"directory without a go.mod",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("violations missing %q:\n%s", want, joined)
+		}
 	}
 }
 

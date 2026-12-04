@@ -3,9 +3,13 @@ package agent_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/ijaidev/gojent/core/agent"
+	"github.com/ijaidev/gojent/core/llm"
+	"github.com/ijaidev/gojent/core/session"
 	"github.com/ijaidev/gojent/core/tool"
 )
 
@@ -115,5 +119,104 @@ func TestGenerateWith_RunToolReplacesAgentTool(t *testing.T) {
 	definitions := model.Calls()[0].Tools
 	if len(definitions) != 1 || definitions[0].Name != "echo" {
 		t.Fatalf("tool definitions = %+v, want one echo", definitions)
+	}
+}
+
+type concurrentModel struct{}
+
+func (concurrentModel) ModelID() string { return "concurrent" }
+
+func (concurrentModel) Info() llm.Info {
+	return llm.Info{
+		Provider: "test",
+		Model:    "concurrent",
+		Features: llm.Features{Tools: true},
+	}
+}
+
+func (concurrentModel) Generate(_ context.Context, req *llm.Request) (*llm.Response, error) {
+	last := req.Messages[len(req.Messages)-1]
+	return &llm.Response{
+		Message:      llm.AssistantMessage("reply:" + last.Text()),
+		FinishReason: llm.FinishReasonStop,
+	}, nil
+}
+
+func TestAgent_ConcurrentRuns(t *testing.T) {
+	t.Parallel()
+
+	a := mustAgent(t, agent.Config{
+		Name:         "shared",
+		Instructions: "immutable",
+		Model:        concurrentModel{},
+		Tools:        []tool.Tool{newEchoTool(t, "echo", nil)},
+	})
+
+	const workers = 16
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+
+	for i := range workers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			store := session.NewMemory()
+			sess := session.Session{
+				ID:         fmt.Sprintf("sess-%d", id),
+				ResourceID: fmt.Sprintf("tenant-%d", id),
+			}
+			prompt := fmt.Sprintf("hello-%d", id)
+			want := "reply:" + prompt
+
+			runOpts := agent.RunOptions{
+				Session: &sess,
+				Store:   store,
+				Budget:  agent.Budget{MaxSteps: 2},
+			}
+
+			if id%2 == 0 {
+				res, err := a.GenerateWith(context.Background(), prompt, runOpts)
+				if err != nil {
+					errs <- fmt.Errorf("worker %d GenerateWith: %w", id, err)
+					return
+				}
+				if res.Text != want {
+					errs <- fmt.Errorf("worker %d GenerateWith text = %q, want %q", id, res.Text, want)
+					return
+				}
+			} else {
+				run, err := a.StreamWith(context.Background(), prompt, runOpts)
+				if err != nil {
+					errs <- fmt.Errorf("worker %d StreamWith: %w", id, err)
+					return
+				}
+				for range run.Events() {
+				}
+				res, err := run.Wait(context.Background())
+				if err != nil {
+					errs <- fmt.Errorf("worker %d StreamWith wait: %w", id, err)
+					return
+				}
+				if res.Text != want {
+					errs <- fmt.Errorf("worker %d StreamWith text = %q, want %q", id, res.Text, want)
+					return
+				}
+			}
+
+			msgs, err := store.Load(context.Background(), sess)
+			if err != nil {
+				errs <- fmt.Errorf("worker %d Load: %w", id, err)
+				return
+			}
+			if len(msgs) != 2 {
+				errs <- fmt.Errorf("worker %d stored messages = %d, want 2", id, len(msgs))
+			}
+		}(i)
+	}
+
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
 	}
 }

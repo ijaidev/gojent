@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SITE_DIR = resolve(__dirname, '..');
+const SRC_DIR = resolve(SITE_DIR, 'src');
 const DIST_DIR = resolve(SITE_DIR, 'dist');
 const DOCS_SRC_DIR = resolve(SITE_DIR, '../docs');
 
@@ -60,6 +61,127 @@ if (!existsSync(wranglerConfigPath)) {
   const wranglerConfig = readFileSync(wranglerConfigPath, 'utf8');
   if (!wranglerConfig.includes('"drop-trailing-slash"')) {
     fail('site/wrangler.jsonc must set assets.html_handling to "drop-trailing-slash"');
+  }
+}
+
+// 1b. Source & design-system invariants (single-source docs, URL config, no UI kits/purple gradients, tokens)
+const astroConfigPath = join(SITE_DIR, 'astro.config.mjs');
+if (!existsSync(astroConfigPath)) {
+  fail('Missing site/astro.config.mjs');
+} else {
+  const astroConfig = readFileSync(astroConfigPath, 'utf8');
+  if (!/trailingSlash:\s*['"]never['"]/.test(astroConfig)) {
+    fail("site/astro.config.mjs must set trailingSlash: 'never'");
+  }
+  if (!/format:\s*['"]directory['"]/.test(astroConfig)) {
+    fail("site/astro.config.mjs must set build.format: 'directory'");
+  }
+}
+
+const pageMarkdownFiles = walkFiles(join(SRC_DIR, 'pages'), (f) => /\.(md|mdx)$/i.test(f));
+for (const mdFile of pageMarkdownFiles) {
+  fail(`Duplicate doc prose under site/src/pages: ${relative(SITE_DIR, mdFile)} (single-source docs live in ../docs/)`);
+}
+
+const pkgJsonPath = join(SITE_DIR, 'package.json');
+if (existsSync(pkgJsonPath)) {
+  const pkg = JSON.parse(readFileSync(pkgJsonPath, 'utf8'));
+  const allDeps = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) };
+  const bannedUIKits = [
+    'bootstrap',
+    'daisyui',
+    '@mui/',
+    '@chakra-ui/',
+    'shadcn',
+    'antd',
+    '@radix-ui/',
+    '@headlessui/',
+    'flowbite',
+    'mantine',
+    'primevue',
+    'vuetify',
+  ];
+  for (const dep of Object.keys(allDeps)) {
+    if (bannedUIKits.some((b) => dep === b || dep.startsWith(b))) {
+      fail(`site/package.json includes banned third-party UI kit "${dep}"`);
+    }
+  }
+}
+
+const bannedStyleRe = /\b(?:from|via|to)-(?:purple|violet|fuchsia|indigo)-\d+|\bbg-clip-text\b/i;
+for (const srcFile of walkFiles(SRC_DIR, (f) => /\.(astro|css|ts|tsx|js|jsx|html)$/i.test(f))) {
+  const srcText = readFileSync(srcFile, 'utf8');
+  const m = srcText.match(bannedStyleRe);
+  if (m) {
+    fail(`${relative(SITE_DIR, srcFile)}: forbidden decorative style "${m[0]}" (no purple gradients or gradient text)`);
+  }
+}
+
+function hexLuminance(hex) {
+  const h = hex.replace('#', '');
+  const r = parseInt(h.slice(0, 2), 16) / 255;
+  const g = parseInt(h.slice(2, 4), 16) / 255;
+  const b = parseInt(h.slice(4, 6), 16) / 255;
+  const lin = (c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+}
+
+const globalCssPath = join(SRC_DIR, 'styles', 'global.css');
+if (!existsSync(globalCssPath)) {
+  fail('Missing site/src/styles/global.css');
+} else {
+  const css = readFileSync(globalCssPath, 'utf8');
+  const requiredTokens = [
+    '--color-canvas',
+    '--color-surface',
+    '--color-surface-2',
+    '--color-terminal',
+    '--color-code',
+    '--color-border',
+    '--color-border-strong',
+    '--color-ink',
+    '--color-ink-2',
+    '--color-ink-3',
+    '--color-teal',
+    '--color-teal-bright',
+    '--color-amber',
+  ];
+  for (const tok of requiredTokens) {
+    if (!css.includes(`${tok}:`)) {
+      fail(`site/src/styles/global.css missing required design token "${tok}"`);
+    }
+  }
+  for (const font of ['Space Grotesk', 'DM Sans', 'JetBrains Mono']) {
+    if (!css.includes(font)) {
+      fail(`site/src/styles/global.css missing required typography family "${font}"`);
+    }
+  }
+  const terminalMatches = [...css.matchAll(/--color-terminal:\s*(#[0-9a-fA-F]{6})\b/g)];
+  if (terminalMatches.length < 2) {
+    fail('site/src/styles/global.css must define --color-terminal hex values for both light and dark themes');
+  }
+  for (const [, hex] of terminalMatches) {
+    if (hexLuminance(hex) >= 0.05) {
+      fail(`site/src/styles/global.css --color-terminal (${hex}) must stay dark in all themes`);
+    }
+  }
+  const proseBlock = css.match(/\.prose-gojent\s*\{([^}]*)\}/);
+  if (!proseBlock) {
+    fail('site/src/styles/global.css missing .prose-gojent container rule');
+  } else {
+    const measureMatch = proseBlock[1].match(/max-width:\s*(\d+(?:\.\d+)?)ch/);
+    if (!measureMatch || Number(measureMatch[1]) > 75) {
+      fail('site/src/styles/global.css .prose-gojent must enforce readable measure (max-width <= 75ch)');
+    }
+    const fontSizeMatch = proseBlock[1].match(/font-size:\s*(\d+(?:\.\d+)?)(rem|px)/);
+    if (!fontSizeMatch) {
+      fail('site/src/styles/global.css .prose-gojent must set an explicit font-size (>= 15px / 0.9375rem)');
+    } else {
+      const px = fontSizeMatch[2] === 'rem' ? Number(fontSizeMatch[1]) * 16 : Number(fontSizeMatch[1]);
+      if (px < 15) {
+        fail(`site/src/styles/global.css .prose-gojent font-size (${fontSizeMatch[1]}${fontSizeMatch[2]}) must be >= 15px`);
+      }
+    }
   }
 }
 
@@ -188,6 +310,16 @@ for (const htmlFile of htmlFiles) {
     }
     if (!/<h1\b[^>]*>[\s\S]+?<\/h1>/i.test(html)) {
       fail(`${relPath}: missing non-empty <h1>`);
+    } else {
+      const leadMatch = html.match(/<h1\b[^>]*>[\s\S]*?<\/h1>\s*<([a-z0-9]+)\b[^>]*>([\s\S]*?)<\/\1>/i);
+      if (!leadMatch || leadMatch[1].toLowerCase() !== 'p') {
+        fail(`${relPath}: doc page must begin immediately after <h1> with a definition-first <p> paragraph`);
+      } else {
+        const leadText = leadMatch[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+        if (leadText.length < 40) {
+          fail(`${relPath}: definition-first paragraph after <h1> is too short (${leadText.length} chars)`);
+        }
+      }
     }
 
     const mainMatch = html.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i);
