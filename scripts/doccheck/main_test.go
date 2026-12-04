@@ -220,6 +220,42 @@ func TestRunHandlesPathsWithSpaces(t *testing.T) {
 	}
 }
 
+func TestRunExecutesTestSnippetsAndChecksJustfileRefs(t *testing.T) {
+	t.Setenv("GOPROXY", "off")
+
+	root := newSyntheticGojentRepo(t)
+	writeDocFile(t, root, "my dir/justfile", "test:\n\t@true\n")
+	writeDocFile(t, root, "docs/failing_test.md", "# Broken Test\n\n"+
+		"Run `just --justfile providers/missing/justfile test`.\n"+
+		"Run `just --justfile \"providers/quoted missing/justfile\" test`.\n"+
+		"Run `just --justfile 'my dir/justfile' test`.\n"+
+		"Run `just --justfile my\\ dir/justfile test`.\n"+
+		"Run `just --justfile \"<module>/justfile\" test`.\n\n"+
+		"```go\n"+
+		"func TestFailsAtRuntime(t *testing.T) {\n"+
+		"\tt.Fatal(\"assertion failed\")\n"+
+		"}\n"+
+		"```\n")
+
+	_, failures, err := run(root)
+	if err != nil {
+		t.Fatalf("run() error = %v", err)
+	}
+	if len(failures) != 3 {
+		t.Fatalf("failures = %d, want 3:\n%s", len(failures), joinFailures(failures))
+	}
+	joined := joinFailures(failures)
+	if !strings.Contains(joined, "providers/missing/justfile") {
+		t.Errorf("failures missing broken justfile ref:\n%s", joined)
+	}
+	if !strings.Contains(joined, "providers/quoted missing/justfile") {
+		t.Errorf("failures missing broken quoted justfile ref:\n%s", joined)
+	}
+	if !strings.Contains(joined, "assertion failed") {
+		t.Errorf("failures missing runtime test failure:\n%s", joined)
+	}
+}
+
 func newSyntheticGojentRepo(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()

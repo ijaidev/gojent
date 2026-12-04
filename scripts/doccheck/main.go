@@ -126,13 +126,16 @@ func run(root string) (summary, []compileFailure, error) {
 	}
 
 	var blocks []codeBlock
+	var refFailures []compileFailure
 	var skipped int
 	for _, rel := range files {
 		content, err := os.ReadFile(filepath.Join(absRoot, filepath.FromSlash(rel)))
 		if err != nil {
 			return summary{}, nil, fmt.Errorf("read %s: %w", rel, err)
 		}
-		extracted, err := extractGoBlocks(rel, string(content))
+		text := string(content)
+		refFailures = append(refFailures, checkJustfileRefs(absRoot, rel, text)...)
+		extracted, err := extractGoBlocks(rel, text)
 		if err != nil {
 			return summary{}, nil, err
 		}
@@ -151,14 +154,67 @@ func run(root string) (summary, []compileFailure, error) {
 		skipped:  skipped,
 	}
 	if len(blocks) == 0 {
-		return res, nil, nil
+		return res, refFailures, nil
 	}
 
 	failures, err := compileBlocks(absRoot, blocks)
 	if err != nil {
 		return res, nil, err
 	}
+	failures = append(failures, refFailures...)
+	sort.Slice(failures, func(i, j int) bool {
+		if failures[i].block.file != failures[j].block.file {
+			return failures[i].block.file < failures[j].block.file
+		}
+		return failures[i].block.startLine < failures[j].block.startLine
+	})
 	return res, failures, nil
+}
+
+var justfileRefRe = regexp.MustCompile(`just\s+--justfile(?:\s+|=)(?:"([^"]+)"|'([^']+)'|((?:\\.|[^\s"'` + "`" + `])+))`)
+
+func checkJustfileRefs(repoRoot, file, content string) []compileFailure {
+	var failures []compileFailure
+	for idx, line := range strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n") {
+		for _, m := range justfileRefRe.FindAllStringSubmatch(line, -1) {
+			ref := m[1]
+			if ref == "" {
+				ref = m[2]
+			}
+			if ref == "" {
+				ref = unescapeShellArg(m[3])
+			}
+			if ref == "" || strings.ContainsAny(ref, "<>$*{}") {
+				continue
+			}
+			target := filepath.Join(repoRoot, filepath.FromSlash(ref))
+			if info, err := os.Stat(target); err != nil || info.IsDir() {
+				failures = append(failures, compileFailure{
+					block: codeBlock{
+						file:      file,
+						startLine: idx + 1,
+					},
+					message: fmt.Sprintf("  referenced justfile %q does not exist", ref),
+				})
+			}
+		}
+	}
+	return failures
+}
+
+func unescapeShellArg(s string) string {
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 func collectMarkdownFiles(root string) ([]string, error) {
@@ -424,7 +480,7 @@ func compileBlocks(repoRoot string, blocks []codeBlock) ([]compileFailure, error
 	}
 
 	for _, cb := range testBlocks {
-		out, err := runGo(snippetsDir, goWorkPath, "test", "-c", "-o", os.DevNull, "./"+cb.dirName)
+		out, err := runGo(snippetsDir, goWorkPath, "test", "-count=1", "./"+cb.dirName)
 		if err != nil {
 			failures = append(failures, compileFailure{
 				block:   cb.block,
