@@ -173,7 +173,7 @@ func (sess *session) toolMutates(name, rawArguments string) bool {
 		return app.SubagentToolMutates(sess.subagents, name, rawArguments)
 	}
 	switch name {
-	case "write_file", "edit_file", "execute_command", "kill_process", "subagent_cleanup":
+	case "write_file", "edit_file", "execute_command", "kill_process", "subagent_cleanup", "subagent_cancel":
 		return true
 	default:
 		return false

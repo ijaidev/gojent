@@ -646,3 +646,187 @@ func TestWorktreeInspect_NulDelimitedPathsWithSpacesNewlinesRenames(t *testing.T
 		t.Fatalf("ChangedFiles = %#v, unexpectedly included old rename source %q", summary.ChangedFiles, oldFile)
 	}
 }
+
+func TestWorktreeInspect_DetectsUntrackedFilesWithShowUntrackedNo(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	repoDir := initTestGitRepo(t)
+	runGit(t, repoDir, "config", "status.showUntrackedFiles", "no")
+
+	wtRoot := filepath.Join(t.TempDir(), "wt")
+	wsProvider, err := subagent.NewGitWorktreeProvider(subagent.GitWorktreeConfig{
+		RepoDir:      repoDir,
+		WorktreeRoot: wtRoot,
+	})
+	if err != nil {
+		t.Fatalf("NewGitWorktreeProvider: %v", err)
+	}
+
+	handle, err := wsProvider.Prepare(ctx, subagent.WorkspaceRequest{
+		SubagentID: "sub_untracked",
+		Profile:    "worker",
+		Mode:       subagent.WorkspaceWorktree,
+	})
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	defer func() { _ = wsProvider.Cleanup(context.Background(), handle) }()
+
+	if err := os.WriteFile(filepath.Join(handle.WorktreeRoot, "new_untracked.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatalf("write untracked file: %v", err)
+	}
+
+	summary, err := wsProvider.Inspect(ctx, handle)
+	if err != nil {
+		t.Fatalf("Inspect: %v", err)
+	}
+	if !summary.Dirty || !slices.Contains(summary.ChangedFiles, "new_untracked.txt") {
+		t.Fatalf("Inspect summary = %+v, want Dirty=true with new_untracked.txt", summary)
+	}
+}
+
+func TestWorktreePrepare_RollsBackPartialWorktreeOnHookFailureAndPreservesPreexisting(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	repoDir := initTestGitRepo(t)
+	hookPath := filepath.Join(repoDir, ".git", "hooks", "post-checkout")
+	if err := os.MkdirAll(filepath.Dir(hookPath), 0o755); err != nil {
+		t.Fatalf("mkdir hooks: %v", err)
+	}
+	if err := os.WriteFile(hookPath, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatalf("write post-checkout hook: %v", err)
+	}
+
+	wtRoot := filepath.Join(t.TempDir(), "wt")
+	wsProvider, err := subagent.NewGitWorktreeProvider(subagent.GitWorktreeConfig{
+		RepoDir:      repoDir,
+		WorktreeRoot: wtRoot,
+	})
+	if err != nil {
+		t.Fatalf("NewGitWorktreeProvider: %v", err)
+	}
+
+	if _, err := wsProvider.Prepare(ctx, subagent.WorkspaceRequest{
+		SubagentID: "sub_hook_fail",
+		Profile:    "worker",
+		Mode:       subagent.WorkspaceWorktree,
+	}); err == nil {
+		t.Fatal("expected Prepare to fail when post-checkout hook fails")
+	}
+	if _, statErr := os.Stat(filepath.Join(wtRoot, "sub_hook_fail")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected partial worktree rolled back, stat err=%v", statErr)
+	}
+	if gitBranchExists(t, repoDir, "gojent-subagent/sub_hook_fail") {
+		t.Fatal("expected partial branch rolled back")
+	}
+
+	// Pre-existing path and branch must NOT be deleted when git worktree add fails.
+	if err := os.Remove(hookPath); err != nil {
+		t.Fatalf("remove hook: %v", err)
+	}
+	existingDir := filepath.Join(wtRoot, "sub_existing")
+	if err := os.MkdirAll(existingDir, 0o755); err != nil {
+		t.Fatalf("mkdir existingDir: %v", err)
+	}
+	sentinelFile := filepath.Join(existingDir, "keep.txt")
+	if err := os.WriteFile(sentinelFile, []byte("keep"), 0o644); err != nil {
+		t.Fatalf("write keep.txt: %v", err)
+	}
+	existingBranch := "gojent-subagent/sub_existing"
+	runGit(t, repoDir, "branch", existingBranch)
+
+	if _, err := wsProvider.Prepare(ctx, subagent.WorkspaceRequest{
+		SubagentID: "sub_existing",
+		Profile:    "worker",
+		Mode:       subagent.WorkspaceWorktree,
+	}); err == nil {
+		t.Fatal("expected Prepare to fail for pre-existing path/branch")
+	}
+	if _, statErr := os.Stat(sentinelFile); statErr != nil {
+		t.Fatalf("pre-existing sentinel file removed: %v", statErr)
+	}
+	if !gitBranchExists(t, repoDir, existingBranch) {
+		t.Fatal("pre-existing branch was deleted on Prepare failure")
+	}
+}
+
+func TestWorktreePartialCleanup_BlocksSendAndRemainsRetryable(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	repoDir := initTestGitRepo(t)
+	wtRoot := filepath.Join(t.TempDir(), "wt")
+	wsProvider, err := subagent.NewGitWorktreeProvider(subagent.GitWorktreeConfig{
+		RepoDir:      repoDir,
+		WorktreeRoot: wtRoot,
+	})
+	if err != nil {
+		t.Fatalf("NewGitWorktreeProvider: %v", err)
+	}
+
+	m, err := subagent.NewManager(subagent.ManagerConfig{
+		Workspace: wsProvider,
+		ToolBuilder: func(_ context.Context, req subagent.ToolBuildRequest) ([]tool.Tool, error) {
+			return tools.StandardFilesystemTools(fs.Config{BaseDir: req.Workspace.ResolvedPath})
+		},
+		Profiles: []subagent.Profile{{
+			Name:      "writer",
+			Workspace: subagent.WorkspaceWorktree,
+			Model: &scriptModel{steps: []modelStep{
+				toolCallStep(llm.ToolCall{CallID: "w1", Name: "write_file", Input: json.RawMessage(`{"path":"dirty.txt","content":"v1"}`)}),
+				finalText("dirty-done"),
+			}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = m.Close(ctx) }()
+
+	snap, err := m.Spawn(ctx, subagent.SpawnInput{Profile: "writer", Prompt: "write"})
+	if err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+
+	// Lock the branch ref so `git worktree remove` succeeds while `git branch -D` fails.
+	branchLock := filepath.Join(repoDir, ".git", "refs", "heads", snap.Branch+".lock")
+	if err := os.MkdirAll(filepath.Dir(branchLock), 0o755); err != nil {
+		t.Fatalf("mkdir lock parent: %v", err)
+	}
+	if err := os.WriteFile(branchLock, nil, 0o600); err != nil {
+		t.Fatalf("write branch lock: %v", err)
+	}
+	defer func() { _ = os.Remove(branchLock) }()
+
+	if _, err := m.CleanupWorkspace(ctx, snap.SubagentID); err == nil {
+		t.Fatal("expected CleanupWorkspace to fail while branch ref is locked")
+	}
+	if _, statErr := os.Stat(snap.WorkspacePath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected worktree checkout directory removed, stat err=%v", statErr)
+	}
+	if !gitBranchExists(t, repoDir, snap.Branch) {
+		t.Fatalf("expected branch %q to remain after partial cleanup", snap.Branch)
+	}
+
+	// Subsequent Send must fail closed instead of running in the deleted directory.
+	if _, err := m.Send(ctx, subagent.SendInput{SubagentID: snap.SubagentID, Prompt: "after partial cleanup"}); !errors.Is(err, subagent.ErrInvalidInput) {
+		t.Fatalf("Send after partial cleanup err = %v, want ErrInvalidInput", err)
+	}
+
+	// Removing the lock allows CleanupWorkspace retry to finish deleting the leftover branch.
+	if err := os.Remove(branchLock); err != nil {
+		t.Fatalf("remove branch lock: %v", err)
+	}
+	cleaned, err := m.CleanupWorkspace(ctx, snap.SubagentID)
+	if err != nil {
+		t.Fatalf("CleanupWorkspace retry: %v", err)
+	}
+	if cleaned.WorkspaceSummary != "cleaned" {
+		t.Fatalf("cleaned WorkspaceSummary = %q, want cleaned", cleaned.WorkspaceSummary)
+	}
+	if gitBranchExists(t, repoDir, snap.Branch) {
+		t.Fatalf("expected branch %q deleted after retry", snap.Branch)
+	}
+}

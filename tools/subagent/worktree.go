@@ -14,6 +14,8 @@ import (
 
 const defaultWorktreeBranchPrefix = "gojent-subagent/"
 
+var errPartialWorkspaceCleanup = errors.New("partial workspace cleanup")
+
 // GitWorktreeConfig configures GitWorktreeProvider.
 type GitWorktreeConfig struct {
 	// RepoDir is the path to the base git repository. Required.
@@ -132,20 +134,51 @@ func (p *GitWorktreeProvider) Prepare(ctx context.Context, req WorkspaceRequest)
 
 		wtPath := filepath.Join(resolvedRoot, id)
 		branch := p.branchPrefix + id
+		_, statErr := os.Stat(wtPath)
+		existedBefore := statErr == nil || !errors.Is(statErr, os.ErrNotExist)
+		branchExisted, branchCheckErr := branchExists(ctx, resolvedTop, branch)
 		if _, err := gitOutput(ctx, resolvedTop, "worktree", "add", "-b", branch, wtPath, baseCommit); err != nil {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultCleanupTimeout)
+			defer cancel()
+			if !existedBefore {
+				_, _ = gitOutput(cleanupCtx, resolvedTop, "worktree", "remove", "--force", wtPath)
+				if _, remStatErr := os.Stat(wtPath); remStatErr == nil {
+					_ = os.RemoveAll(wtPath)
+				}
+				_, _ = gitOutput(cleanupCtx, resolvedTop, "worktree", "prune")
+			}
+			if branchCheckErr == nil && !branchExisted {
+				if exists, checkErr := branchExists(cleanupCtx, resolvedTop, branch); checkErr == nil && exists {
+					_, _ = gitOutput(cleanupCtx, resolvedTop, "branch", "-D", "--", branch)
+				}
+			}
 			return WorkspaceHandle{}, fmt.Errorf("subagent: create git worktree: %w", err)
 		}
 
-		rollbackWorktree := func(path string) {
-			_, _ = gitOutput(context.Background(), resolvedTop, "worktree", "remove", "--force", path)
-			_, _ = gitOutput(context.Background(), resolvedTop, "branch", "-D", "--", branch)
+		rollbackWorktree := func(path string, baseErr error) error {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultCleanupTimeout)
+			defer cancel()
+			var errs []error
+			if _, rmErr := gitOutput(cleanupCtx, resolvedTop, "worktree", "remove", "--force", path); rmErr != nil {
+				errs = append(errs, fmt.Errorf("remove worktree %q: %w", path, rmErr))
+			}
+			_, _ = gitOutput(cleanupCtx, resolvedTop, "worktree", "prune")
+			if exists, brCheckErr := branchExists(cleanupCtx, resolvedTop, branch); brCheckErr != nil {
+				errs = append(errs, fmt.Errorf("check branch %q: %w", branch, brCheckErr))
+			} else if exists {
+				if _, brErr := gitOutput(cleanupCtx, resolvedTop, "branch", "-D", "--", branch); brErr != nil {
+					errs = append(errs, fmt.Errorf("delete branch %q: %w", branch, brErr))
+				}
+			}
+			if len(errs) > 0 {
+				return errors.Join(baseErr, fmt.Errorf("subagent: rollback worktree %q (branch %q): %w", path, branch, errors.Join(errs...)))
+			}
+			return baseErr
 		}
 
 		resolvedWT, err := filepath.EvalSymlinks(wtPath)
 		if err != nil {
-			// Best-effort rollback if symlink resolution fails.
-			rollbackWorktree(wtPath)
-			return WorkspaceHandle{}, fmt.Errorf("subagent: resolve worktree path: %w", err)
+			return WorkspaceHandle{}, rollbackWorktree(wtPath, fmt.Errorf("subagent: resolve worktree path: %w", err))
 		}
 
 		scopedPath := resolvedWT
@@ -153,21 +186,18 @@ func (p *GitWorktreeProvider) Prepare(ctx context.Context, req WorkspaceRequest)
 			candidate := filepath.Join(resolvedWT, rel)
 			info, statErr := os.Stat(candidate)
 			if statErr != nil || !info.IsDir() {
-				rollbackWorktree(resolvedWT)
 				if statErr != nil {
-					return WorkspaceHandle{}, fmt.Errorf("%w: worktree missing subdirectory %q: %w", ErrInvalidInput, rel, statErr)
+					return WorkspaceHandle{}, rollbackWorktree(resolvedWT, fmt.Errorf("%w: worktree missing subdirectory %q: %w", ErrInvalidInput, rel, statErr))
 				}
-				return WorkspaceHandle{}, fmt.Errorf("%w: worktree path %q is not a directory", ErrInvalidInput, rel)
+				return WorkspaceHandle{}, rollbackWorktree(resolvedWT, fmt.Errorf("%w: worktree path %q is not a directory", ErrInvalidInput, rel))
 			}
 			resolvedCandidate, evalErr := filepath.EvalSymlinks(candidate)
 			if evalErr != nil {
-				rollbackWorktree(resolvedWT)
-				return WorkspaceHandle{}, fmt.Errorf("subagent: resolve worktree subdirectory: %w", evalErr)
+				return WorkspaceHandle{}, rollbackWorktree(resolvedWT, fmt.Errorf("subagent: resolve worktree subdirectory: %w", evalErr))
 			}
 			relCheck, relErr := filepath.Rel(resolvedWT, resolvedCandidate)
 			if relErr != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) || filepath.IsAbs(relCheck) {
-				rollbackWorktree(resolvedWT)
-				return WorkspaceHandle{}, fmt.Errorf("%w: worktree subdirectory %q escapes worktree %q", ErrInvalidInput, rel, resolvedWT)
+				return WorkspaceHandle{}, rollbackWorktree(resolvedWT, fmt.Errorf("%w: worktree subdirectory %q escapes worktree %q", ErrInvalidInput, rel, resolvedWT))
 			}
 			scopedPath = resolvedCandidate
 		}
@@ -212,7 +242,7 @@ func (p *GitWorktreeProvider) Inspect(ctx context.Context, handle WorkspaceHandl
 		return WorkspaceSummary{}, fmt.Errorf("subagent: stat worktree: %w", err)
 	}
 
-	statusRaw, err := gitOutputRaw(ctx, wtDir, "status", "--porcelain", "-z")
+	statusRaw, err := gitOutputRaw(ctx, wtDir, "status", "--porcelain", "-z", "--untracked-files=all")
 	if err != nil {
 		return WorkspaceSummary{}, fmt.Errorf("subagent: inspect worktree status: %w", err)
 	}
@@ -265,13 +295,17 @@ func (p *GitWorktreeProvider) Cleanup(ctx context.Context, handle WorkspaceHandl
 	}
 
 	wtDir := worktreeDir(handle)
+	wtRemovedOrMissing := false
 	if wtDir != "" {
 		if _, statErr := os.Stat(wtDir); statErr == nil {
 			if _, err := gitOutput(ctx, topLevel, "worktree", "remove", "--force", wtDir); err != nil {
 				return fmt.Errorf("subagent: remove git worktree: %w", err)
 			}
+			wtRemovedOrMissing = true
 		} else if !errors.Is(statErr, os.ErrNotExist) {
 			return fmt.Errorf("subagent: stat worktree for cleanup: %w", statErr)
+		} else {
+			wtRemovedOrMissing = true
 		}
 		_, _ = gitOutput(ctx, topLevel, "worktree", "prune")
 	}
@@ -279,10 +313,16 @@ func (p *GitWorktreeProvider) Cleanup(ctx context.Context, handle WorkspaceHandl
 	if handle.Branch != "" {
 		exists, err := branchExists(ctx, topLevel, handle.Branch)
 		if err != nil {
+			if wtRemovedOrMissing {
+				return fmt.Errorf("subagent: check worktree branch (%w): %w", errPartialWorkspaceCleanup, err)
+			}
 			return fmt.Errorf("subagent: check worktree branch: %w", err)
 		}
 		if exists {
 			if _, err := gitOutput(ctx, topLevel, "branch", "-D", "--", handle.Branch); err != nil {
+				if wtRemovedOrMissing {
+					return fmt.Errorf("subagent: delete worktree branch (%w): %w", errPartialWorkspaceCleanup, err)
+				}
 				return fmt.Errorf("subagent: delete worktree branch: %w", err)
 			}
 		}

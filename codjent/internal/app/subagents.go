@@ -686,6 +686,49 @@ func (s *Service) detachThreadSubagents(threadID string) *SessionSubagents {
 	return sub
 }
 
+// detachThreadSubagentsForCloseLocked moves a thread's subagent host from
+// s.subagents to s.closingSubagents and registers it on s.wg so Service.Close
+// waits for the in-progress close and still closes/reports the host if it fails
+// or shutdown proceeds early. Caller must hold s.mu.
+func (s *Service) detachThreadSubagentsForCloseLocked(threadID string) *SessionSubagents {
+	s.subagentsMu.Lock()
+	defer s.subagentsMu.Unlock()
+	sub := s.subagents[threadID]
+	if sub == nil {
+		return nil
+	}
+	delete(s.subagents, threadID)
+	if s.closingSubagents == nil {
+		s.closingSubagents = make(map[*SessionSubagents]struct{})
+	}
+	s.closingSubagents[sub] = struct{}{}
+	s.wg.Add(1)
+	return sub
+}
+
+// finishClosingThreadSubagentsLocked settles a detached host after Close
+// returns. On success, it forgets the host. On failure while the service is
+// still open, it reattaches the host to threadID. On failure after Service.Close
+// began, it leaves the host in s.closingSubagents so closeAllThreadSubagents
+// retries closing it and reports any error. Caller must hold s.mu.
+func (s *Service) finishClosingThreadSubagentsLocked(threadID string, sub *SessionSubagents, closeErr error) {
+	if sub == nil {
+		return
+	}
+	s.subagentsMu.Lock()
+	defer s.subagentsMu.Unlock()
+	if closeErr == nil {
+		delete(s.closingSubagents, sub)
+		return
+	}
+	if !s.closed {
+		delete(s.closingSubagents, sub)
+		if _, exists := s.subagents[threadID]; !exists {
+			s.subagents[threadID] = sub
+		}
+	}
+}
+
 func (s *Service) reattachThreadSubagents(threadID string, sub *SessionSubagents) {
 	if sub == nil {
 		return
@@ -699,18 +742,33 @@ func (s *Service) reattachThreadSubagents(threadID string, sub *SessionSubagents
 
 func (s *Service) closeAllThreadSubagents(ctx context.Context) error {
 	s.subagentsMu.Lock()
-	hosts := make([]*SessionSubagents, 0, len(s.subagents))
+	seen := make(map[*SessionSubagents]struct{}, len(s.subagents)+len(s.closingSubagents))
+	hosts := make([]*SessionSubagents, 0, len(s.subagents)+len(s.closingSubagents))
 	for _, host := range s.subagents {
-		hosts = append(hosts, host)
+		if host == nil {
+			continue
+		}
+		if _, ok := seen[host]; !ok {
+			seen[host] = struct{}{}
+			hosts = append(hosts, host)
+		}
+	}
+	for host := range s.closingSubagents {
+		if host == nil {
+			continue
+		}
+		if _, ok := seen[host]; !ok {
+			seen[host] = struct{}{}
+			hosts = append(hosts, host)
+		}
 	}
 	s.subagents = make(map[string]*SessionSubagents)
+	s.closingSubagents = make(map[*SessionSubagents]struct{})
 	s.subagentsMu.Unlock()
 
 	var closeErr error
 	for _, host := range hosts {
-		if host != nil {
-			closeErr = errors.Join(closeErr, host.Close(ctx))
-		}
+		closeErr = errors.Join(closeErr, host.Close(ctx))
 	}
 	return closeErr
 }

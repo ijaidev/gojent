@@ -1352,6 +1352,102 @@ func TestSubagentsACPCancelToolRequiresPermissionAndRejectChildFailsClosed(t *te
 	}
 }
 
+func TestSubagentsACPPlanModeBlocksCancelWithoutPermission(t *testing.T) {
+	cwd := t.TempDir()
+	childEntered := make(chan struct{})
+	childRelease := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(childRelease) })
+	})
+
+	h := newHarness(t, customStreamModel(func(ctx context.Context, req *llm.Request) (llm.Stream, error) {
+		prompt := lastUserText(req)
+		results := allToolResults(req)
+		switch prompt {
+		case "spawn child":
+			if _, ok := results["p_spawn_bg"]; !ok {
+				in, _ := json.Marshal(map[string]any{
+					"profile":    "worker",
+					"prompt":     "hold child",
+					"background": true,
+				})
+				return sliceStream(ctx, toolCallStep(llm.ToolCall{
+					CallID: "p_spawn_bg",
+					Name:   "subagent_spawn",
+					Input:  in,
+				})...), nil
+			}
+			return sliceStream(ctx, textStep("spawned")...), nil
+		case "cancel in plan":
+			if _, ok := results["p_plan_cancel"]; !ok {
+				var subID string
+				for _, m := range req.Messages {
+					for _, r := range m.ToolResults() {
+						if r.CallID == "p_spawn_bg" {
+							var err error
+							subID, _, err = findSubagentIDFromResult(r)
+							if err != nil {
+								return nil, err
+							}
+						}
+					}
+				}
+				in, _ := json.Marshal(map[string]any{"subagent_id": subID})
+				return sliceStream(ctx, toolCallStep(llm.ToolCall{
+					CallID: "p_plan_cancel",
+					Name:   "subagent_cancel",
+					Input:  in,
+				})...), nil
+			}
+			return sliceStream(ctx, textStep("plan blocked cancel")...), nil
+		case "hold child":
+			close(childEntered)
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-childRelease:
+				return sliceStream(ctx, textStep("done")...), nil
+			}
+		default:
+			return sliceStream(ctx, textStep("ok")...), nil
+		}
+	}))
+	initializeHarness(t, h)
+	rootID := createSession(t, h, 2, cwd, nil)
+
+	promptText(h, 3, rootID, "spawn child")
+	collectUntilRootIdle(h, rootID, func(permission map[string]any) string {
+		t.Fatalf("unexpected permission request on background spawn: %v", permission)
+		return ""
+	}, nil)
+
+	select {
+	case <-childEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for background child to enter")
+	}
+
+	setCollaborationMode(t, h, 4, rootID, "plan")
+	promptText(h, 5, rootID, "cancel in plan")
+	planFrames := collectUntilRootIdle(h, rootID, func(permission map[string]any) string {
+		t.Fatalf("plan mode requested permission for subagent_cancel instead of blocking: %v", permission)
+		return ""
+	}, nil)
+
+	var sawPlanCancelBlocked bool
+	for _, f := range planFrames {
+		if f.sessionID == rootID && f.update != nil && f.update["sessionUpdate"] == "tool_call_update" && f.update["toolCallId"] == "p_plan_cancel" {
+			if f.update["status"] == "failed" {
+				sawPlanCancelBlocked = true
+			}
+		}
+	}
+	if !sawPlanCancelBlocked {
+		t.Fatal("expected subagent_cancel to be blocked in plan mode")
+	}
+}
+
 func TestSubagentsACPDynamicWorktreeProfileRequiresPermissionAndBlockedInPlan(t *testing.T) {
 	repoDir := initACPTestGitRepo(t)
 
@@ -1467,5 +1563,91 @@ func TestResolveChildStopReasonUsesManagerOutcome(t *testing.T) {
 	})
 	if reason != acpCancelledStatus || errMsg != "" {
 		t.Fatalf("canceled event got (%q, %q), want (%q, \"\")", reason, errMsg, acpCancelledStatus)
+	}
+}
+
+func TestSubagentsBridgeCancelBetweenOutcomeAndEventTurnCompletedPreservesEndTurn(t *testing.T) {
+	h := newHarness(t, customStreamModel(func(ctx context.Context, _ *llm.Request) (llm.Stream, error) {
+		return sliceStream(ctx, textStep("ok")...), nil
+	}))
+	initializeHarness(t, h)
+	rootID := createSession(t, h, 2, t.TempDir(), nil)
+
+	sess, rpcErr := h.server.session(rootID)
+	if rpcErr != nil {
+		t.Fatalf("session(%s): %v", rootID, rpcErr)
+	}
+	if sess.subagentBridge == nil {
+		t.Fatal("expected root session to have subagentBridge")
+	}
+
+	const (
+		childSubID  = "sub_race_cancel"
+		childSessID = "th_race_cancel"
+	)
+	snap := &subagent.Snapshot{
+		SubagentID:      childSubID,
+		SessionID:       childSessID,
+		ParentSessionID: rootID,
+		Profile:         "explorer",
+		Description:     "race test child",
+		Status:          subagent.StatusRunning,
+	}
+	sess.subagentBridge.observe(subagent.Event{
+		Kind:       subagent.EventCreated,
+		SubagentID: childSubID,
+		SessionID:  childSessID,
+		Snapshot:   snap,
+	})
+	sess.subagentBridge.observe(subagent.Event{
+		Kind:       subagent.EventTurnStarted,
+		SubagentID: childSubID,
+		SessionID:  childSessID,
+		Turn:       1,
+		Prompt:     "do quick work",
+		Snapshot:   snap,
+	})
+
+	// Simulate client session/cancel arriving over JSON-RPC after the manager
+	// selected a completed outcome but before EventTurnCompleted is delivered.
+	resp, _ := h.call(3, "session/cancel", map[string]any{"sessionId": childSessID})
+	if resp["error"] != nil {
+		t.Fatalf("session/cancel error: %v", resp["error"])
+	}
+
+	completedSnap := *snap
+	completedSnap.Status = subagent.StatusCompleted
+	sess.subagentBridge.observe(subagent.Event{
+		Kind:         subagent.EventTurnCompleted,
+		SubagentID:   childSubID,
+		SessionID:    childSessID,
+		Turn:         1,
+		FinishReason: llm.FinishReasonStop,
+		Snapshot:     &completedSnap,
+	})
+
+	var childStopReason, parentStopReason string
+	for childStopReason == "" || parentStopReason == "" {
+		frame := h.next()
+		if frame["method"] != "session/update" {
+			continue
+		}
+		params, _ := frame["params"].(map[string]any)
+		sid, _ := params["sessionId"].(string)
+		upd, _ := params["update"].(map[string]any)
+		switch {
+		case sid == childSessID && upd["sessionUpdate"] == "state_update" && upd["state"] == "idle":
+			childStopReason, _ = upd["stopReason"].(string)
+		case sid == rootID && upd["sessionUpdate"] == "subagent_update" && upd["sessionId"] == childSessID:
+			if st, ok := upd["state"].(map[string]any); ok && st["state"] == "idle" {
+				parentStopReason, _ = st["stopReason"].(string)
+			}
+		}
+	}
+	if childStopReason != "end_turn" {
+		t.Fatalf("child state_update stopReason = %q, want %q", childStopReason, "end_turn")
+	}
+	if parentStopReason != "end_turn" {
+		t.Fatalf("parent subagent_update stopReason = %q, want %q", parentStopReason, "end_turn")
 	}
 }

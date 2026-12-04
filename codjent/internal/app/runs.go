@@ -692,17 +692,26 @@ func (s *Service) execute(r *run) {
 		tools = combined
 	}
 	if r.thread.ParentThreadID == "" && !hasToolNamed(tools, "subagent_spawn") {
-		subagents, subErr := s.subagentsForThread(r.thread)
-		if subErr != nil {
-			s.failRun(r, fmt.Errorf("create subagent tools: %w", subErr))
-			return
+		subHost := r.getSubagents()
+		if subHost == nil {
+			var subErr error
+			subHost, subErr = s.subagentsForThread(r.thread)
+			if subErr != nil {
+				s.failRun(r, fmt.Errorf("create subagent tools: %w", subErr))
+				return
+			}
+			r.setSubagents(subHost)
 		}
-		r.setSubagents(subagents)
-		subTools := subagents.Tools()
-		combined := make([]tool.Tool, 0, len(tools)+len(subTools))
-		combined = append(combined, tools...)
-		combined = append(combined, subTools...)
-		tools = combined
+		if subTools := subHost.Tools(); len(subTools) > 0 {
+			combined := make([]tool.Tool, 0, len(tools)+len(subTools))
+			combined = append(combined, tools...)
+			for _, t := range subTools {
+				if !tool.IsNilTool(t) && !hasToolNamed(tools, t.Spec().Name) {
+					combined = append(combined, t)
+				}
+			}
+			tools = combined
+		}
 	}
 	tools = s.processes.wrap(tools, r.observer)
 	contextWindow := model.Info().Limits.ContextWindow

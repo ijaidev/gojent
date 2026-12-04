@@ -71,6 +71,7 @@ type Service struct {
 	// holding either lock.
 	subagentsMu          sync.Mutex
 	subagents            map[string]*SessionSubagents
+	closingSubagents     map[*SessionSubagents]struct{}
 	subagentCloseTimeout time.Duration
 
 	processes *processHub
@@ -183,8 +184,9 @@ func New(cfg Config) (*Service, error) {
 		workspaces: map[workspaceKey]*workspaceTools{
 			{cwd: workspace}: {tools: tools, execTools: execTools},
 		},
-		subagents: make(map[string]*SessionSubagents),
-		processes: processes,
+		subagents:        make(map[string]*SessionSubagents),
+		closingSubagents: make(map[*SessionSubagents]struct{}),
+		processes:        processes,
 	}, nil
 }
 
@@ -374,7 +376,7 @@ func (s *Service) UpdateThread(ctx context.Context, id string, input UpdateThrea
 	}
 	var staleSubagents *SessionSubagents
 	if workspaceChanged {
-		staleSubagents = s.detachThreadSubagents(id)
+		staleSubagents = s.detachThreadSubagentsForCloseLocked(id)
 	}
 	if staleSubagents == nil {
 		err = s.store.UpdateThread(ctx, thread)
@@ -387,6 +389,7 @@ func (s *Service) UpdateThread(ctx context.Context, id string, input UpdateThrea
 	s.updating[id] = true
 	s.mu.Unlock()
 
+	defer s.wg.Done()
 	defer func() {
 		s.mu.Lock()
 		delete(s.updating, id)
@@ -398,27 +401,21 @@ func (s *Service) UpdateThread(ctx context.Context, id string, input UpdateThrea
 	cancel()
 
 	s.mu.Lock()
+	s.finishClosingThreadSubagentsLocked(id, staleSubagents, closeErr)
 	if closeErr != nil {
-		if !s.closed {
-			s.reattachThreadSubagents(id, staleSubagents)
-		}
-		delete(s.updating, id)
 		s.mu.Unlock()
 		return nil, fmt.Errorf("app: close thread subagents: %w", closeErr)
 	}
 	if s.closed {
-		delete(s.updating, id)
 		s.mu.Unlock()
 		return nil, ErrClosed
 	}
 	s.clearFinishedActiveLocked(id)
 	if s.activeByThread[id] != "" || s.deleting[id] {
-		delete(s.updating, id)
 		s.mu.Unlock()
 		return nil, ErrThreadBusy
 	}
 	err = s.store.UpdateThread(ctx, thread)
-	delete(s.updating, id)
 	s.mu.Unlock()
 	if err != nil {
 		return nil, err
@@ -588,9 +585,12 @@ func (s *Service) DeleteThread(ctx context.Context, id string) error {
 		return ErrThreadBusy
 	}
 	s.deleting[id] = true
-	sub := s.detachThreadSubagents(id)
+	sub := s.detachThreadSubagentsForCloseLocked(id)
 	s.mu.Unlock()
 
+	if sub != nil {
+		defer s.wg.Done()
+	}
 	defer func() {
 		s.mu.Lock()
 		delete(s.deleting, id)
@@ -599,28 +599,24 @@ func (s *Service) DeleteThread(ctx context.Context, id string) error {
 
 	if sub != nil {
 		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.closeTimeout())
-		err := sub.Close(closeCtx)
+		closeErr := sub.Close(closeCtx)
 		cancel()
-		if err != nil {
-			s.mu.Lock()
-			if !s.closed {
-				s.reattachThreadSubagents(id, sub)
-			}
-			delete(s.deleting, id)
+		s.mu.Lock()
+		s.finishClosingThreadSubagentsLocked(id, sub, closeErr)
+		if closeErr != nil {
 			s.mu.Unlock()
-			return fmt.Errorf("app: close thread subagents: %w", err)
+			return fmt.Errorf("app: close thread subagents: %w", closeErr)
 		}
+	} else {
+		s.mu.Lock()
 	}
 
-	s.mu.Lock()
 	if s.closed {
-		delete(s.deleting, id)
 		s.mu.Unlock()
 		return ErrClosed
 	}
 	s.clearFinishedActiveLocked(id)
 	if s.activeByThread[id] != "" {
-		delete(s.deleting, id)
 		s.mu.Unlock()
 		return ErrThreadBusy
 	}
@@ -628,12 +624,10 @@ func (s *Service) DeleteThread(ctx context.Context, id string) error {
 		if !s.closed {
 			s.reattachThreadSubagents(id, leftover)
 		}
-		delete(s.deleting, id)
 		s.mu.Unlock()
 		return ErrThreadBusy
 	}
 	err := s.store.DeleteThread(ctx, id)
-	delete(s.deleting, id)
 	s.mu.Unlock()
 	return err
 }
@@ -717,9 +711,12 @@ func (s *Service) close(ctx context.Context) error {
 	case <-ctx.Done():
 	}
 
+	subCloseCtx, subCancel := context.WithTimeout(context.WithoutCancel(ctx), s.closeTimeout())
+	defer subCancel()
+	subErr := s.closeAllThreadSubagents(subCloseCtx)
+
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	subErr := s.closeAllThreadSubagents(cleanupCtx)
 
 	s.workspaceMu.Lock()
 	sets := make([]*workspaceTools, 0, len(s.workspaces))
