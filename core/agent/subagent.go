@@ -99,8 +99,9 @@ func (a *Agent) AsToolWith(cfg AsToolConfig) tool.Tool {
 	name, description := resolveSubagentMeta(a, cfg.Name, cfg.Description)
 
 	t := tool.MustNew(tool.Config[SubagentInput, tool.Result]{
-		ID:          name,
-		Description: description,
+		ID:            name,
+		Description:   description,
+		ExecutionMode: subagentExecutionMode(cfg.Options),
 		Execute: func(ctx context.Context, input SubagentInput) (tool.Result, error) {
 			opts := mergeSubagentOptions(
 				cfg.Options,
@@ -145,6 +146,7 @@ func AsTypedTool[In, Out any](a *Agent, cfg TypedSubagentConfig[In, Out]) (tool.
 	t, err := tool.New(tool.Config[In, tool.Result]{
 		ID:            name,
 		Description:   description,
+		ExecutionMode: subagentExecutionMode(cfg.Options),
 		SchemaOptions: cfg.InputSchemaOptions,
 		Execute: func(ctx context.Context, input In) (tool.Result, error) {
 			var prompt string
@@ -205,6 +207,13 @@ func AsTypedTool[In, Out any](a *Agent, cfg TypedSubagentConfig[In, Out]) (tool.
 		return nil, err
 	}
 	return WithoutDefaultToolTimeout(t), nil
+}
+
+func subagentExecutionMode(opts RunOptions) tool.ExecutionMode {
+	if opts.Session != nil {
+		return tool.ExecutionSequential
+	}
+	return tool.ExecutionParallel
 }
 
 func resolveSubagentMeta(a *Agent, name, description string) (resolvedName, resolvedDesc string) {

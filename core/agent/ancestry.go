@@ -26,14 +26,16 @@ type runtimeContextKey struct{}
 // across tool boundaries so nested subagent runs can derive ancestry, enforce
 // depth and shared budgets, inherit policies, and forward events.
 type runRuntime struct {
-	ancestry  RunAncestry
-	callID    string
-	sessionID string
-	maxDepth  int
-	budget    *budgetTracker
-	policy    Policy
-	approver  Approver
-	emit      func(Event)
+	ancestry       RunAncestry
+	callID         string
+	sessionID      string
+	maxDepth       int
+	budget         *budgetTracker
+	policy         Policy
+	approver       Approver
+	approverEntry  *approverEntry
+	approvalLayers []approvalLayer
+	emit           func(Event)
 }
 
 func cloneAncestry(a RunAncestry) RunAncestry {
@@ -44,6 +46,7 @@ func cloneAncestry(a RunAncestry) RunAncestry {
 func withRunState(ctx context.Context, rt runRuntime) context.Context {
 	ancestry := cloneAncestry(rt.ancestry)
 	rt.ancestry = ancestry
+	rt.approvalLayers = slices.Clone(rt.approvalLayers)
 	ctx = context.WithValue(ctx, ancestryContextKey{}, ancestry)
 	return context.WithValue(ctx, runtimeContextKey{}, rt)
 }

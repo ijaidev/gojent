@@ -817,7 +817,7 @@ func (s *Service) execute(r *run) {
 
 func (s *Service) beforeTool(r *run, ctx context.Context, req *agent.ToolRequest) (agent.Decision, error) {
 	if sess, ok := session.FromContext(ctx); ok && sess.ID != "" && sess.ID != r.thread.ID {
-		if r.thread.CollaborationMode == CollaborationPlan && isMutatingTool(req.Call.Name) {
+		if r.thread.CollaborationMode == CollaborationPlan && isMutatingTool(req.Call.Name, string(req.Call.Arguments)) {
 			return agent.Deny, nil
 		}
 		return agent.Allow, nil
@@ -861,7 +861,7 @@ func (s *Service) beforeTool(r *run, ctx context.Context, req *agent.ToolRequest
 		return agent.Deny, nil
 	}
 
-	if r.thread.AccessMode == AccessFull || !requiresApproval(call.Name) {
+	if r.thread.AccessMode == AccessFull || !requiresApprovalForCall(call.Name, arguments) {
 		return agent.Allow, nil
 	}
 
@@ -984,7 +984,14 @@ func reasoningConfig(level llm.ReasoningLevel) *llm.ReasoningConfig {
 }
 
 func requiresApproval(toolName string) bool {
-	return toolName == "execute_command" || toolName == "kill_process"
+	return toolName == "execute_command" || toolName == "kill_process" || toolName == "subagent_cancel"
+}
+
+func requiresApprovalForCall(toolName, rawArguments string) bool {
+	if requiresApproval(toolName) {
+		return true
+	}
+	return toolName == "subagent_spawn" && isWorktreeSpawnArguments(rawArguments)
 }
 
 // GetRun returns a snapshot of a run.

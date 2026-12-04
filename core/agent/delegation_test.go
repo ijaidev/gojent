@@ -1010,3 +1010,179 @@ func TestAgent_StreamSubagentEventCorrelationParallel(t *testing.T) {
 		t.Fatalf("expected correlated events for both parallel subagents, got %+v", byCall)
 	}
 }
+
+func TestAgent_ParentApproverAuthorityPreservedOnInheritedAsk(t *testing.T) {
+	t.Run("parent Ask and denying parent Approver beats child Allow and allow-all Approver", func(t *testing.T) {
+		var executed atomic.Bool
+		var parentCalls, childCalls atomic.Int32
+		risky := tool.MustNew(tool.Config[struct{}, string]{
+			ID: "risky",
+			Execute: func(context.Context, struct{}) (string, error) {
+				executed.Store(true)
+				return "ran", nil
+			},
+		})
+		makeApprover := func(counter *atomic.Int32, allow bool) agent.Approver {
+			return agent.ApproverFunc(func(context.Context, agent.ToolRequest) (bool, error) {
+				counter.Add(1)
+				return allow, nil
+			})
+		}
+
+		child := mustAgent(t, agent.Config{
+			Name:     "child",
+			Model:    &scriptModel{steps: []step{toolCallStep(llm.ToolCall{CallID: "rk", Name: "risky", Input: json.RawMessage(`{}`)}), finalText("done")}},
+			Tools:    []tool.Tool{risky},
+			Policy:   agent.Hooks{OnBeforeTool: func(context.Context, *agent.ToolRequest) (agent.Decision, error) { return agent.Allow, nil }},
+			Approver: makeApprover(&childCalls, true),
+		})
+		parent := mustAgent(t, agent.Config{
+			Name:  "parent",
+			Model: &scriptModel{steps: []step{toolCallStep(llm.ToolCall{CallID: "ch", Name: "child", Input: json.RawMessage(`{"prompt":"go"}`)}), finalText("done")}},
+			Tools: []tool.Tool{child.AsTool()},
+			Policy: agent.Hooks{OnBeforeTool: func(_ context.Context, req *agent.ToolRequest) (agent.Decision, error) {
+				if req.Call.Name == "risky" {
+					return agent.Ask, nil
+				}
+				return agent.Allow, nil
+			}},
+			Approver: makeApprover(&parentCalls, false),
+		})
+		if _, err := parent.Generate(context.Background(), "go"); err != nil {
+			t.Fatalf("Generate: %v", err)
+		}
+		if executed.Load() {
+			t.Fatal("child executed risky tool despite denying parent Approver")
+		}
+		if parentCalls.Load() != 1 {
+			t.Fatalf("parent approver calls = %d, want 1", parentCalls.Load())
+		}
+		if childCalls.Load() != 0 {
+			t.Fatalf("child approver calls = %d, want 0", childCalls.Load())
+		}
+	})
+
+	t.Run("parent Ask without parent Approver cannot be satisfied by child Approver", func(t *testing.T) {
+		var executed atomic.Bool
+		var childCalls atomic.Int32
+		risky := tool.MustNew(tool.Config[struct{}, string]{
+			ID: "risky",
+			Execute: func(context.Context, struct{}) (string, error) {
+				executed.Store(true)
+				return "ran", nil
+			},
+		})
+		child := mustAgent(t, agent.Config{
+			Name:  "child",
+			Model: &scriptModel{steps: []step{toolCallStep(llm.ToolCall{CallID: "rk", Name: "risky", Input: json.RawMessage(`{}`)}), finalText("done")}},
+			Tools: []tool.Tool{risky},
+			Policy: agent.Hooks{OnBeforeTool: func(context.Context, *agent.ToolRequest) (agent.Decision, error) {
+				return agent.Allow, nil
+			}},
+			Approver: agent.ApproverFunc(func(context.Context, agent.ToolRequest) (bool, error) {
+				childCalls.Add(1)
+				return true, nil
+			}),
+		})
+		parent := mustAgent(t, agent.Config{
+			Name:  "parent",
+			Model: &scriptModel{steps: []step{toolCallStep(llm.ToolCall{CallID: "ch", Name: "child", Input: json.RawMessage(`{"prompt":"go"}`)}), finalText("done")}},
+			Tools: []tool.Tool{child.AsTool()},
+			Policy: agent.Hooks{OnBeforeTool: func(_ context.Context, req *agent.ToolRequest) (agent.Decision, error) {
+				if req.Call.Name == "risky" {
+					return agent.Ask, nil
+				}
+				return agent.Allow, nil
+			}},
+		})
+		if _, err := parent.Generate(context.Background(), "go"); err != nil {
+			t.Fatalf("Generate: %v", err)
+		}
+		if executed.Load() {
+			t.Fatal("child executed risky tool despite missing parent Approver")
+		}
+		if childCalls.Load() != 0 {
+			t.Fatalf("child approver calls = %d, want 0", childCalls.Load())
+		}
+	})
+
+	t.Run("inherited parent Approver is prompted only once when both parent and child Ask", func(t *testing.T) {
+		var executed atomic.Bool
+		var parentCalls atomic.Int32
+		risky := tool.MustNew(tool.Config[struct{}, string]{
+			ID: "risky",
+			Execute: func(context.Context, struct{}) (string, error) {
+				executed.Store(true)
+				return "ran", nil
+			},
+		})
+		child := mustAgent(t, agent.Config{
+			Name:   "child",
+			Model:  &scriptModel{steps: []step{toolCallStep(llm.ToolCall{CallID: "rk", Name: "risky", Input: json.RawMessage(`{}`)}), finalText("done")}},
+			Tools:  []tool.Tool{risky},
+			Policy: agent.Hooks{OnBeforeTool: func(context.Context, *agent.ToolRequest) (agent.Decision, error) { return agent.Ask, nil }},
+		})
+		parent := mustAgent(t, agent.Config{
+			Name:  "parent",
+			Model: &scriptModel{steps: []step{toolCallStep(llm.ToolCall{CallID: "ch", Name: "child", Input: json.RawMessage(`{"prompt":"go"}`)}), finalText("done")}},
+			Tools: []tool.Tool{child.AsTool()},
+			Policy: agent.Hooks{OnBeforeTool: func(_ context.Context, req *agent.ToolRequest) (agent.Decision, error) {
+				if req.Call.Name == "risky" {
+					return agent.Ask, nil
+				}
+				return agent.Allow, nil
+			}},
+			Approver: agent.ApproverFunc(func(context.Context, agent.ToolRequest) (bool, error) {
+				parentCalls.Add(1)
+				return true, nil
+			}),
+		})
+		if _, err := parent.Generate(context.Background(), "go"); err != nil {
+			t.Fatalf("Generate: %v", err)
+		}
+		if !executed.Load() {
+			t.Fatal("expected tool to run after inherited approval")
+		}
+		if parentCalls.Load() != 1 {
+			t.Fatalf("inherited approver calls = %d, want 1 (no double prompting)", parentCalls.Load())
+		}
+	})
+}
+
+func TestAgent_AsToolExecutionModeFollowsSession(t *testing.T) {
+	child := mustAgent(t, agent.Config{
+		Name:  "worker",
+		Model: &scriptModel{steps: []step{finalText("ok")}},
+	})
+
+	if got := child.AsTool().Spec().ExecutionMode; got != tool.ExecutionParallel {
+		t.Fatalf("AsTool().Spec().ExecutionMode = %q, want %q", got, tool.ExecutionParallel)
+	}
+	if got := child.AsToolWith(agent.AsToolConfig{}).Spec().ExecutionMode; got != tool.ExecutionParallel {
+		t.Fatalf("AsToolWith(no session).Spec().ExecutionMode = %q, want %q", got, tool.ExecutionParallel)
+	}
+	sessTool := child.AsToolWith(agent.AsToolConfig{
+		Options: agent.RunOptions{Session: &session.Session{ID: "shared-sess"}},
+	})
+	if got := sessTool.Spec().ExecutionMode; got != tool.ExecutionSequential {
+		t.Fatalf("AsToolWith(with session).Spec().ExecutionMode = %q, want %q", got, tool.ExecutionSequential)
+	}
+
+	typedNoSess, err := agent.AsTypedTool(child, agent.TypedSubagentConfig[typedQuery, typedAnswer]{})
+	if err != nil {
+		t.Fatalf("AsTypedTool(no session): %v", err)
+	}
+	if got := typedNoSess.Spec().ExecutionMode; got != tool.ExecutionParallel {
+		t.Fatalf("AsTypedTool(no session).Spec().ExecutionMode = %q, want %q", got, tool.ExecutionParallel)
+	}
+
+	typedWithSess, err := agent.AsTypedTool(child, agent.TypedSubagentConfig[typedQuery, typedAnswer]{
+		Options: agent.RunOptions{Session: &session.Session{ID: "shared-typed-sess"}},
+	})
+	if err != nil {
+		t.Fatalf("AsTypedTool(with session): %v", err)
+	}
+	if got := typedWithSess.Spec().ExecutionMode; got != tool.ExecutionSequential {
+		t.Fatalf("AsTypedTool(with session).Spec().ExecutionMode = %q, want %q", got, tool.ExecutionSequential)
+	}
+}

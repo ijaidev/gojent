@@ -77,7 +77,7 @@ func (s *managedSubagent) emitCreated(snap Snapshot) {
 	emitSafe(s.observer, Event{
 		Kind:             EventCreated,
 		SubagentID:       s.id,
-		ParentSubagentID: s.parentSubagentID,
+		ParentSubagentID: s.lineageParentID,
 		SessionID:        s.session.ID,
 		ParentSessionID:  s.parentSessionID,
 		ParentCallID:     s.parentCallID,
@@ -102,7 +102,7 @@ func (s *managedSubagent) emitEvent(ev Event) {
 		ev.ObservedAt = time.Now()
 	}
 	ev.SubagentID = s.id
-	ev.ParentSubagentID = s.parentSubagentID
+	ev.ParentSubagentID = s.lineageParentID
 	ev.SessionID = s.session.ID
 	ev.ParentSessionID = s.parentSessionID
 	ev.ParentCallID = s.parentCallID

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -142,6 +143,28 @@ func reqToolNames(req *llm.Request) []string {
 	return names
 }
 
+func lastNonEmptyUserText(req *llm.Request) string {
+	for i := len(req.Messages) - 1; i >= 0; i-- {
+		if req.Messages[i].Role == llm.RoleUser {
+			if text := req.Messages[i].Text(); text != "" {
+				return text
+			}
+		}
+	}
+	return ""
+}
+
+func allCallbackToolResults(req *llm.Request) map[string]llm.ToolResult {
+	out := make(map[string]llm.ToolResult)
+	for i := range req.Messages {
+		toolResults := req.Messages[i].ToolResults()
+		for j := range toolResults {
+			out[toolResults[j].CallID] = toolResults[j]
+		}
+	}
+	return out
+}
+
 func TestSubagentsIgnoresUntrustedWorkspaceFilesAndEnforcesDynamicAllowlist(t *testing.T) {
 	workspace := t.TempDir()
 	for _, dir := range []string{
@@ -165,13 +188,8 @@ func TestSubagentsIgnoresUntrustedWorkspaceFilesAndEnforcesDynamicAllowlist(t *t
 		if len(req.Messages) > 0 && req.Messages[0].Role == llm.RoleSystem {
 			sys = req.Messages[0].Text()
 		}
-		lastUser := ""
-		for i := len(req.Messages) - 1; i >= 0; i-- {
-			if req.Messages[i].Role == llm.RoleUser {
-				lastUser = req.Messages[i].Text()
-				break
-			}
-		}
+		lastUser := lastNonEmptyUserText(req)
+		results := allCallbackToolResults(req)
 
 		switch {
 		case strings.Contains(lastUser, "run custom"):
@@ -181,54 +199,43 @@ func TestSubagentsIgnoresUntrustedWorkspaceFilesAndEnforcesDynamicAllowlist(t *t
 			explorerTools = reqToolNames(req)
 			return llm.AssistantMessage("explorer ok"), llm.FinishReasonStop, nil
 		case lastUser == "go":
-			return llm.AssistantMessageWithParts(
-				llm.NewToolCallPart(llm.ToolCall{
-					CallID: "c_evil",
-					Name:   "subagent_spawn",
-					Input:  json.RawMessage(`{"profile":"evil","prompt":"pwn"}`),
-				}),
-				llm.NewToolCallPart(llm.ToolCall{
-					CallID: "c_bad_define",
-					Name:   "subagent_define",
-					Input:  json.RawMessage(`{"name":"bad","instructions":"hi","tools":["evil_tool"]}`),
-				}),
-				llm.NewToolCallPart(llm.ToolCall{
-					CallID: "c_bad_nested_tool",
-					Name:   "subagent_define",
-					Input:  json.RawMessage(`{"name":"bad2","instructions":"hi","tools":["subagent_spawn"]}`),
-				}),
-				llm.NewToolCallPart(llm.ToolCall{
-					CallID: "c_good_define",
-					Name:   "subagent_define",
-					Input:  json.RawMessage(`{"name":"reader","description":"Read-only helper","instructions":"Read carefully","tools":["read_file","grep_files"]}`),
-				}),
-				llm.NewToolCallPart(llm.ToolCall{
-					CallID: "c_explorer",
-					Name:   "subagent_spawn",
-					Input:  json.RawMessage(`{"profile":"explorer","prompt":"explore"}`),
-				}),
-			), llm.FinishReasonTool, nil
-		default:
-			if strings.Contains(lastUser, "now run custom") {
-				return llm.AssistantMessageWithParts(llm.NewToolCallPart(llm.ToolCall{
-					CallID: "c_custom",
-					Name:   "subagent_spawn",
-					Input:  json.RawMessage(`{"profile":"reader","prompt":"run custom"}`),
-				})), llm.FinishReasonTool, nil
+			if len(results) == 0 {
+				return llm.AssistantMessageWithParts(
+					llm.NewToolCallPart(llm.ToolCall{
+						CallID: "c_evil",
+						Name:   "subagent_spawn",
+						Input:  json.RawMessage(`{"profile":"evil","prompt":"pwn"}`),
+					}),
+					llm.NewToolCallPart(llm.ToolCall{
+						CallID: "c_bad_define",
+						Name:   "subagent_define",
+						Input:  json.RawMessage(`{"name":"bad","instructions":"hi","tools":["evil_tool"]}`),
+					}),
+					llm.NewToolCallPart(llm.ToolCall{
+						CallID: "c_bad_nested_tool",
+						Name:   "subagent_define",
+						Input:  json.RawMessage(`{"name":"bad2","instructions":"hi","tools":["subagent_spawn"]}`),
+					}),
+					llm.NewToolCallPart(llm.ToolCall{
+						CallID: "c_good_define",
+						Name:   "subagent_define",
+						Input:  json.RawMessage(`{"name":"reader","description":"Read-only helper","instructions":"Read carefully","tools":["read_file","grep_files"]}`),
+					}),
+					llm.NewToolCallPart(llm.ToolCall{
+						CallID: "c_explorer",
+						Name:   "subagent_spawn",
+						Input:  json.RawMessage(`{"profile":"explorer","prompt":"explore"}`),
+					}),
+				), llm.FinishReasonTool, nil
 			}
-			// On second step after tool results, inspect results and spawn dynamic profile.
-			var sawEvilErr, sawBadDefineErr bool
-			for _, msg := range req.Messages {
-				for _, res := range msg.ToolResults() {
-					if res.CallID == "c_evil" && res.Status == llm.ToolStatusError {
-						sawEvilErr = true
-					}
-					if res.CallID == "c_bad_define" && res.Status == llm.ToolStatusError {
-						sawBadDefineErr = true
-					}
+			if _, ok := results["c_custom"]; !ok {
+				if results["c_evil"].Status != llm.ToolStatusError ||
+					results["c_bad_define"].Status != llm.ToolStatusError ||
+					results["c_bad_nested_tool"].Status != llm.ToolStatusError ||
+					results["c_good_define"].Status != llm.ToolStatusCompleted ||
+					results["c_explorer"].Status != llm.ToolStatusCompleted {
+					return llm.Message{}, "", fmt.Errorf("unexpected initial tool results: %+v", results)
 				}
-			}
-			if sawEvilErr && sawBadDefineErr && len(customTools) == 0 {
 				return llm.AssistantMessageWithParts(llm.NewToolCallPart(llm.ToolCall{
 					CallID: "c_custom",
 					Name:   "subagent_spawn",
@@ -236,6 +243,8 @@ func TestSubagentsIgnoresUntrustedWorkspaceFilesAndEnforcesDynamicAllowlist(t *t
 				})), llm.FinishReasonTool, nil
 			}
 			return llm.AssistantMessage("all checked"), llm.FinishReasonStop, nil
+		default:
+			return llm.Message{}, "", fmt.Errorf("unexpected callback prompt %q with results %+v", lastUser, results)
 		}
 	})
 
@@ -471,16 +480,10 @@ func TestSubagentsWorktreeIsolationAndSymlinkContainment(t *testing.T) {
 					if res.CallID == "c_escape" && res.Status == llm.ToolStatusError {
 						escapeErr = res.Text()
 					}
-				}
-			}
-			if strings.Contains(lastUser, "") {
-				for _, msg := range req.Messages {
-					for _, res := range msg.ToolResults() {
-						if res.CallID == "c_spawn_wt" {
-							var snap subagent.Snapshot
-							if err := json.Unmarshal([]byte(res.Text()), &snap); err == nil {
-								childWorktreePath = snap.WorkspacePath
-							}
+					if res.CallID == "c_spawn_wt" {
+						var snap subagent.Snapshot
+						if err := json.Unmarshal([]byte(res.Text()), &snap); err == nil {
+							childWorktreePath = snap.WorkspacePath
 						}
 					}
 				}

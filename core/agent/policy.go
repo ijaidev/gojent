@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"reflect"
 
 	"github.com/ijaidev/gojent/core/llm"
 	"github.com/ijaidev/gojent/core/tool"
@@ -292,4 +293,40 @@ func (p inheritedPolicy) AfterTool(ctx context.Context, result *ToolResult) erro
 		}
 	}
 	return nil
+}
+
+// approverEntry tracks a distinct Approver instance by pointer identity when
+// inherited across layers, avoiding runtime panics on uncomparable Approver
+// implementations such as ApproverFunc.
+type approverEntry struct {
+	approver Approver
+}
+
+func newApproverEntry(approver Approver) *approverEntry {
+	if approver == nil {
+		return nil
+	}
+	return &approverEntry{approver: approver}
+}
+
+func sameApprover(a, b *approverEntry) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	if a == b {
+		return true
+	}
+	va, vb := reflect.ValueOf(a.approver), reflect.ValueOf(b.approver)
+	if !va.IsValid() || !vb.IsValid() || va.Type() != vb.Type() {
+		return false
+	}
+	if va.Kind() == reflect.Pointer {
+		return va.Pointer() == vb.Pointer()
+	}
+	return false
+}
+
+type approvalLayer struct {
+	policy   Policy
+	approver *approverEntry
 }

@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -481,22 +482,22 @@ func (s *Service) subagentRunHooks(
 		Instructions: instructions,
 		Policy: agent.Hooks{
 			OnBeforeTool: func(toolCtx context.Context, req *agent.ToolRequest) (agent.Decision, error) {
+				args := string(req.Call.Arguments)
+				if args == "" {
+					args = "{}"
+				}
 				// Grandchild runs inherit this policy via agent ancestry; let the
 				// grandchild's own RunHooks policy handle its tool gating with
 				// its own session ID while still enforcing plan mode here.
 				if activeSess, ok := session.FromContext(toolCtx); ok && activeSess.ID != "" && activeSess.ID != meta.Session.ID {
-					if planMode && isMutatingTool(req.Call.Name) {
+					if planMode && isMutatingTool(req.Call.Name, args) {
 						return agent.Deny, nil
 					}
 					return agent.Allow, nil
 				}
 
-				if planMode && isMutatingTool(req.Call.Name) {
+				if planMode && isMutatingTool(req.Call.Name, args) {
 					return agent.Deny, nil
-				}
-				args := string(req.Call.Arguments)
-				if args == "" {
-					args = "{}"
 				}
 				if approval != nil {
 					decision, approveErr := approval(toolCtx, ChildToolApprovalRequest{
@@ -517,7 +518,7 @@ func (s *Service) subagentRunHooks(
 					}
 					return agent.Allow, nil
 				}
-				if childThread.AccessMode == AccessAsk && isMutatingTool(req.Call.Name) {
+				if childThread.AccessMode == AccessAsk && (isMutatingTool(req.Call.Name, args) || req.Call.Name == "subagent_cancel") {
 					return agent.Deny, nil
 				}
 				return agent.Allow, nil
@@ -526,13 +527,29 @@ func (s *Service) subagentRunHooks(
 	}
 }
 
-func isMutatingTool(name string) bool {
+func isMutatingTool(name, rawArguments string) bool {
+	if name == "subagent_spawn" {
+		return isWorktreeSpawnArguments(rawArguments)
+	}
 	switch name {
 	case "write_file", "edit_file", "execute_command", "kill_process", "subagent_cleanup":
 		return true
 	default:
 		return false
 	}
+}
+
+func isWorktreeSpawnArguments(rawArguments string) bool {
+	if strings.TrimSpace(rawArguments) == "" {
+		return false
+	}
+	var args struct {
+		Workspace string `json:"workspace"`
+	}
+	if err := json.Unmarshal([]byte(rawArguments), &args); err != nil {
+		return false
+	}
+	return strings.TrimSpace(args.Workspace) == "worktree"
 }
 
 func hasToolNamed(tools []tool.Tool, name string) bool {

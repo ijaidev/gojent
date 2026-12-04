@@ -661,6 +661,19 @@ func TestSubagentsACPAskModeNestedGrandchildPermissionsAndWorktree(t *testing.T)
 			return sliceStream(ctx, textStep("grandchild done")...), nil
 
 		case "plan check":
+			if _, ok := results["plan_spawn_wt"]; !ok {
+				in, _ := json.Marshal(map[string]any{
+					"profile":   "worker",
+					"title":     "Plan Worktree Child",
+					"workspace": "worktree",
+					"prompt":    "should never run",
+				})
+				return sliceStream(ctx, toolCallStep(llm.ToolCall{
+					CallID: "plan_spawn_wt",
+					Name:   "subagent_spawn",
+					Input:  in,
+				})...), nil
+			}
 			if _, ok := results["plan_spawn"]; !ok {
 				in, _ := json.Marshal(map[string]any{
 					"profile": "worker",
@@ -704,7 +717,7 @@ func TestSubagentsACPAskModeNestedGrandchildPermissionsAndWorktree(t *testing.T)
 	childAnnounceIdx, gcAnnounceIdx, gcPermIdx = -1, -1, -1
 	var gcAnnouncedOnRoot bool
 	var permissionSessions []string
-	var rootEditAsked, cleanupAsked bool
+	var rootSpawnAsked, rootEditAsked, cleanupAsked bool
 
 	frames := collectUntilRootIdle(h, rootID, func(permission map[string]any) string {
 		params := permissionParams(t, permission)
@@ -714,6 +727,9 @@ func TestSubagentsACPAskModeNestedGrandchildPermissionsAndWorktree(t *testing.T)
 		permissionSessions = append(permissionSessions, fmt.Sprintf("%s:%s", sid, callID))
 
 		switch callID {
+		case "root_spawn":
+			rootSpawnAsked = true
+			return permissionAllowOnce
 		case "gc_write_deny":
 			return permissionRejectOnce
 		case "gc_write_allow":
@@ -781,6 +797,7 @@ func TestSubagentsACPAskModeNestedGrandchildPermissionsAndWorktree(t *testing.T)
 
 	// Verify permission session routing and scoping.
 	wantPerms := []string{
+		rootID + ":root_spawn",
 		grandchildID + ":gc_write_deny",
 		grandchildID + ":gc_write_allow",
 		childID + ":child_edit",
@@ -798,6 +815,14 @@ func TestSubagentsACPAskModeNestedGrandchildPermissionsAndWorktree(t *testing.T)
 		if !found {
 			t.Fatalf("missing permission %q in %v", want, permissionSessions)
 		}
+	}
+	for _, got := range permissionSessions {
+		if got == childID+":child_spawn_gc" {
+			t.Fatalf("inherit subagent_spawn unexpectedly requested permission: %v", permissionSessions)
+		}
+	}
+	if !rootSpawnAsked {
+		t.Fatal("subagent_spawn with workspace=worktree did not request permission in ask mode")
 	}
 	if !rootEditAsked {
 		t.Fatal("child allow_always on edit_file leaked to root parent")
@@ -820,20 +845,30 @@ func TestSubagentsACPAskModeNestedGrandchildPermissionsAndWorktree(t *testing.T)
 		}
 	}
 
-	// Verify plan mode blocks child mutating tool without issuing session/request_permission.
+	// Verify plan mode blocks worktree spawn and child mutating tool without issuing session/request_permission.
 	setCollaborationMode(t, h, 10, rootID, "plan")
 	promptText(h, 11, rootID, "plan check")
 	planFrames := collectUntilRootIdle(h, rootID, func(permission map[string]any) string {
 		t.Fatalf("plan mode requested permission instead of failing closed: %v", permission)
 		return ""
 	}, nil)
-	var sawPlanWriteFailed bool
+	var sawPlanWorktreeFailed, sawPlanWriteFailed bool
 	for _, f := range planFrames {
-		if f.update != nil && f.update["sessionUpdate"] == "tool_call_update" && f.update["toolCallId"] == "plan_write" {
-			if f.update["status"] == "failed" {
-				sawPlanWriteFailed = true
+		if f.update != nil && f.update["sessionUpdate"] == "tool_call_update" {
+			switch f.update["toolCallId"] {
+			case "plan_spawn_wt":
+				if f.update["status"] == "failed" {
+					sawPlanWorktreeFailed = true
+				}
+			case "plan_write":
+				if f.update["status"] == "failed" {
+					sawPlanWriteFailed = true
+				}
 			}
 		}
+	}
+	if !sawPlanWorktreeFailed {
+		t.Fatal("expected subagent_spawn with workspace=worktree under plan mode to fail closed")
 	}
 	if !sawPlanWriteFailed {
 		t.Fatal("expected plan_write in child under plan mode to fail closed")
@@ -1182,5 +1217,95 @@ func TestSubagentsACPCancelIdleAndReuseAfterCancel(t *testing.T) {
 	}
 	if turn4Stop != "end_turn" {
 		t.Fatalf("turn 4 after prior cancel stopReason = %v, want end_turn", turn4Stop)
+	}
+}
+
+func TestSubagentsACPCancelToolRequiresPermissionAndRejectChildFailsClosed(t *testing.T) {
+	if !toolNeedsPermission("subagent_cancel") {
+		t.Fatal("toolNeedsPermission(\"subagent_cancel\") = false, want true")
+	}
+
+	cwd := t.TempDir()
+	childEntered := make(chan struct{})
+	childRelease := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(childRelease) })
+	})
+
+	h := newHarness(t, customStreamModel(func(ctx context.Context, req *llm.Request) (llm.Stream, error) {
+		prompt := lastUserText(req)
+		results := allToolResults(req)
+		switch prompt {
+		case "cancel tool flow":
+			if _, ok := results["p_spawn_bg"]; !ok {
+				in, _ := json.Marshal(map[string]any{
+					"profile":    "worker",
+					"prompt":     "hold child",
+					"background": true,
+				})
+				return sliceStream(ctx, toolCallStep(llm.ToolCall{
+					CallID: "p_spawn_bg",
+					Name:   "subagent_spawn",
+					Input:  in,
+				})...), nil
+			}
+			if _, ok := results["p_cancel"]; !ok {
+				subID, _ := findSubagentIDFromResult(t, results["p_spawn_bg"])
+				in, _ := json.Marshal(map[string]any{"subagent_id": subID})
+				return sliceStream(ctx, toolCallStep(llm.ToolCall{
+					CallID: "p_cancel",
+					Name:   "subagent_cancel",
+					Input:  in,
+				})...), nil
+			}
+			return sliceStream(ctx, textStep("cancel checked")...), nil
+		case "hold child":
+			close(childEntered)
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-childRelease:
+				return sliceStream(ctx, textStep("done")...), nil
+			}
+		default:
+			return sliceStream(ctx, textStep("ok")...), nil
+		}
+	}))
+	initializeHarness(t, h)
+	rootID := createSession(t, h, 2, cwd, nil)
+
+	promptText(h, 3, rootID, "cancel tool flow")
+	var cancelAsked bool
+	frames := collectUntilRootIdle(h, rootID, func(permission map[string]any) string {
+		tc := permissionToolCall(t, permission)
+		if tc["toolCallId"] == "p_cancel" {
+			cancelAsked = true
+			return permissionAllowOnce
+		}
+		t.Fatalf("unexpected permission request: %v", permission)
+		return permissionRejectOnce
+	}, nil)
+	if !cancelAsked {
+		t.Fatal("subagent_cancel did not request permission in ask mode")
+	}
+	var cancelCompleted bool
+	for _, f := range frames {
+		if f.sessionID == rootID && f.update != nil && f.update["sessionUpdate"] == "tool_call_update" && f.update["toolCallId"] == "p_cancel" {
+			if f.update["status"] == "completed" {
+				cancelCompleted = true
+			}
+		}
+	}
+	if !cancelCompleted {
+		t.Fatal("expected approved subagent_cancel to complete")
+	}
+
+	// Verify rejectIfChildSession fails closed when GetThread returns a non-ErrThreadNotFound error.
+	if err := h.service.Close(context.Background()); err != nil {
+		t.Fatalf("service.Close: %v", err)
+	}
+	if rpcErr := h.server.rejectIfChildSession(context.Background(), "unknown_session_id"); rpcErr == nil {
+		t.Fatal("expected rejectIfChildSession to fail closed when GetThread returns non-ErrThreadNotFound error")
 	}
 }

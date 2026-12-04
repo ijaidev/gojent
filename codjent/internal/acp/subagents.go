@@ -752,7 +752,13 @@ func (s *Server) rejectIfChildSession(ctx context.Context, sessionID string) *rp
 		return nil
 	}
 	detail, err := s.service.GetThread(ctx, trimmed)
-	if err == nil && detail != nil && detail.Thread != nil && detail.Thread.ParentThreadID != "" {
+	if err != nil {
+		if errors.Is(err, app.ErrThreadNotFound) {
+			return nil
+		}
+		return mapAppError(err, trimmed)
+	}
+	if detail != nil && detail.Thread != nil && detail.Thread.ParentThreadID != "" {
 		return invalidParams("session %q is a child subagent session", trimmed)
 	}
 	return nil
@@ -792,13 +798,13 @@ func (s *Server) approveChildTool(ctx context.Context, rootSess *session, req ap
 		child.mu.Unlock()
 	}
 
-	if rootSess.planMode.Load() && childSess.toolMutates(req.Name) {
+	if rootSess.planMode.Load() && childSess.toolMutates(req.Name, req.Arguments) {
 		return app.ToolApprovalDecision{
 			Allow: false,
 			Note:  "Plan mode is active; mutating tools are blocked until the user switches to Default mode",
 		}, nil
 	}
-	if !childSess.toolNeedsPermission(req.Name) {
+	if !childSess.toolNeedsPermission(req.Name, req.Arguments) {
 		return app.ToolApprovalDecision{Allow: true}, nil
 	}
 	if child != nil && child.ancestorRejected(req.Name) {

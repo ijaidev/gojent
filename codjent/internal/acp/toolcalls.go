@@ -71,13 +71,13 @@ func toolKind(name string) string {
 // state. Unknown and external tools default to gated; read/search tools do not.
 func toolNeedsPermission(name string) bool {
 	switch name {
-	case "write_file", "edit_file", "execute_command", "kill_process", "subagent_cleanup":
+	case "write_file", "edit_file", "execute_command", "kill_process", "subagent_cleanup", "subagent_cancel":
 		return true
 	case "read_file", "list_files", "glob_files", "grep_files",
 		"process_status", "read_process_output", "wait_process",
 		"task_create", "task_list", "task_update", "ask_user",
 		"subagent_spawn", "subagent_send", "subagent_wait",
-		"subagent_status", "subagent_cancel", "subagent_define":
+		"subagent_status", "subagent_define":
 		return false
 	}
 	switch toolKind(name) {
@@ -86,6 +86,17 @@ func toolNeedsPermission(name string) bool {
 	default:
 		return true
 	}
+}
+
+func isWorktreeSubagentSpawn(rawArguments string) bool {
+	return strings.TrimSpace(argumentString(toolArguments(rawArguments), "workspace")) == "worktree"
+}
+
+func toolCallNeedsPermission(name, rawArguments string) bool {
+	if name == "subagent_spawn" {
+		return isWorktreeSubagentSpawn(rawArguments)
+	}
+	return toolNeedsPermission(name)
 }
 
 // toolTitle is a short human description of a call for ACP clients.

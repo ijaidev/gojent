@@ -298,34 +298,82 @@ func (r *runner) runToolCall(ctx context.Context, impl tool.Tool, found bool, ca
 }
 
 func (r *runner) beforeTool(ctx context.Context, step int, call tool.Call, spec tool.Spec) (Decision, error) {
-	if r.opts.Policy == nil {
+	layers := r.approvalLayers
+	if len(layers) == 0 && r.opts.Policy != nil {
+		layers = []approvalLayer{{
+			policy:   r.opts.Policy,
+			approver: newApproverEntry(r.opts.Approver),
+		}}
+	}
+	if len(layers) == 0 {
 		return Allow, nil
 	}
-	var decision Decision
-	err := callPolicy(func() error {
-		var policyErr error
-		decision, policyErr = r.opts.Policy.BeforeTool(ctx, &ToolRequest{Step: step, Call: call, Spec: spec})
-		return policyErr
-	})
-	if err != nil {
-		return Deny, err
+
+	req := ToolRequest{Step: step, Call: call, Spec: spec}
+	decisions := make([]Decision, len(layers))
+	worst := Allow
+	for i, layer := range layers {
+		if layer.policy == nil {
+			decisions[i] = Allow
+			continue
+		}
+		var decision Decision
+		err := callPolicy(func() error {
+			var policyErr error
+			decision, policyErr = layer.policy.BeforeTool(ctx, &req)
+			return policyErr
+		})
+		if err != nil {
+			return Deny, err
+		}
+		decisions[i] = decision
+		if decision.strictSeverity() > worst.strictSeverity() {
+			worst = decision
+		}
 	}
-	if decision == Ask {
-		if r.opts.Approver == nil {
+
+	if worst == Terminate {
+		return Terminate, nil
+	}
+	if worst != Allow && worst != Ask {
+		return Deny, nil
+	}
+	if worst == Allow {
+		return Allow, nil
+	}
+
+	var approved []*approverEntry
+	for i, layer := range layers {
+		if decisions[i] != Ask {
+			continue
+		}
+		if layer.approver == nil || layer.approver.approver == nil {
 			return Deny, nil
 		}
-		approved, approveErr := callApprove(func() (bool, error) {
-			return r.opts.Approver.Approve(ctx, ToolRequest{Step: step, Call: call, Spec: spec})
+		if hasApprover(approved, layer.approver) {
+			continue
+		}
+		ok, approveErr := callApprove(func() (bool, error) {
+			return layer.approver.approver.Approve(ctx, req)
 		})
 		if approveErr != nil {
 			return Deny, approveErr
 		}
-		if !approved {
+		if !ok {
 			return Deny, nil
 		}
-		return Allow, nil
+		approved = append(approved, layer.approver)
 	}
-	return decision, nil
+	return Allow, nil
+}
+
+func hasApprover(list []*approverEntry, target *approverEntry) bool {
+	for _, item := range list {
+		if sameApprover(item, target) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *runner) afterTool(ctx context.Context, step int, call tool.Call, result *tool.Result, err error) error {

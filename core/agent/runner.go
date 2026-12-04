@@ -22,10 +22,11 @@ import (
 // else is mutable state for this run. It stays private so Agent remains the
 // public execution surface.
 type runner struct {
-	name         string
-	instructions string
-	opts         RunOptions
-	tools        *toolRegistry
+	name           string
+	instructions   string
+	opts           RunOptions
+	tools          *toolRegistry
+	approvalLayers []approvalLayer
 
 	runID      string
 	steps      int
@@ -114,7 +115,20 @@ func (r *runner) initRuntime(ctx context.Context) (context.Context, RunAncestry,
 		}
 	}
 
+	approverEntry := newApproverEntry(r.opts.Approver)
+	var layers []approvalLayer
 	if hasParent && !r.opts.DisablePolicyInheritance {
+		if approverEntry == nil {
+			approverEntry = parent.approverEntry
+			r.opts.Approver = parent.approver
+		}
+		layers = slices.Clone(parent.approvalLayers)
+		if r.opts.Policy != nil {
+			layers = append(layers, approvalLayer{
+				policy:   r.opts.Policy,
+				approver: approverEntry,
+			})
+		}
 		if parent.policy != nil {
 			if r.opts.Policy != nil {
 				r.opts.Policy = inheritedPolicy{parent: parent.policy, child: r.opts.Policy}
@@ -122,10 +136,13 @@ func (r *runner) initRuntime(ctx context.Context) (context.Context, RunAncestry,
 				r.opts.Policy = parent.policy
 			}
 		}
-		if r.opts.Approver == nil {
-			r.opts.Approver = parent.approver
-		}
+	} else if r.opts.Policy != nil {
+		layers = []approvalLayer{{
+			policy:   r.opts.Policy,
+			approver: approverEntry,
+		}}
 	}
+	r.approvalLayers = layers
 
 	var parentBudget *budgetTracker
 	if hasParent && !r.opts.IsolateBudget {
@@ -162,13 +179,15 @@ func (r *runner) initRuntime(ctx context.Context) (context.Context, RunAncestry,
 		childEmit = r.emit
 	}
 	ctx = withRunState(ctx, runRuntime{
-		ancestry:  ancestry,
-		sessionID: sessionID,
-		maxDepth:  effectiveMaxDepth,
-		budget:    r.budget,
-		policy:    r.opts.Policy,
-		approver:  r.opts.Approver,
-		emit:      childEmit,
+		ancestry:       ancestry,
+		sessionID:      sessionID,
+		maxDepth:       effectiveMaxDepth,
+		budget:         r.budget,
+		policy:         r.opts.Policy,
+		approver:       r.opts.Approver,
+		approverEntry:  approverEntry,
+		approvalLayers: layers,
+		emit:           childEmit,
 	})
 	return ctx, ancestry, effectiveMaxDepth
 }
