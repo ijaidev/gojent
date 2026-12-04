@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ijaidev/gojent/codjent/internal/provider"
 	"github.com/ijaidev/gojent/core/llm"
@@ -626,4 +627,241 @@ func initTestGitRepo(t *testing.T) string {
 	runGit("add", "README.md")
 	runGit("commit", "-m", "initial")
 	return dir
+}
+
+func TestSubagentsWorktreeGrandchildDoesNotRegainRootAdditionalDirs(t *testing.T) {
+	repoDir := initTestGitRepo(t)
+	extraDir := t.TempDir()
+	extraSecret := filepath.Join(extraDir, "root-extra.txt")
+	if err := os.WriteFile(extraSecret, []byte("extra-secret"), 0o600); err != nil {
+		t.Fatalf("WriteFile extra: %v", err)
+	}
+
+	var grandchildReadErr string
+	readCallJSON, _ := json.Marshal(map[string]string{"path": extraSecret})
+
+	svc, _, _ := newCallbackService(t, AccessFull, repoDir, func(_ context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
+		lastUser := ""
+		for i := len(req.Messages) - 1; i >= 0; i-- {
+			if req.Messages[i].Role == llm.RoleUser {
+				lastUser = req.Messages[i].Text()
+				break
+			}
+		}
+		switch lastUser {
+		case "start worktree":
+			return llm.AssistantMessageWithParts(llm.NewToolCallPart(llm.ToolCall{
+				CallID: "c_wt",
+				Name:   "subagent_spawn",
+				Input:  json.RawMessage(`{"profile":"worker","workspace":"worktree","prompt":"spawn grandchild"}`),
+			})), llm.FinishReasonTool, nil
+		case "spawn grandchild":
+			return llm.AssistantMessageWithParts(llm.NewToolCallPart(llm.ToolCall{
+				CallID: "c_gc",
+				Name:   "subagent_spawn",
+				Input:  json.RawMessage(`{"profile":"explorer","workspace":"inherit","prompt":"read root extra"}`),
+			})), llm.FinishReasonTool, nil
+		case "read root extra":
+			return llm.AssistantMessageWithParts(llm.NewToolCallPart(llm.ToolCall{
+				CallID: "c_read_extra",
+				Name:   "read_file",
+				Input:  readCallJSON,
+			})), llm.FinishReasonTool, nil
+		default:
+			for _, msg := range req.Messages {
+				for _, res := range msg.ToolResults() {
+					if res.CallID == "c_read_extra" && res.Status != llm.ToolStatusCompleted {
+						grandchildReadErr = res.Text()
+					}
+				}
+			}
+			return llm.AssistantMessage("done"), llm.FinishReasonStop, nil
+		}
+	})
+
+	ctx := context.Background()
+	parent, err := svc.CreateThread(ctx, CreateThreadInput{
+		Cwd:            repoDir,
+		AdditionalDirs: []string{extraDir},
+		AccessMode:     AccessFull,
+	})
+	if err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+	run, err := svc.StartMessage(ctx, parent.ID, "start worktree")
+	if err != nil {
+		t.Fatalf("StartMessage: %v", err)
+	}
+	reader := subscribe(t, svc, run.ID)
+	defer reader.cancel()
+	reader.drain(t)
+
+	if grandchildReadErr == "" {
+		t.Fatal("expected grandchild of worktree child to be blocked from reading root AdditionalDirs")
+	}
+}
+
+func TestSubagentsUpdateThreadInvalidatesCachedHost(t *testing.T) {
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dirA, "a.txt"), []byte("from-a"), 0o600); err != nil {
+		t.Fatalf("WriteFile a.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dirB, "b.txt"), []byte("from-b"), 0o600); err != nil {
+		t.Fatalf("WriteFile b.txt: %v", err)
+	}
+
+	var readBOut string
+	var readAInBErr string
+	svc, _, _ := newCallbackService(t, AccessFull, dirA, func(_ context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
+		lastUser := ""
+		for i := len(req.Messages) - 1; i >= 0; i-- {
+			if req.Messages[i].Role == llm.RoleUser {
+				lastUser = req.Messages[i].Text()
+				break
+			}
+		}
+		switch lastUser {
+		case "run in A":
+			return llm.AssistantMessageWithParts(llm.NewToolCallPart(llm.ToolCall{
+				CallID: "c_spawn_a",
+				Name:   "subagent_spawn",
+				Input:  json.RawMessage(`{"profile":"explorer","prompt":"child A"}`),
+			})), llm.FinishReasonTool, nil
+		case "child A":
+			return llm.AssistantMessage("ok A"), llm.FinishReasonStop, nil
+		case "run in B":
+			return llm.AssistantMessageWithParts(llm.NewToolCallPart(llm.ToolCall{
+				CallID: "c_spawn_b",
+				Name:   "subagent_spawn",
+				Input:  json.RawMessage(`{"profile":"explorer","prompt":"child B"}`),
+			})), llm.FinishReasonTool, nil
+		case "child B":
+			return llm.AssistantMessageWithParts(
+				llm.NewToolCallPart(llm.ToolCall{
+					CallID: "c_read_b",
+					Name:   "read_file",
+					Input:  json.RawMessage(`{"path":"b.txt"}`),
+				}),
+				llm.NewToolCallPart(llm.ToolCall{
+					CallID: "c_read_a",
+					Name:   "read_file",
+					Input:  json.RawMessage(`{"path":"a.txt"}`),
+				}),
+			), llm.FinishReasonTool, nil
+		default:
+			for _, msg := range req.Messages {
+				for _, res := range msg.ToolResults() {
+					if res.CallID == "c_read_b" && res.Status == llm.ToolStatusCompleted {
+						readBOut = res.Text()
+					}
+					if res.CallID == "c_read_a" && res.Status != llm.ToolStatusCompleted {
+						readAInBErr = res.Text()
+					}
+				}
+			}
+			return llm.AssistantMessage("done"), llm.FinishReasonStop, nil
+		}
+	})
+
+	ctx := context.Background()
+	thread, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: dirA, AccessMode: AccessFull})
+	if err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+
+	run1, err := svc.StartMessage(ctx, thread.ID, "run in A")
+	if err != nil {
+		t.Fatalf("StartMessage 1: %v", err)
+	}
+	r1 := subscribe(t, svc, run1.ID)
+	r1.drain(t)
+	r1.cancel()
+
+	if _, err := svc.UpdateThread(ctx, thread.ID, UpdateThreadInput{Cwd: &dirB}); err != nil {
+		t.Fatalf("UpdateThread: %v", err)
+	}
+
+	run2, err := svc.StartMessage(ctx, thread.ID, "run in B")
+	if err != nil {
+		t.Fatalf("StartMessage 2: %v", err)
+	}
+	r2 := subscribe(t, svc, run2.ID)
+	r2.drain(t)
+	r2.cancel()
+
+	if !strings.Contains(readBOut, "from-b") {
+		t.Fatalf("expected child after UpdateThread to read b.txt in dirB, got %q", readBOut)
+	}
+	if readAInBErr == "" {
+		t.Fatal("expected child after UpdateThread not to read a.txt from stale dirA")
+	}
+}
+
+func TestDeleteThreadPreservesThreadWhenSubagentCloseFails(t *testing.T) {
+	workspace := t.TempDir()
+	childEntered := make(chan struct{})
+	childRelease := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(childRelease) })
+	})
+
+	svc, _, _ := newCallbackService(t, AccessFull, workspace, func(_ context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
+		lastUser := ""
+		for i := len(req.Messages) - 1; i >= 0; i-- {
+			if req.Messages[i].Role == llm.RoleUser {
+				lastUser = req.Messages[i].Text()
+				break
+			}
+		}
+		switch lastUser {
+		case "spawn bg":
+			return llm.AssistantMessageWithParts(llm.NewToolCallPart(llm.ToolCall{
+				CallID: "c_bg",
+				Name:   "subagent_spawn",
+				Input:  json.RawMessage(`{"profile":"explorer","prompt":"block bg","background":true}`),
+			})), llm.FinishReasonTool, nil
+		case "block bg":
+			close(childEntered)
+			<-childRelease
+			return llm.AssistantMessage("released"), llm.FinishReasonStop, nil
+		default:
+			return llm.AssistantMessage("parent done"), llm.FinishReasonStop, nil
+		}
+	})
+	svc.subagentCloseTimeout = 25 * time.Millisecond
+
+	ctx := context.Background()
+	thread, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: workspace, AccessMode: AccessFull})
+	if err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+	run, err := svc.StartMessage(ctx, thread.ID, "spawn bg")
+	if err != nil {
+		t.Fatalf("StartMessage: %v", err)
+	}
+	r := subscribe(t, svc, run.ID)
+	r.drain(t)
+	r.cancel()
+
+	<-childEntered
+
+	// First DeleteThread must fail because the background child does not exit within subagentCloseTimeout,
+	// and the thread must remain persisted in the store.
+	if err := svc.DeleteThread(ctx, thread.ID); err == nil {
+		t.Fatal("expected DeleteThread to fail when subagent close times out")
+	}
+	if _, err := svc.GetThread(ctx, thread.ID); err != nil {
+		t.Fatalf("expected thread preserved after failed DeleteThread, got err=%v", err)
+	}
+
+	// Release child and retry DeleteThread -> succeeds cleanly.
+	releaseOnce.Do(func() { close(childRelease) })
+	if err := svc.DeleteThread(ctx, thread.ID); err != nil {
+		t.Fatalf("DeleteThread retry: %v", err)
+	}
+	if _, err := svc.GetThread(ctx, thread.ID); !errors.Is(err, ErrThreadNotFound) {
+		t.Fatalf("expected ErrThreadNotFound after successful DeleteThread, got %v", err)
+	}
 }

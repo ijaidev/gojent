@@ -446,15 +446,29 @@ func TestAgent_ParallelBatchReturnsEarliestFatalErrorInCallOrder(t *testing.T) {
 	firstErr := errors.New("first fatal")
 	secondErr := errors.New("second fatal")
 
-	bothEntered := make(chan struct{}, 2)
+	firstEntered := make(chan struct{})
 	releaseFirst := make(chan struct{})
+	var enterOnce sync.Once
+	var releaseOnce sync.Once
+	unlockFirst := func() {
+		releaseOnce.Do(func() {
+			close(releaseFirst)
+		})
+	}
+	t.Cleanup(unlockFirst)
 
 	tTool := tool.MustNew(tool.Config[echoInput, string]{
 		ID: "fail",
-		Execute: func(_ context.Context, in echoInput) (string, error) {
-			bothEntered <- struct{}{}
+		Execute: func(ctx context.Context, in echoInput) (string, error) {
 			if in.Value == "first" {
+				enterOnce.Do(func() { close(firstEntered) })
 				<-releaseFirst
+			} else {
+				select {
+				case <-firstEntered:
+				case <-ctx.Done():
+					return "", ctx.Err()
+				}
 			}
 			return in.Value, nil
 		},
@@ -467,21 +481,20 @@ func TestAgent_ParallelBatchReturnsEarliestFatalErrorInCallOrder(t *testing.T) {
 		),
 	}}
 
-	var count atomic.Int32
 	policy := afterToolFuncPolicy{
 		afterTool: func(_ context.Context, res *agent.ToolResult) error {
-			if count.Add(1) == 2 {
-				close(releaseFirst)
+			if res.Call.ID == "c2" {
+				unlockFirst()
+				return secondErr
 			}
-			if res.Call.ID == "c1" {
-				return firstErr
-			}
-			return secondErr
+			return firstErr
 		},
 	}
 
 	a := mustAgent(t, agent.Config{Name: "order", Model: model, Tools: []tool.Tool{tTool}})
-	_, err := a.Generate(context.Background(), "go", agent.WithPolicy(policy))
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, err := a.Generate(ctx, "go", agent.WithPolicy(policy))
 	if !errors.Is(err, firstErr) {
 		t.Fatalf("err = %v, want firstErr (%v)", err, firstErr)
 	}

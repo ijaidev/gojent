@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ijaidev/gojent/codjent/internal/app"
 	"github.com/ijaidev/gojent/core/llm"
 	"github.com/ijaidev/gojent/providers/mockllm"
 	"github.com/ijaidev/gojent/tools/subagent"
@@ -861,4 +863,324 @@ func initACPTestGitRepo(t *testing.T) string {
 	runGit("commit", "-m", "initial")
 	_ = time.Second
 	return dir
+}
+
+func TestSubagentsBridgeClearsCallRefsAcrossRuns(t *testing.T) {
+	cwd := t.TempDir()
+	rootID := "root_1"
+	srv := &Server{
+		out:           io.Discard,
+		childSessions: make(map[string]*acpSubagent),
+	}
+	bridge := newSubagentBridge(srv, &session{
+		id:    rootID,
+		cwd:   cwd,
+		roots: []string{cwd},
+	})
+
+	bridge.observe(subagent.Event{
+		Kind:            subagent.EventCreated,
+		SubagentID:      "sub_1",
+		SessionID:       "child_sess_1",
+		ParentSessionID: rootID,
+		ParentCallID:    "reused_call_id",
+		Profile:         "worker",
+		Snapshot:        &subagent.Snapshot{WorkspacePath: cwd},
+	})
+
+	// First consumption returns the linked child session and deletes the ref.
+	first := bridge.takeSessionLinksForTool(rootID, "reused_call_id", "subagent_spawn", "")
+	if len(first) != 1 || first[0] != "child_sess_1" {
+		t.Fatalf("first takeSessionLinksForTool = %v, want [child_sess_1]", first)
+	}
+	// Reusing the same call ID on a later turn without new output must not inherit the old link.
+	second := bridge.takeSessionLinksForTool(rootID, "reused_call_id", "subagent_spawn", "")
+	if len(second) != 0 {
+		t.Fatalf("second takeSessionLinksForTool = %v, want empty", second)
+	}
+
+	// Clearing at run end removes unconsumed callRefs for that session.
+	bridge.recordCallRef(rootID, "aborted_call_id", "child_sess_1")
+	bridge.clearSessionCallRefs(rootID)
+	afterClear := bridge.takeSessionLinksForTool(rootID, "aborted_call_id", "subagent_spawn", "")
+	if len(afterClear) != 0 {
+		t.Fatalf("takeSessionLinksForTool after clear = %v, want empty", afterClear)
+	}
+}
+
+func TestSubagentsConcurrentChildRejectAlwaysBlocksInFlightAllowOnce(t *testing.T) {
+	cwd := t.TempDir()
+	h := newHarness(t, customStreamModel(func(ctx context.Context, _ *llm.Request) (llm.Stream, error) {
+		return sliceStream(ctx, textStep("ok")...), nil
+	}))
+	initializeHarness(t, h)
+	rootID := createSession(t, h, 2, cwd, nil)
+
+	rootSess, rpcErr := h.server.session(rootID)
+	if rpcErr != nil {
+		t.Fatalf("session: %v", rpcErr)
+	}
+	rootSess.subagentBridge.observe(subagent.Event{
+		Kind:            subagent.EventCreated,
+		SubagentID:      "sub_conc",
+		SessionID:       "child_conc",
+		ParentSessionID: rootID,
+		Profile:         "worker",
+		Snapshot:        &subagent.Snapshot{WorkspacePath: cwd},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Concurrent child approveChildTool calls on the same child session:
+	//    RejectAlways on call 2 blocks in-flight AllowOnce on call 1.
+	child1Ch := make(chan app.ToolApprovalDecision, 1)
+	child2Ch := make(chan app.ToolApprovalDecision, 1)
+	go func() {
+		dec, err := h.server.approveChildTool(ctx, rootSess, app.ChildToolApprovalRequest{
+			SessionID:       "child_conc",
+			ParentSessionID: rootID,
+			SubagentID:      "sub_conc",
+			Cwd:             cwd,
+			ToolCallID:      "cc1",
+			Name:            "write_file",
+			Arguments:       `{"path":"a.txt"}`,
+		})
+		if err != nil {
+			t.Errorf("approveChildTool 1: %v", err)
+		}
+		child1Ch <- dec
+	}()
+	go func() {
+		dec, err := h.server.approveChildTool(ctx, rootSess, app.ChildToolApprovalRequest{
+			SessionID:       "child_conc",
+			ParentSessionID: rootID,
+			SubagentID:      "sub_conc",
+			Cwd:             cwd,
+			ToolCallID:      "cc2",
+			Name:            "write_file",
+			Arguments:       `{"path":"b.txt"}`,
+		})
+		if err != nil {
+			t.Errorf("approveChildTool 2: %v", err)
+		}
+		child2Ch <- dec
+	}()
+
+	nextPerm := func() map[string]any {
+		t.Helper()
+		for {
+			msg := h.next()
+			if msg["method"] == "session/request_permission" {
+				return msg
+			}
+		}
+	}
+
+	p1 := nextPerm()
+	p2 := nextPerm()
+	h.respondPermission(p2, permissionRejectAlways)
+	if dec2 := <-child2Ch; dec2.Allow {
+		t.Fatalf("child RejectAlways unexpectedly allowed: %+v", dec2)
+	}
+	h.respondPermission(p1, permissionAllowOnce)
+	if dec1 := <-child1Ch; dec1.Allow {
+		t.Fatalf("in-flight child AllowOnce allowed despite concurrent child RejectAlways: %+v", dec1)
+	}
+
+	// 2. Concurrent root RejectAlways blocks in-flight child AllowAlways via ancestor check.
+	childAncCh := make(chan app.ToolApprovalDecision, 1)
+	rootAncCh := make(chan app.ToolApprovalDecision, 1)
+	go func() {
+		dec, err := h.server.approveChildTool(ctx, rootSess, app.ChildToolApprovalRequest{
+			SessionID:       "child_conc",
+			ParentSessionID: rootID,
+			SubagentID:      "sub_conc",
+			Cwd:             cwd,
+			ToolCallID:      "cc_anc",
+			Name:            "execute_command",
+			Arguments:       `{"command":"echo child"}`,
+		})
+		if err != nil {
+			t.Errorf("approveChildTool ancestor: %v", err)
+		}
+		childAncCh <- dec
+	}()
+	go func() {
+		dec, err := h.server.approveTool(ctx, rootSess, newRunPermissions(false), app.ToolApprovalRequest{
+			ToolCallID: "root_anc",
+			Name:       "execute_command",
+			Arguments:  `{"command":"echo root"}`,
+		})
+		if err != nil {
+			t.Errorf("approveTool root: %v", err)
+		}
+		rootAncCh <- dec
+	}()
+
+	f1 := nextPerm()
+	f2 := nextPerm()
+	f1Params, _ := f1["params"].(map[string]any)
+	childPerm, rootPerm := f1, f2
+	if f1Params["sessionId"] == rootID {
+		rootPerm, childPerm = f1, f2
+	}
+	h.respondPermission(rootPerm, permissionRejectAlways)
+	if decRoot := <-rootAncCh; decRoot.Allow {
+		t.Fatalf("root RejectAlways unexpectedly allowed: %+v", decRoot)
+	}
+	h.respondPermission(childPerm, permissionAllowAlways)
+	if decChild := <-childAncCh; decChild.Allow {
+		t.Fatalf("in-flight child AllowAlways allowed despite concurrent root RejectAlways: %+v", decChild)
+	}
+}
+
+func TestSubagentsACPCancelIdleAndReuseAfterCancel(t *testing.T) {
+	cwd := t.TempDir()
+	childBlocked := make(chan struct{})
+	var blockOnce sync.Once
+
+	h := newHarness(t, customStreamModel(func(ctx context.Context, req *llm.Request) (llm.Stream, error) {
+		prompt := lastUserText(req)
+		results := allToolResults(req)
+		switch prompt {
+		case "spawn initial":
+			if _, ok := results["p_spawn"]; !ok {
+				in, _ := json.Marshal(map[string]any{"profile": "worker", "prompt": "turn 1"})
+				return sliceStream(ctx, toolCallStep(llm.ToolCall{
+					CallID: "p_spawn",
+					Name:   "subagent_spawn",
+					Input:  in,
+				})...), nil
+			}
+			return sliceStream(ctx, textStep("spawned")...), nil
+		case "turn 1":
+			return sliceStream(ctx, textStep("turn 1 ok")...), nil
+		case "send after idle cancel":
+			if _, ok := results["p_send_1"]; !ok {
+				var subID string
+				for _, m := range req.Messages {
+					for _, r := range m.ToolResults() {
+						if r.CallID == "p_spawn" {
+							subID, _ = findSubagentIDFromResult(t, r)
+						}
+					}
+				}
+				in, _ := json.Marshal(map[string]any{"subagent_id": subID, "prompt": "turn 2"})
+				return sliceStream(ctx, toolCallStep(llm.ToolCall{
+					CallID: "p_send_1",
+					Name:   "subagent_send",
+					Input:  in,
+				})...), nil
+			}
+			return sliceStream(ctx, textStep("turn 2 dispatched")...), nil
+		case "turn 2":
+			return sliceStream(ctx, textStep("turn 2 ok")...), nil
+		case "cancel running child":
+			if _, ok := results["p_send_block"]; !ok {
+				var subID string
+				for _, m := range req.Messages {
+					for _, r := range m.ToolResults() {
+						if r.CallID == "p_spawn" {
+							subID, _ = findSubagentIDFromResult(t, r)
+						}
+					}
+				}
+				in, _ := json.Marshal(map[string]any{"subagent_id": subID, "prompt": "block turn 3"})
+				return sliceStream(ctx, toolCallStep(llm.ToolCall{
+					CallID: "p_send_block",
+					Name:   "subagent_send",
+					Input:  in,
+				})...), nil
+			}
+			return sliceStream(ctx, textStep("after cancel")...), nil
+		case "block turn 3":
+			blockOnce.Do(func() { close(childBlocked) })
+			<-ctx.Done()
+			return nil, ctx.Err()
+		case "reuse after cancel":
+			if _, ok := results["p_send_final"]; !ok {
+				var subID string
+				for _, m := range req.Messages {
+					for _, r := range m.ToolResults() {
+						if r.CallID == "p_spawn" {
+							subID, _ = findSubagentIDFromResult(t, r)
+						}
+					}
+				}
+				in, _ := json.Marshal(map[string]any{"subagent_id": subID, "prompt": "turn 4"})
+				return sliceStream(ctx, toolCallStep(llm.ToolCall{
+					CallID: "p_send_final",
+					Name:   "subagent_send",
+					Input:  in,
+				})...), nil
+			}
+			return sliceStream(ctx, textStep("reused ok")...), nil
+		case "turn 4":
+			return sliceStream(ctx, textStep("turn 4 ok")...), nil
+		default:
+			return sliceStream(ctx, textStep("ok")...), nil
+		}
+	}))
+	initializeHarness(t, h)
+	rootID := createSession(t, h, 2, cwd, nil)
+
+	// 1. Spawn child and wait for turn 1 to finish idle.
+	promptText(h, 3, rootID, "spawn initial")
+	frames1 := collectUntilRootIdle(h, rootID, nil, nil)
+	var childID string
+	for _, f := range frames1 {
+		if f.sessionID == rootID && f.update != nil && f.update["sessionUpdate"] == "subagent_update" {
+			childID, _ = f.update["sessionId"].(string)
+			break
+		}
+	}
+	if childID == "" {
+		t.Fatal("missing child session ID")
+	}
+
+	// 2. Cancel the IDLE child, then send turn 2 -> must report end_turn, not canceled.
+	cancelResp, _ := h.call(4, "session/cancel", map[string]any{"sessionId": childID})
+	resultOf(t, cancelResp)
+
+	promptText(h, 5, rootID, "send after idle cancel")
+	frames2 := collectUntilRootIdle(h, rootID, nil, nil)
+	var turn2Stop any
+	for _, f := range frames2 {
+		if f.sessionID == childID && f.update != nil && f.update["sessionUpdate"] == "state_update" && f.update["state"] == "idle" {
+			turn2Stop = f.update["stopReason"]
+		}
+	}
+	if turn2Stop != "end_turn" {
+		t.Fatalf("turn 2 after idle cancel stopReason = %v, want end_turn", turn2Stop)
+	}
+
+	// 3. Cancel the RUNNING child on turn 3 -> reports canceled.
+	promptText(h, 6, rootID, "cancel running child")
+	<-childBlocked
+	cancelResp3, _ := h.call(7, "session/cancel", map[string]any{"sessionId": childID})
+	resultOf(t, cancelResp3)
+	frames3 := collectUntilRootIdle(h, rootID, nil, nil)
+	var turn3Stop any
+	for _, f := range frames3 {
+		if f.sessionID == childID && f.update != nil && f.update["sessionUpdate"] == "state_update" && f.update["state"] == "idle" {
+			turn3Stop = f.update["stopReason"]
+		}
+	}
+	if turn3Stop != acpCancelledStatus {
+		t.Fatalf("turn 3 canceled stopReason = %v, want %q", turn3Stop, acpCancelledStatus)
+	}
+
+	// 4. Reuse the child on turn 4 -> must report end_turn, not canceled.
+	promptText(h, 8, rootID, "reuse after cancel")
+	frames4 := collectUntilRootIdle(h, rootID, nil, nil)
+	var turn4Stop any
+	for _, f := range frames4 {
+		if f.sessionID == childID && f.update != nil && f.update["sessionUpdate"] == "state_update" && f.update["state"] == "idle" {
+			turn4Stop = f.update["stopReason"]
+		}
+	}
+	if turn4Stop != "end_turn" {
+		t.Fatalf("turn 4 after prior cancel stopReason = %v, want end_turn", turn4Stop)
+	}
 }

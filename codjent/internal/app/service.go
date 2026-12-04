@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ijaidev/gojent/codjent/internal/provider"
@@ -53,6 +54,7 @@ type Service struct {
 
 	mu             sync.RWMutex
 	closed         bool
+	closedFlag     atomic.Bool
 	runs           map[string]*run
 	activeByThread map[string]string
 	wg             sync.WaitGroup
@@ -62,8 +64,12 @@ type Service struct {
 	workspaceMu sync.Mutex
 	workspaces  map[workspaceKey]*workspaceTools
 
-	subagentsMu sync.Mutex
-	subagents   map[string]*SessionSubagents
+	// Lock order: always acquire s.mu before s.subagentsMu; never acquire s.mu
+	// while holding s.subagentsMu, and never call SessionSubagents.Close while
+	// holding either lock.
+	subagentsMu          sync.Mutex
+	subagents            map[string]*SessionSubagents
+	subagentCloseTimeout time.Duration
 
 	processes *processHub
 }
@@ -279,6 +285,9 @@ func (s *Service) CreateThread(ctx context.Context, input CreateThreadInput) (*T
 		UpdatedAt:           now,
 	}
 	if err := s.store.CreateThread(ctx, thread); err != nil {
+		if errors.Is(err, ErrThreadNotFound) && parentThreadID != "" {
+			return nil, fmt.Errorf("%w: parent thread %q: %w", ErrInvalidInput, parentThreadID, err)
+		}
 		return nil, err
 	}
 	return thread, nil
@@ -354,24 +363,40 @@ func (s *Service) GetThread(ctx context.Context, id string) (*ThreadDetail, erro
 // UpdateThread applies a partial update to a thread.
 func (s *Service) UpdateThread(ctx context.Context, id string, input UpdateThreadInput) (*Thread, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	thread, staleSubagents, err := s.updateThreadLocked(ctx, id, input)
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if staleSubagents != nil {
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.closeTimeout())
+		_ = staleSubagents.Close(closeCtx)
+		cancel()
+	}
+	return thread, nil
+}
+
+func (s *Service) updateThreadLocked(ctx context.Context, id string, input UpdateThreadInput) (*Thread, *SessionSubagents, error) {
 	if s.closed {
-		return nil, ErrClosed
+		return nil, nil, ErrClosed
 	}
 	s.clearFinishedActiveLocked(id)
 	if s.activeByThread[id] != "" {
-		return nil, ErrThreadBusy
+		return nil, nil, ErrThreadBusy
 	}
 
 	thread, err := s.store.GetThread(ctx, id)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	s.normalizeThread(thread)
+	prevCwd := thread.Cwd
+	prevDirs := slices.Clone(thread.AdditionalDirs)
 
 	if input.Title != nil {
 		title := strings.TrimSpace(*input.Title)
 		if title == "" {
-			return nil, fmt.Errorf("%w: title cannot be empty", ErrInvalidInput)
+			return nil, nil, fmt.Errorf("%w: title cannot be empty", ErrInvalidInput)
 		}
 		thread.Title = title
 	}
@@ -387,14 +412,14 @@ func (s *Service) UpdateThread(ctx context.Context, id string, input UpdateThrea
 	if input.Cwd != nil {
 		cwd, err := s.resolveCwd(*input.Cwd)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		thread.Cwd = cwd
 	}
 	if input.AdditionalDirs != nil {
 		dirs, err := s.resolveAdditionalDirs(*input.AdditionalDirs, thread.Cwd)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		thread.AdditionalDirs = dirs
 	}
@@ -407,7 +432,7 @@ func (s *Service) UpdateThread(ctx context.Context, id string, input UpdateThrea
 			mode = DefaultCollaborationMode
 		}
 		if !mode.Valid() {
-			return nil, fmt.Errorf("%w: collaboration mode %q", ErrInvalidInput, mode)
+			return nil, nil, fmt.Errorf("%w: collaboration mode %q", ErrInvalidInput, mode)
 		}
 		thread.CollaborationMode = mode
 	}
@@ -419,21 +444,21 @@ func (s *Service) UpdateThread(ctx context.Context, id string, input UpdateThrea
 		thread.Model = s.defaultModel
 	}
 	if !thread.AccessMode.Valid() {
-		return nil, fmt.Errorf("%w: access mode %q", ErrInvalidInput, thread.AccessMode)
+		return nil, nil, fmt.Errorf("%w: access mode %q", ErrInvalidInput, thread.AccessMode)
 	}
 	if input.Provider == nil && input.Model == nil && thread.Provider == "" && thread.Model == "" && len(s.models.List()) == 0 {
 		// Keep an unconfigured ACP session editable while no providers exist.
 	} else {
 		providerID, modelID, err := s.resolveSelection(thread.Provider, thread.Model)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		thread.Provider = providerID
 		thread.Model = modelID
 	}
 	if input.ReasoningLevel != nil {
 		if !s.validReasoningLevelForModel(thread.Provider, thread.Model, thread.ReasoningLevel) {
-			return nil, fmt.Errorf("%w: reasoning level %q", ErrInvalidInput, thread.ReasoningLevel)
+			return nil, nil, fmt.Errorf("%w: reasoning level %q", ErrInvalidInput, thread.ReasoningLevel)
 		}
 	} else if (input.Provider != nil || input.Model != nil) && thread.ReasoningLevel != "" &&
 		!s.validReasoningLevelForModel(thread.Provider, thread.Model, thread.ReasoningLevel) {
@@ -444,9 +469,13 @@ func (s *Service) UpdateThread(ctx context.Context, id string, input UpdateThrea
 
 	thread.UpdatedAt = nowUTC()
 	if err := s.store.UpdateThread(ctx, thread); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return thread, nil
+	var staleSubagents *SessionSubagents
+	if thread.Cwd != prevCwd || !slices.Equal(thread.AdditionalDirs, prevDirs) {
+		staleSubagents = s.detachThreadSubagents(id)
+	}
+	return thread, staleSubagents, nil
 }
 
 func (s *Service) validReasoningLevelForModel(providerID, modelID string, level llm.ReasoningLevel) bool {
@@ -518,9 +547,17 @@ func (s *Service) DeleteThread(ctx context.Context, id string) error {
 	s.mu.Unlock()
 
 	if sub != nil {
-		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		_ = sub.Close(closeCtx)
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.closeTimeout())
+		err := sub.Close(closeCtx)
 		cancel()
+		if err != nil {
+			s.mu.Lock()
+			if !s.closed {
+				s.reattachThreadSubagents(id, sub)
+			}
+			s.mu.Unlock()
+			return fmt.Errorf("app: close thread subagents: %w", err)
+		}
 	}
 
 	s.mu.Lock()
@@ -591,6 +628,7 @@ func (s *Service) close(ctx context.Context) error {
 	s.mu.Lock()
 	if !s.closed {
 		s.closed = true
+		s.closedFlag.Store(true)
 		s.cancel()
 	}
 	runs := make([]*run, 0, len(s.runs))
@@ -750,9 +788,14 @@ func (s *Service) toolsFor(workspace string, additionalDirs []string) ([]tool.To
 }
 
 func (s *Service) isClosed() bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.closed
+	return s.closedFlag.Load()
+}
+
+func (s *Service) closeTimeout() time.Duration {
+	if s.subagentCloseTimeout > 0 {
+		return s.subagentCloseTimeout
+	}
+	return 10 * time.Second
 }
 
 // clearFinishedActiveLocked releases a thread whose active run has emitted its

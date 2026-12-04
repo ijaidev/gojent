@@ -43,6 +43,8 @@ var (
 	ErrWorkspaceActive = errors.New("subagent: cannot clean up workspace while subagent is running")
 	// ErrSubagentCanceled is returned when a parent subagent is canceled before a child spawn starts.
 	ErrSubagentCanceled = errors.New("subagent: parent subagent canceled")
+	// ErrQueueLimit is returned when a running subagent's queued follow-up limit is reached.
+	ErrQueueLimit = errors.New("subagent: queued follow-up limit exceeded")
 )
 
 func validateProfileName(raw string) (string, error) {

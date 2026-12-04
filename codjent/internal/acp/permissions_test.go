@@ -9,7 +9,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/ijaidev/gojent/codjent/internal/app"
 	"github.com/ijaidev/gojent/core/llm"
 	"github.com/ijaidev/gojent/providers/mockllm"
 )
@@ -702,4 +704,84 @@ func TestToolCallReportingKindsLocationsAndDiffs(t *testing.T) {
 	if completedLocation["line"] != float64(2) {
 		t.Fatalf("completed edit line = %v, want 2", completedLocation["line"])
 	}
+}
+
+func TestConcurrentRejectAlwaysBlocksInFlightAllowOnce(t *testing.T) {
+	cwd := t.TempDir()
+	h := newHarness(t, scriptedModel(textStep("unused")))
+	initializeHarness(t, h)
+	sessionID := createSession(t, h, 2, cwd, nil)
+
+	sess, rpcErr := h.server.session(sessionID)
+	if rpcErr != nil {
+		t.Fatalf("session: %v", rpcErr)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	runConcurrent := func(inFlightOption string) {
+		t.Helper()
+		// Use distinct tool names per sub-case so previous memory doesn't short-circuit.
+		toolName := "write_file"
+		if inFlightOption == permissionAllowAlways {
+			toolName = "edit_file"
+		}
+		perms := newRunPermissions(false)
+		res1Ch := make(chan app.ToolApprovalDecision, 1)
+		res2Ch := make(chan app.ToolApprovalDecision, 1)
+
+		go func() {
+			dec, err := h.server.approveTool(ctx, sess, perms, app.ToolApprovalRequest{
+				ToolCallID: "c1_" + inFlightOption,
+				Name:       toolName,
+				Arguments:  `{"path":"a.txt"}`,
+			})
+			if err != nil {
+				t.Errorf("approveTool 1: %v", err)
+			}
+			res1Ch <- dec
+		}()
+		go func() {
+			dec, err := h.server.approveTool(ctx, sess, perms, app.ToolApprovalRequest{
+				ToolCallID: "c2_" + inFlightOption,
+				Name:       toolName,
+				Arguments:  `{"path":"b.txt"}`,
+			})
+			if err != nil {
+				t.Errorf("approveTool 2: %v", err)
+			}
+			res2Ch <- dec
+		}()
+
+		nextPerm := func() map[string]any {
+			t.Helper()
+			for {
+				msg := h.next()
+				if msg["method"] == "session/request_permission" {
+					return msg
+				}
+			}
+		}
+
+		perm1 := nextPerm()
+		perm2 := nextPerm()
+
+		// Record RejectAlways on perm2 first and wait for it to complete.
+		h.respondPermission(perm2, permissionRejectAlways)
+		dec2 := <-res2Ch
+		if dec2.Allow {
+			t.Fatalf("RejectAlways call unexpectedly allowed: %+v", dec2)
+		}
+
+		// Now resolve the in-flight perm1 with AllowOnce / AllowAlways; must be blocked.
+		h.respondPermission(perm1, inFlightOption)
+		dec1 := <-res1Ch
+		if dec1.Allow {
+			t.Fatalf("in-flight %s unexpectedly allowed after concurrent RejectAlways: %+v", inFlightOption, dec1)
+		}
+	}
+
+	runConcurrent(permissionAllowOnce)
+	runConcurrent(permissionAllowAlways)
 }

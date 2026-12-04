@@ -74,6 +74,7 @@ type acpSubagent struct {
 	additionalDirs  []string
 	turn            int
 	idleSentForTurn int
+	running         bool
 	cancelRequested bool
 	text            streamTextReducer
 	thinking        streamTextReducer
@@ -228,6 +229,8 @@ func (b *subagentBridge) handleTurnStarted(ev subagent.Event) {
 	defer child.mu.Unlock()
 
 	child.turn = ev.Turn
+	child.running = true
+	child.cancelRequested = false
 	child.text = streamTextReducer{}
 	child.thinking = streamTextReducer{}
 	child.lastUsage = llm.Usage{}
@@ -281,20 +284,22 @@ func (b *subagentBridge) handleIdle(ev subagent.Event) {
 		return
 	}
 	child.mu.Lock()
-	defer child.mu.Unlock()
 
 	turn := ev.Turn
 	if turn <= 0 {
 		turn = child.turn
 	}
 	if turn > 0 && child.idleSentForTurn >= turn {
+		child.mu.Unlock()
 		return
 	}
 	if turn > 0 {
 		child.idleSentForTurn = turn
 	}
+	child.running = false
 
 	reason, errMessage := resolveChildStopReason(ev, child.cancelRequested)
+	child.cancelRequested = false
 	usage := ev.Usage
 	if usage.TotalTokens == 0 && usage.PromptTokens == 0 && usage.CompletionTokens == 0 {
 		usage = child.lastUsage
@@ -330,6 +335,9 @@ func (b *subagentBridge) handleIdle(ev subagent.Event) {
 	parentUpdate["sessionUpdate"] = "subagent_update"
 	parentUpdate["sessionId"] = child.sessionID
 	parentUpdate["state"] = stateSnapshot
+	child.mu.Unlock()
+
+	b.clearSessionCallRefs(child.sessionID)
 	b.server.notifySessionUpdate(child.parentSessionID, parentUpdate)
 }
 
@@ -449,7 +457,7 @@ func (b *subagentBridge) handleAgentEvent(ev subagent.Event) {
 		if typed.Err == nil && record != nil {
 			content = append(content, child.acpSess.completedDiff(record)...)
 		}
-		for _, linkedSessionID := range b.sessionLinksForTool(child.sessionID, typed.Call.ID, typed.Call.Name, text) {
+		for _, linkedSessionID := range b.takeSessionLinksForTool(child.sessionID, typed.Call.ID, typed.Call.Name, text) {
 			content = append(content, map[string]any{
 				"type":      "session",
 				"sessionId": linkedSessionID,
@@ -493,23 +501,24 @@ func (b *subagentBridge) handleAgentEvent(ev subagent.Event) {
 	}
 }
 
-func (b *subagentBridge) sessionLinksForTool(parentSessionID, callID, toolName, output string) []string {
+func (b *subagentBridge) takeSessionLinksForTool(parentSessionID, callID, toolName, output string) []string {
 	if !isSubagentSessionRefTool(toolName) {
 		return nil
 	}
-	var candidates []string
 	key := parentSessionID + "\x00" + callID
 	b.mu.Lock()
-	candidates = append(candidates, b.callRefs[key]...)
-	b.mu.Unlock()
+	defer b.mu.Unlock()
 
+	var candidates []string
+	if callID != "" {
+		candidates = append(candidates, b.callRefs[key]...)
+		delete(b.callRefs, key)
+	}
 	candidates = append(candidates, extractSubagentSessionIDs(output)...)
 	if len(candidates) == 0 {
 		return nil
 	}
 
-	b.mu.Lock()
-	defer b.mu.Unlock()
 	var resolved []string
 	seen := make(map[string]struct{}, len(candidates))
 	for _, id := range candidates {
@@ -526,6 +535,20 @@ func (b *subagentBridge) sessionLinksForTool(parentSessionID, callID, toolName, 
 		resolved = append(resolved, id)
 	}
 	return resolved
+}
+
+func (b *subagentBridge) clearSessionCallRefs(sessionID string) {
+	if b == nil || sessionID == "" {
+		return
+	}
+	prefix := sessionID + "\x00"
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for key := range b.callRefs {
+		if strings.HasPrefix(key, prefix) {
+			delete(b.callRefs, key)
+		}
+	}
 }
 
 func (b *subagentBridge) allChildSessionIDs() []string {
@@ -549,7 +572,9 @@ func (c *acpSubagent) copyAdditionalDirs() []string {
 
 func (c *acpSubagent) markCancelRequested() {
 	c.mu.Lock()
-	c.cancelRequested = true
+	if c.running {
+		c.cancelRequested = true
+	}
 	c.mu.Unlock()
 }
 
@@ -802,13 +827,28 @@ func (s *Server) approveChildTool(ctx context.Context, rootSess *session, req ap
 	if err := json.Unmarshal(result, &response); err != nil {
 		return app.ToolApprovalDecision{Allow: false, Note: "permission response was invalid"}, nil //nolint:nilerr // malformed responses fail closed
 	}
+	childOrAncestorRejected := func() bool {
+		if child != nil && child.ancestorRejected(req.Name) {
+			return true
+		}
+		if rootSess.permissionFor(req.Name) == permissionMemoryReject {
+			return true
+		}
+		return childSess.permissionFor(req.Name) == permissionMemoryReject
+	}
+
 	switch response.Outcome.Outcome {
 	case "selected":
 		switch response.Outcome.OptionID {
 		case permissionAllowOnce:
+			if childOrAncestorRejected() {
+				return app.ToolApprovalDecision{Allow: false, Note: "rejected for this session"}, nil
+			}
 			return app.ToolApprovalDecision{Allow: true}, nil
 		case permissionAllowAlways:
-			childSess.rememberPermission(req.Name, permissionMemoryAllow)
+			if childOrAncestorRejected() || !childSess.tryRememberAllow(req.Name) || childOrAncestorRejected() {
+				return app.ToolApprovalDecision{Allow: false, Note: "rejected for this session"}, nil
+			}
 			return app.ToolApprovalDecision{Allow: true}, nil
 		case permissionRejectAlways:
 			childSess.rememberPermission(req.Name, permissionMemoryReject)

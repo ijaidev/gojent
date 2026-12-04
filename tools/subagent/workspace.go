@@ -14,6 +14,7 @@ type WorkspaceHandle struct {
 	Mode         WorkspaceMode `json:"mode"`
 	Path         string        `json:"path,omitempty"`
 	ResolvedPath string        `json:"resolved_path,omitempty"`
+	WorktreeRoot string        `json:"worktree_root,omitempty"`
 	Branch       string        `json:"branch,omitempty"`
 	BaseCommit   string        `json:"base_commit,omitempty"`
 	Isolated     bool          `json:"isolated"`

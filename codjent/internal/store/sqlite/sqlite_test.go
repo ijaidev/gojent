@@ -1117,3 +1117,26 @@ CREATE TABLE messages (
 		t.Fatalf("DeleteThread missing = %v, want ErrThreadNotFound", err)
 	}
 }
+
+func TestCreateThreadFailsClosedWhenParentMissing(t *testing.T) {
+	store, _ := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	orphan := &app.Thread{
+		ID:             "th_orphan",
+		Title:          "Orphan child",
+		Provider:       "google",
+		Model:          "gemini-3.8-flash",
+		AccessMode:     app.AccessAsk,
+		ParentThreadID: "th_deleted_parent",
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	if err := store.CreateThread(ctx, orphan); !errors.Is(err, app.ErrThreadNotFound) {
+		t.Fatalf("CreateThread missing parent = %v, want ErrThreadNotFound", err)
+	}
+	if _, err := store.GetThread(ctx, orphan.ID); !errors.Is(err, app.ErrThreadNotFound) {
+		t.Fatalf("orphan thread was persisted despite missing parent: %v", err)
+	}
+}

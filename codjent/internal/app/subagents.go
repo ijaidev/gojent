@@ -139,9 +139,16 @@ func (s *Service) NewSessionSubagents(cfg SessionSubagentConfig) (*SessionSubage
 		SessionFactory: func(ctx context.Context, req subagent.SessionCreateRequest) (session.Session, error) {
 			return s.createSubagentSession(ctx, parentThreadID, req)
 		},
+		SessionCleanup: func(ctx context.Context, sess session.Session) error {
+			err := s.store.DeleteThread(ctx, sess.ID)
+			if errors.Is(err, ErrThreadNotFound) {
+				return nil
+			}
+			return err
+		},
 		Workspace: scopedWorkspace,
-		ToolBuilder: func(_ context.Context, req subagent.ToolBuildRequest) ([]tool.Tool, error) {
-			return host.buildTools(parentCwd, additionalDirs, req)
+		ToolBuilder: func(ctx context.Context, req subagent.ToolBuildRequest) ([]tool.Tool, error) {
+			return host.buildTools(ctx, s.store, parentThreadID, parentCwd, additionalDirs, req)
 		},
 		RunHooks: func(ctx context.Context, meta subagent.RunMeta) subagent.RunHooksResult {
 			return s.subagentRunHooks(ctx, host, parentThreadID, cfg.Approval, meta)
@@ -237,7 +244,7 @@ func (h *SessionSubagents) setContextWindow(sessionID string, window int) {
 	h.contextWindows[sessionID] = window
 }
 
-func (h *SessionSubagents) buildTools(parentCwd string, parentAdditionalDirs []string, req subagent.ToolBuildRequest) ([]tool.Tool, error) {
+func (h *SessionSubagents) buildTools(ctx context.Context, store Store, rootThreadID, parentCwd string, parentAdditionalDirs []string, req subagent.ToolBuildRequest) ([]tool.Tool, error) {
 	if len(req.RequestedTools) == 0 {
 		return nil, nil
 	}
@@ -252,7 +259,16 @@ func (h *SessionSubagents) buildTools(parentCwd string, parentAdditionalDirs []s
 
 	var additionalDirs []string
 	if !req.Workspace.Isolated {
-		additionalDirs = slices.Clone(parentAdditionalDirs)
+		parentID := strings.TrimSpace(req.ParentSessionID)
+		if parentID != "" && parentID != rootThreadID {
+			parentThread, err := store.GetThread(ctx, parentID)
+			if err != nil {
+				return nil, fmt.Errorf("app: resolve parent thread %q: %w", parentID, err)
+			}
+			additionalDirs = slices.Clone(parentThread.AdditionalDirs)
+		} else {
+			additionalDirs = slices.Clone(parentAdditionalDirs)
+		}
 	}
 
 	tools, execTools, err := newToolsForNames(cwd, additionalDirs, req.RequestedTools)
@@ -546,24 +562,22 @@ func (s *Service) subagentsForThread(thread *Thread) (*SessionSubagents, error) 
 	}
 
 	s.subagentsMu.Lock()
-	defer s.subagentsMu.Unlock()
 	if s.isClosed() {
-		go func() {
-			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = created.Close(closeCtx)
-			cancel()
-		}()
+		s.subagentsMu.Unlock()
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = created.Close(closeCtx)
+		cancel()
 		return nil, ErrClosed
 	}
 	if existing = s.subagents[thread.ID]; existing != nil {
-		go func() {
-			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = created.Close(closeCtx)
-			cancel()
-		}()
+		s.subagentsMu.Unlock()
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = created.Close(closeCtx)
+		cancel()
 		return existing, nil
 	}
 	s.subagents[thread.ID] = created
+	s.subagentsMu.Unlock()
 	return created, nil
 }
 
@@ -573,6 +587,17 @@ func (s *Service) detachThreadSubagents(threadID string) *SessionSubagents {
 	sub := s.subagents[threadID]
 	delete(s.subagents, threadID)
 	return sub
+}
+
+func (s *Service) reattachThreadSubagents(threadID string, sub *SessionSubagents) {
+	if sub == nil {
+		return
+	}
+	s.subagentsMu.Lock()
+	defer s.subagentsMu.Unlock()
+	if _, exists := s.subagents[threadID]; !exists {
+		s.subagents[threadID] = sub
+	}
 }
 
 func (s *Service) closeAllThreadSubagents(ctx context.Context) error {

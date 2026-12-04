@@ -299,6 +299,9 @@ type runStreamState struct {
 
 func (s *Server) streamRun(ctx context.Context, sess *session, runID string, permissions *runPermissions, terminals *runTerminals) {
 	defer sess.clearActive(runID)
+	if sess.subagentBridge != nil {
+		defer sess.subagentBridge.clearSessionCallRefs(sess.id)
+	}
 	defer terminals.close()
 
 	backlog, live, cancel, err := s.service.Subscribe(runID, 0)
@@ -483,12 +486,18 @@ func (s *runStreamState) handle(event app.Event) bool {
 			completed = app.RunCompletedEvent{}
 		}
 		s.lastUsage = completed.Usage
+		if s.sess.subagentBridge != nil {
+			s.sess.subagentBridge.clearSessionCallRefs(s.sessionID)
+		}
 		// Announce idle before releasing waiters so a close that is waiting for
 		// this run observes the final state update already written.
 		s.server.notifyIdle(s.sessionID, stopReason(completed.FinishReason), "", &completed.Usage)
 		s.sess.clearActive(s.runID)
 		return true
 	case app.EventRunCanceled:
+		if s.sess.subagentBridge != nil {
+			s.sess.subagentBridge.clearSessionCallRefs(s.sessionID)
+		}
 		s.server.notifyIdle(s.sessionID, "cancelled", "", s.usagePointer()) //nolint:misspell // ACP defines the British spelling.
 		s.sess.clearActive(s.runID)
 		return true
@@ -497,6 +506,9 @@ func (s *runStreamState) handle(event app.Event) bool {
 		message := "run failed"
 		if ok && failed.Error != "" {
 			message = failed.Error
+		}
+		if s.sess.subagentBridge != nil {
+			s.sess.subagentBridge.clearSessionCallRefs(s.sessionID)
 		}
 		s.server.notifyIdle(s.sessionID, "error", message, s.usagePointer())
 		s.sess.clearActive(s.runID)
@@ -572,7 +584,7 @@ func (s *runStreamState) toolResult(result app.ToolResultEvent) {
 		content = append(content, terminal)
 	}
 	if s.sess.subagentBridge != nil {
-		for _, linkedSessionID := range s.sess.subagentBridge.sessionLinksForTool(s.sessionID, result.ID, result.Name, result.Output) {
+		for _, linkedSessionID := range s.sess.subagentBridge.takeSessionLinksForTool(s.sessionID, result.ID, result.Name, result.Output) {
 			content = append(content, map[string]any{
 				"type":      "session",
 				"sessionId": linkedSessionID,

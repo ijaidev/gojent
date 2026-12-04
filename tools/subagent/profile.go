@@ -118,6 +118,7 @@ type Snapshot struct {
 	Status           Status        `json:"status"`
 	Promoted         bool          `json:"promoted,omitempty"`
 	Turn             int           `json:"turn"`
+	QueuedTurns      int           `json:"queued_turns,omitempty"`
 	Steps            int           `json:"steps,omitempty"`
 	ToolCalls        int           `json:"tool_calls,omitempty"`
 	Usage            llm.Usage     `json:"usage"`

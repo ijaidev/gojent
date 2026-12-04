@@ -42,7 +42,7 @@ type Event struct {
 	Profile          string           `json:"profile"`
 	Title            string           `json:"title,omitempty"`
 	Description      string           `json:"description,omitempty"`
-	Prompt           string           `json:"prompt,omitempty"`
+	Prompt           string           `json:"-"`
 	Turn             int              `json:"turn,omitempty"`
 	Snapshot         *Snapshot        `json:"snapshot,omitempty"`
 	AgentEvent       agent.Event      `json:"-"`

@@ -136,9 +136,14 @@ func (s *Server) approveTool(ctx context.Context, sess *session, permissions *ru
 	case "selected":
 		switch response.Outcome.OptionID {
 		case permissionAllowOnce:
+			if sess.permissionFor(req.Name) == permissionMemoryReject {
+				return app.ToolApprovalDecision{Allow: false, Note: "rejected for this session"}, nil
+			}
 			return app.ToolApprovalDecision{Allow: true}, nil
 		case permissionAllowAlways:
-			sess.rememberPermission(req.Name, permissionMemoryAllow)
+			if !sess.tryRememberAllow(req.Name) {
+				return app.ToolApprovalDecision{Allow: false, Note: "rejected for this session"}, nil
+			}
 			return app.ToolApprovalDecision{Allow: true}, nil
 		case permissionRejectAlways:
 			sess.rememberPermission(req.Name, permissionMemoryReject)
@@ -176,4 +181,16 @@ func (sess *session) rememberPermission(tool, decision string) {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
 	sess.permissions[tool] = decision
+}
+
+// tryRememberAllow records permissionMemoryAllow unless permissionMemoryReject
+// was already recorded for tool. It reports whether the tool remains allowed.
+func (sess *session) tryRememberAllow(tool string) bool {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if sess.permissions[tool] == permissionMemoryReject {
+		return false
+	}
+	sess.permissions[tool] = permissionMemoryAllow
+	return true
 }

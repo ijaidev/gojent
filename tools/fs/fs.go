@@ -324,8 +324,9 @@ func NewWriteFileTool(cfg ...Config) (tool.Tool, error) {
 	}
 
 	return tool.New(tool.Config[WriteFileInput, WriteFileOutput]{
-		ID:          "write_file",
-		Description: "Create or overwrite a file with the specified content, automatically creating parent directories.",
+		ID:            "write_file",
+		Description:   "Create or overwrite a file with the specified content, automatically creating parent directories.",
+		ExecutionMode: tool.ExecutionSequential,
 		Annotations: tool.Annotations{
 			Destructive: true,
 		},
@@ -376,8 +377,9 @@ func NewEditFileTool(cfg ...Config) (tool.Tool, error) {
 	}
 
 	return tool.New(tool.Config[EditFileInput, EditFileOutput]{
-		ID:          "edit_file",
-		Description: "Edit an existing file by replacing occurrences of old_string with new_string.",
+		ID:            "edit_file",
+		Description:   "Edit an existing file by replacing occurrences of old_string with new_string.",
+		ExecutionMode: tool.ExecutionSequential,
 		Annotations: tool.Annotations{
 			Destructive: true,
 		},

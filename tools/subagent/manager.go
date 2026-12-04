@@ -26,6 +26,7 @@ const (
 	defaultWaitWindow     = 30 * time.Second
 	defaultMaxLifetime    = 30 * time.Minute
 	defaultMaxFinished    = 32
+	defaultMaxQueuedTurns = 32
 	defaultDynamicMax     = 16
 	defaultCleanupTimeout = 15 * time.Second
 	defaultCancelWait     = 2 * time.Second
@@ -47,10 +48,11 @@ type SessionCreateRequest struct {
 // ToolBuildRequest asks the host to construct workspace-confined tools for a
 // child subagent.
 type ToolBuildRequest struct {
-	SubagentID     string
-	Profile        Profile
-	Workspace      WorkspaceHandle
-	RequestedTools []string
+	SubagentID      string
+	ParentSessionID string
+	Profile         Profile
+	Workspace       WorkspaceHandle
+	RequestedTools  []string
 }
 
 // RunMeta provides per-turn metadata to ManagerConfig.RunHooks.
@@ -87,6 +89,9 @@ type ManagerConfig struct {
 	// SessionFactory creates or persists a child Session before the child
 	// starts. Optional; defaults to session.Session{ID: req.SubagentID}.
 	SessionFactory func(ctx context.Context, req SessionCreateRequest) (session.Session, error)
+	// SessionCleanup rolls back a child Session created by SessionFactory if
+	// Spawn fails before starting the subagent. Optional.
+	SessionCleanup func(ctx context.Context, sess session.Session) error
 	// Workspace provisions and inspects child workspaces (e.g. GitWorktreeProvider).
 	Workspace WorkspaceProvider
 	// ToolBuilder constructs workspace-confined tools for a child's handle and
@@ -112,6 +117,8 @@ type ManagerConfig struct {
 	MaxLifetime time.Duration
 	// MaxFinished limits retained finished subagent records (default 32).
 	MaxFinished int
+	// MaxQueuedTurns limits pending follow-up turns queued on a running subagent (default 32).
+	MaxQueuedTurns int
 
 	// Dynamic enables capability-attenuated runtime definitions when non-nil.
 	Dynamic *DynamicConfig
@@ -291,6 +298,12 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	}
 	if cfg.MaxFinished == 0 {
 		cfg.MaxFinished = defaultMaxFinished
+	}
+	if cfg.MaxQueuedTurns < 0 {
+		return nil, fmt.Errorf("%w: MaxQueuedTurns cannot be negative", ErrInvalidInput)
+	}
+	if cfg.MaxQueuedTurns == 0 {
+		cfg.MaxQueuedTurns = defaultMaxQueuedTurns
 	}
 	if cfg.Store == nil {
 		cfg.Store = session.NewMemory()
@@ -477,6 +490,7 @@ func (m *Manager) Spawn(ctx context.Context, input SpawnInput) (Snapshot, error)
 	}
 
 	var childSession session.Session
+	var createdSession bool
 	if m.cfg.SessionFactory != nil {
 		childSession, err = m.cfg.SessionFactory(ctx, SessionCreateRequest{
 			SubagentID:       subagentID,
@@ -492,13 +506,23 @@ func (m *Manager) Spawn(ctx context.Context, input SpawnInput) (Snapshot, error)
 			cleanupPreparedWorkspace()
 			return Snapshot{}, fmt.Errorf("subagent: create session: %w", err)
 		}
+		createdSession = true
 	}
 	if strings.TrimSpace(childSession.ID) == "" {
 		childSession.ID = subagentID
 	}
 
-	childTools, err := m.resolveChildTools(ctx, subagentID, profile, wsHandle)
+	cleanupPreparedSession := func() {
+		if createdSession && m.cfg.SessionCleanup != nil {
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), defaultCleanupTimeout)
+			defer cancel()
+			_ = m.cfg.SessionCleanup(cleanupCtx, childSession)
+		}
+	}
+
+	childTools, err := m.resolveChildTools(ctx, subagentID, parentSessionID, profile, wsHandle)
 	if err != nil {
+		cleanupPreparedSession()
 		cleanupPreparedWorkspace()
 		return Snapshot{}, err
 	}
@@ -542,6 +566,7 @@ func (m *Manager) Spawn(ctx context.Context, input SpawnInput) (Snapshot, error)
 	if m.closed {
 		m.mu.Unlock()
 		lifeCancel(ErrClosed)
+		cleanupPreparedSession()
 		cleanupPreparedWorkspace()
 		return Snapshot{}, ErrClosed
 	}
@@ -549,6 +574,7 @@ func (m *Manager) Spawn(ctx context.Context, input SpawnInput) (Snapshot, error)
 		if parent := m.subagents[parentCtxInfo.subagentID]; parent != nil && parent.cancelRequested {
 			m.mu.Unlock()
 			lifeCancel(ErrSubagentCanceled)
+			cleanupPreparedSession()
 			cleanupPreparedWorkspace()
 			return Snapshot{}, ErrSubagentCanceled
 		}
@@ -562,6 +588,7 @@ func (m *Manager) Spawn(ctx context.Context, input SpawnInput) (Snapshot, error)
 		}
 	}
 	startSnap := s.snapshotLocked()
+	m.wg.Add(1)
 	m.mu.Unlock()
 
 	// Emit EventCreated synchronously before launching the child goroutine or
@@ -569,7 +596,6 @@ func (m *Manager) Spawn(ctx context.Context, input SpawnInput) (Snapshot, error)
 	// agent event or parent response referencing this subagent.
 	s.emitCreated(startSnap)
 
-	m.wg.Add(1)
 	go m.runLoop(s, input.Prompt, turnDone, input.Background)
 
 	if input.Background {
@@ -625,6 +651,10 @@ func (m *Manager) Send(ctx context.Context, input SendInput) (Snapshot, error) {
 		}
 
 		if s.active {
+			if len(s.queue) >= m.cfg.MaxQueuedTurns {
+				m.mu.Unlock()
+				return Snapshot{}, fmt.Errorf("%w: limit %d", ErrQueueLimit, m.cfg.MaxQueuedTurns)
+			}
 			qt := &queuedTurn{
 				prompt:            input.Prompt,
 				disableForwarding: input.Background,
@@ -676,7 +706,7 @@ func (m *Manager) Send(ctx context.Context, input SendInput) (Snapshot, error) {
 		var rebuiltTools []tool.Tool
 		if needReprepare {
 			var toolErr error
-			rebuiltTools, toolErr = m.resolveChildTools(ctx, s.id, s.profile, wsHandle)
+			rebuiltTools, toolErr = m.resolveChildTools(ctx, s.id, s.parentSessionID, s.profile, wsHandle)
 			if toolErr != nil {
 				cleanupCtx, cancel := context.WithTimeout(context.Background(), defaultCleanupTimeout)
 				_ = m.cfg.Workspace.Cleanup(cleanupCtx, wsHandle)
@@ -736,6 +766,7 @@ func (m *Manager) Send(ctx context.Context, input SendInput) (Snapshot, error) {
 		s.errMsg = ""
 		s.updatedAt = time.Now()
 		snap := s.snapshotLocked()
+		m.wg.Add(1)
 		m.mu.Unlock()
 
 		s.emitEvent(Event{
@@ -744,7 +775,6 @@ func (m *Manager) Send(ctx context.Context, input SendInput) (Snapshot, error) {
 			Snapshot: &snap,
 		})
 
-		m.wg.Add(1)
 		go m.runLoop(s, input.Prompt, turnDone, input.Background)
 
 		if input.Background {
@@ -839,23 +869,25 @@ func (m *Manager) Wait(ctx context.Context, input WaitInput) (WaitResult, error)
 		return m.buildWaitResult(ids, mode, false), nil
 	}
 
-	// Mode == "any": wait on timer.C, ctx.Done(), and every target done channel.
+	// Mode == "any": wait on timer.C, optional ctx.Done(), and every target done channel.
 	cases := make([]reflect.SelectCase, 0, len(doneChans)+2)
-	cases = append(cases,
-		reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(timer.C)},
-		reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(ctx.Done())},
-	)
+	cases = append(cases, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(timer.C)})
+	ctxIdx := -1
+	if ctxDone := ctx.Done(); ctxDone != nil {
+		ctxIdx = len(cases)
+		cases = append(cases, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(ctxDone)})
+	}
 	for _, ch := range doneChans {
 		cases = append(cases, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(ch)})
 	}
 	chosen, _, _ := reflect.Select(cases)
-	switch chosen {
-	case 0:
+	switch {
+	case chosen == 0:
 		if anyChannelClosed(doneChans) {
 			return m.buildWaitResult(ids, mode, false), nil
 		}
 		return m.buildWaitResult(ids, mode, true), nil
-	case 1:
+	case ctxIdx >= 0 && chosen == ctxIdx:
 		return m.buildWaitResult(ids, mode, true), ctx.Err()
 	default:
 		return m.buildWaitResult(ids, mode, false), nil
@@ -1215,11 +1247,21 @@ func (m *Manager) runLoop(s *managedSubagent, prompt string, curTurnDone chan st
 
 			if inspectErr == nil && !summary.Dirty && summary.CommitsAhead == 0 {
 				cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), defaultCleanupTimeout)
-				_ = m.cfg.Workspace.Cleanup(cleanupCtx, wsHandle)
+				cleanupErr := m.cfg.Workspace.Cleanup(cleanupCtx, wsHandle)
 				cancelCleanup()
-				wsHandle.Retained = false
-				wsActive = false
-				wsSummary = summary
+				if cleanupErr == nil {
+					wsHandle.Retained = false
+					wsActive = false
+					wsSummary = summary
+				} else {
+					wsHandle.Retained = true
+					wsActive = true
+					wsSummary = WorkspaceSummary{
+						Dirty:        summary.Dirty,
+						CommitsAhead: summary.CommitsAhead,
+						Summary:      fmt.Sprintf("cleanup failed (retryable): %v", cleanupErr),
+					}
+				}
 			} else {
 				wsHandle.Retained = true
 				wsActive = true
@@ -1497,7 +1539,7 @@ func (m *Manager) newLifetimeContext(base context.Context) (context.Context, con
 	}
 }
 
-func (m *Manager) resolveChildTools(ctx context.Context, subagentID string, profile Profile, ws WorkspaceHandle) ([]tool.Tool, error) {
+func (m *Manager) resolveChildTools(ctx context.Context, subagentID, parentSessionID string, profile Profile, ws WorkspaceHandle) ([]tool.Tool, error) {
 	var resolved []tool.Tool
 	seen := make(map[string]struct{})
 	appendUnique := func(t tool.Tool) {
@@ -1528,10 +1570,11 @@ func (m *Manager) resolveChildTools(ctx context.Context, subagentID string, prof
 				return nil, fmt.Errorf("%w: tool %q cannot be built without ToolBuilder", ErrCapabilityDenied, needBuilder[0])
 			}
 			built, err := m.cfg.ToolBuilder(ctx, ToolBuildRequest{
-				SubagentID:     subagentID,
-				Profile:        cloneProfile(profile),
-				Workspace:      ws,
-				RequestedTools: slices.Clone(needBuilder),
+				SubagentID:      subagentID,
+				ParentSessionID: parentSessionID,
+				Profile:         cloneProfile(profile),
+				Workspace:       ws,
+				RequestedTools:  slices.Clone(needBuilder),
 			})
 			if err != nil {
 				return nil, fmt.Errorf("subagent: build tools: %w", err)
@@ -1571,10 +1614,11 @@ func (m *Manager) resolveChildTools(ctx context.Context, subagentID string, prof
 			}
 			if len(needBuilder) > 0 {
 				built, err := m.cfg.ToolBuilder(ctx, ToolBuildRequest{
-					SubagentID:     subagentID,
-					Profile:        cloneProfile(profile),
-					Workspace:      ws,
-					RequestedTools: slices.Clone(needBuilder),
+					SubagentID:      subagentID,
+					ParentSessionID: parentSessionID,
+					Profile:         cloneProfile(profile),
+					Workspace:       ws,
+					RequestedTools:  slices.Clone(needBuilder),
 				})
 				if err != nil {
 					return nil, fmt.Errorf("subagent: build tools: %w", err)
@@ -1599,9 +1643,10 @@ func (m *Manager) resolveChildTools(ctx context.Context, subagentID string, prof
 			}
 		} else if len(profile.Tools) == 0 && m.cfg.ToolBuilder != nil {
 			built, err := m.cfg.ToolBuilder(ctx, ToolBuildRequest{
-				SubagentID: subagentID,
-				Profile:    cloneProfile(profile),
-				Workspace:  ws,
+				SubagentID:      subagentID,
+				ParentSessionID: parentSessionID,
+				Profile:         cloneProfile(profile),
+				Workspace:       ws,
 			})
 			if err != nil {
 				return nil, fmt.Errorf("subagent: build tools: %w", err)
@@ -1649,7 +1694,7 @@ func (m *Manager) runningCountLocked() int {
 func (m *Manager) pruneFinishedLocked() {
 	finished := make([]*managedSubagent, 0, len(m.subagents))
 	for _, s := range m.subagents {
-		if !s.active && !s.exiting {
+		if !s.active && !s.exiting && (!s.workspaceActive || !s.workspace.Retained) {
 			finished = append(finished, s)
 		}
 	}
@@ -1739,6 +1784,7 @@ func (s *managedSubagent) snapshotLocked() Snapshot {
 		Status:           s.status,
 		Promoted:         s.promoted,
 		Turn:             s.turn,
+		QueuedTurns:      len(s.queue),
 		Steps:            s.steps,
 		ToolCalls:        s.calls,
 		Usage:            s.usage,

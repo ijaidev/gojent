@@ -391,3 +391,103 @@ func TestWorktreeUnsupportedWithoutProvider_S13(t *testing.T) {
 		t.Fatalf("expected ErrWorktreeUnsupported, got %v", err)
 	}
 }
+
+func TestWorktreeSubdirectoryScoping(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	repoDir := initTestGitRepo(t)
+	appDir := filepath.Join(repoDir, "apps", "api")
+	siblingDir := filepath.Join(repoDir, "secrets")
+	if err := os.MkdirAll(appDir, 0o755); err != nil {
+		t.Fatalf("mkdir appDir: %v", err)
+	}
+	if err := os.MkdirAll(siblingDir, 0o755); err != nil {
+		t.Fatalf("mkdir siblingDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(appDir, "service.txt"), []byte("api-ok\n"), 0o644); err != nil {
+		t.Fatalf("write service.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(siblingDir, "key.txt"), []byte("sibling-secret\n"), 0o644); err != nil {
+		t.Fatalf("write key.txt: %v", err)
+	}
+	runGit(t, repoDir, "add", "apps/api/service.txt", "secrets/key.txt")
+	runGit(t, repoDir, "commit", "-m", "add subdirs")
+
+	wtRoot := filepath.Join(t.TempDir(), "wt")
+	wsProvider, err := subagent.NewGitWorktreeProvider(subagent.GitWorktreeConfig{
+		RepoDir:      appDir,
+		WorktreeRoot: wtRoot,
+	})
+	if err != nil {
+		t.Fatalf("NewGitWorktreeProvider: %v", err)
+	}
+
+	var siblingReadErr string
+	var readServiceOut string
+	model := &scriptModel{steps: []modelStep{
+		toolCallStep(
+			llm.ToolCall{CallID: "r_ok", Name: "read_file", Input: json.RawMessage(`{"path":"service.txt"}`)},
+			llm.ToolCall{CallID: "r_sib", Name: "read_file", Input: json.RawMessage(`{"path":"../../secrets/key.txt"}`)},
+			llm.ToolCall{CallID: "w_app", Name: "write_file", Input: json.RawMessage(`{"path":"dirty.txt","content":"sub-dirty"}`)},
+		),
+		{run: func(_ context.Context, req *llm.Request) (*llm.Response, error) {
+			for _, msg := range req.Messages {
+				for _, res := range msg.ToolResults() {
+					if res.CallID == "r_ok" && res.Status == llm.ToolStatusCompleted {
+						readServiceOut = res.Text()
+					}
+					if res.CallID == "r_sib" && res.Status != llm.ToolStatusCompleted {
+						siblingReadErr = res.Text()
+					}
+				}
+			}
+			return textResponse("scoped-done"), nil
+		}},
+	}}
+
+	var builtHandle subagent.WorkspaceHandle
+	m, err := subagent.NewManager(subagent.ManagerConfig{
+		Workspace: wsProvider,
+		ToolBuilder: func(_ context.Context, req subagent.ToolBuildRequest) ([]tool.Tool, error) {
+			builtHandle = req.Workspace
+			return tools.StandardFilesystemTools(fs.Config{BaseDir: req.Workspace.ResolvedPath})
+		},
+		Profiles: []subagent.Profile{{Name: "worker", Model: model, Workspace: subagent.WorkspaceWorktree}},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = m.Close(ctx) }()
+
+	snap, err := m.Spawn(ctx, subagent.SpawnInput{Profile: "worker", Prompt: "check scope"})
+	if err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+	if !strings.Contains(readServiceOut, "api-ok") {
+		t.Fatalf("expected service.txt readable inside scoped worktree, got %q", readServiceOut)
+	}
+	if siblingReadErr == "" {
+		t.Fatal("expected sibling directory read ../../secrets/key.txt to be blocked outside scoped subdirectory")
+	}
+	if builtHandle.WorktreeRoot == "" || builtHandle.WorktreeRoot == builtHandle.ResolvedPath {
+		t.Fatalf("expected WorktreeRoot distinct from scoped ResolvedPath: %+v", builtHandle)
+	}
+	if !strings.HasSuffix(snap.WorkspacePath, filepath.Join("apps", "api")) {
+		t.Fatalf("expected WorkspacePath scoped to apps/api, got %q", snap.WorkspacePath)
+	}
+	if !snap.WorkspaceDirty {
+		t.Fatalf("expected dirty worktree retained, got %+v", snap)
+	}
+
+	// Cleanup must remove the entire worktree root, not just the scoped subdir.
+	if _, err := m.CleanupWorkspace(ctx, snap.SubagentID); err != nil {
+		t.Fatalf("CleanupWorkspace: %v", err)
+	}
+	if _, err := os.Stat(builtHandle.WorktreeRoot); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected full worktree root %q removed, stat err=%v", builtHandle.WorktreeRoot, err)
+	}
+	if gitBranchExists(t, repoDir, snap.Branch) {
+		t.Fatalf("expected branch %q deleted", snap.Branch)
+	}
+}

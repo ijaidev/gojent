@@ -105,7 +105,19 @@ func (p *GitWorktreeProvider) Prepare(ctx context.Context, req WorkspaceRequest)
 		if err != nil {
 			return WorkspaceHandle{}, fmt.Errorf("%w: not a git repository: %w", ErrWorktreeUnsupported, err)
 		}
-		baseCommit, err := gitOutput(ctx, topLevel, "rev-parse", "HEAD")
+		resolvedTop, err := filepath.EvalSymlinks(topLevel)
+		if err != nil {
+			return WorkspaceHandle{}, fmt.Errorf("subagent: resolve git top-level: %w", err)
+		}
+		resolvedRepo, err := filepath.EvalSymlinks(p.repoDir)
+		if err != nil {
+			return WorkspaceHandle{}, fmt.Errorf("subagent: resolve repo directory: %w", err)
+		}
+		rel, err := filepath.Rel(resolvedTop, resolvedRepo)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return WorkspaceHandle{}, fmt.Errorf("%w: repo directory %q outside git top-level %q", ErrWorktreeUnsupported, resolvedRepo, resolvedTop)
+		}
+		baseCommit, err := gitOutput(ctx, resolvedTop, "rev-parse", "HEAD")
 		if err != nil {
 			return WorkspaceHandle{}, fmt.Errorf("%w: resolve HEAD: %w", ErrWorktreeUnsupported, err)
 		}
@@ -120,22 +132,44 @@ func (p *GitWorktreeProvider) Prepare(ctx context.Context, req WorkspaceRequest)
 
 		wtPath := filepath.Join(resolvedRoot, id)
 		branch := p.branchPrefix + id
-		if _, err := gitOutput(ctx, topLevel, "worktree", "add", "-b", branch, wtPath, baseCommit); err != nil {
+		if _, err := gitOutput(ctx, resolvedTop, "worktree", "add", "-b", branch, wtPath, baseCommit); err != nil {
 			return WorkspaceHandle{}, fmt.Errorf("subagent: create git worktree: %w", err)
 		}
 
 		resolvedWT, err := filepath.EvalSymlinks(wtPath)
 		if err != nil {
 			// Best-effort rollback if symlink resolution fails.
-			_, _ = gitOutput(context.Background(), topLevel, "worktree", "remove", "--force", wtPath)
-			_, _ = gitOutput(context.Background(), topLevel, "branch", "-D", "--", branch)
+			_, _ = gitOutput(context.Background(), resolvedTop, "worktree", "remove", "--force", wtPath)
+			_, _ = gitOutput(context.Background(), resolvedTop, "branch", "-D", "--", branch)
 			return WorkspaceHandle{}, fmt.Errorf("subagent: resolve worktree path: %w", err)
+		}
+
+		scopedPath := resolvedWT
+		if rel != "." && rel != "" {
+			candidate := filepath.Join(resolvedWT, rel)
+			info, statErr := os.Stat(candidate)
+			if statErr != nil || !info.IsDir() {
+				_, _ = gitOutput(context.Background(), resolvedTop, "worktree", "remove", "--force", resolvedWT)
+				_, _ = gitOutput(context.Background(), resolvedTop, "branch", "-D", "--", branch)
+				if statErr != nil {
+					return WorkspaceHandle{}, fmt.Errorf("%w: worktree missing subdirectory %q: %w", ErrInvalidInput, rel, statErr)
+				}
+				return WorkspaceHandle{}, fmt.Errorf("%w: worktree path %q is not a directory", ErrInvalidInput, rel)
+			}
+			resolvedCandidate, evalErr := filepath.EvalSymlinks(candidate)
+			if evalErr != nil {
+				_, _ = gitOutput(context.Background(), resolvedTop, "worktree", "remove", "--force", resolvedWT)
+				_, _ = gitOutput(context.Background(), resolvedTop, "branch", "-D", "--", branch)
+				return WorkspaceHandle{}, fmt.Errorf("subagent: resolve worktree subdirectory: %w", evalErr)
+			}
+			scopedPath = resolvedCandidate
 		}
 
 		return WorkspaceHandle{
 			Mode:         WorkspaceWorktree,
-			Path:         resolvedWT,
-			ResolvedPath: resolvedWT,
+			Path:         scopedPath,
+			ResolvedPath: scopedPath,
+			WorktreeRoot: resolvedWT,
 			Branch:       branch,
 			BaseCommit:   baseCommit,
 			Isolated:     true,
@@ -155,10 +189,7 @@ func (p *GitWorktreeProvider) Inspect(ctx context.Context, handle WorkspaceHandl
 		}, nil
 	}
 
-	wtDir := handle.ResolvedPath
-	if wtDir == "" {
-		wtDir = handle.Path
-	}
+	wtDir := worktreeDir(handle)
 	if wtDir == "" {
 		return WorkspaceSummary{}, nil
 	}
@@ -231,10 +262,7 @@ func (p *GitWorktreeProvider) Cleanup(ctx context.Context, handle WorkspaceHandl
 		topLevel = p.repoDir
 	}
 
-	wtDir := handle.ResolvedPath
-	if wtDir == "" {
-		wtDir = handle.Path
-	}
+	wtDir := worktreeDir(handle)
 	if wtDir != "" {
 		if _, statErr := os.Stat(wtDir); statErr == nil {
 			if _, err := gitOutput(ctx, topLevel, "worktree", "remove", "--force", wtDir); err != nil {
@@ -254,6 +282,16 @@ func (p *GitWorktreeProvider) Cleanup(ctx context.Context, handle WorkspaceHandl
 		}
 	}
 	return nil
+}
+
+func worktreeDir(handle WorkspaceHandle) string {
+	if handle.WorktreeRoot != "" {
+		return handle.WorktreeRoot
+	}
+	if handle.ResolvedPath != "" {
+		return handle.ResolvedPath
+	}
+	return handle.Path
 }
 
 func branchExists(ctx context.Context, repoDir, branch string) bool {

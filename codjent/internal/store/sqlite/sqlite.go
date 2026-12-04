@@ -318,7 +318,57 @@ func (s *Store) CreateThread(ctx context.Context, thread *app.Thread) error {
 	if thread == nil {
 		return fmt.Errorf("%w: thread is nil", app.ErrInvalidInput)
 	}
-	_, err := s.db.ExecContext(ctx, `
+	if thread.ParentThreadID != "" {
+		return s.createChildThread(ctx, thread)
+	}
+	if err := insertThread(ctx, s.db, thread); err != nil {
+		return fmt.Errorf("sqlite: create thread: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) createChildThread(ctx context.Context, thread *app.Thread) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("sqlite: create thread: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return fmt.Errorf("sqlite: begin create thread: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
+		}
+	}()
+
+	var exists int
+	err = conn.QueryRowContext(ctx, `SELECT 1 FROM threads WHERE id = ?`, thread.ParentThreadID).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return app.ErrThreadNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("sqlite: check parent thread: %w", err)
+	}
+
+	if err := insertThread(ctx, conn, thread); err != nil {
+		return fmt.Errorf("sqlite: create thread: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return fmt.Errorf("sqlite: commit create thread: %w", err)
+	}
+	committed = true
+	return nil
+}
+
+type sqlExecutor interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func insertThread(ctx context.Context, exec sqlExecutor, thread *app.Thread) error {
+	_, err := exec.ExecContext(ctx, `
 		INSERT INTO threads (id, title, provider, model, access_mode, cwd, additional_dirs, reasoning_level, collaboration_mode, parent_thread_id, subagent_profile, subagent_description, subagent_branch, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		thread.ID, thread.Title, thread.Provider, thread.Model, string(thread.AccessMode),
@@ -326,10 +376,7 @@ func (s *Store) CreateThread(ctx context.Context, thread *app.Thread) error {
 		thread.ParentThreadID, thread.SubagentProfile, thread.SubagentDescription, thread.SubagentBranch,
 		formatTime(thread.CreatedAt), formatTime(thread.UpdatedAt),
 	)
-	if err != nil {
-		return fmt.Errorf("sqlite: create thread: %w", err)
-	}
-	return nil
+	return err
 }
 
 // GetThread implements app.Store.

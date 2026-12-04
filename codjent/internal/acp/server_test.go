@@ -40,6 +40,7 @@ func (p *testProvider) NewModel(context.Context, string) (llm.Model, error) {
 type harness struct {
 	t        *testing.T
 	service  *app.Service
+	server   *Server
 	in       *io.PipeWriter
 	out      *io.PipeWriter
 	done     chan error
@@ -152,6 +153,7 @@ func newHarnessForService(t *testing.T, service *app.Service, options ...Option)
 	h := &harness{
 		t:        t,
 		service:  service,
+		server:   server,
 		in:       inWriter,
 		out:      outWriter,
 		done:     make(chan error, 1),
