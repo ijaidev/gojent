@@ -229,6 +229,7 @@ func TestRunExecutesTestSnippetsAndChecksJustfileRefs(t *testing.T) {
 		"Run `just --justfile providers/missing/justfile test`.\n"+
 		"Run `just --justfile \"providers/quoted missing/justfile\" test`.\n"+
 		"Run `just --justfile 'my dir/justfile' test`.\n"+
+		"Run `just --justfile my\\ dir/justfile test`.\n"+
 		"Run `just --justfile \"<module>/justfile\" test`.\n\n"+
 		"```go\n"+
 		"func TestFailsAtRuntime(t *testing.T) {\n"+

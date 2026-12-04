@@ -364,6 +364,7 @@ func TestRunReportsNoTestify(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, root, "go.mod", "module github.com/ijaidev/gojent\n\ngo 1.25.5\n")
 	writeFile(t, root, "codjent/go.mod", "module github.com/ijaidev/gojent/codjent\n\ngo 1.25.5\n\nrequire github.com/stretchr/testify v1.10.0\n")
+	writeFile(t, root, "mcp/go.mod", "module github.com/ijaidev/gojent/mcp\n\ngo 1.25.5\n// Removed github.com/stretchr/testify\n")
 	writeFile(t, root, "codjent/internal/app/app_test.go", `package app
 import _ "github.com/stretchr/testify/require"
 `)
@@ -524,10 +525,66 @@ func TestFake(t *testing.T) {
 		t.Fatalf("run() violations = %d, want 4:\n%s", len(violations), joinViolations(violations))
 	}
 	joined := joinViolations(violations)
-	for _, want := range []string{"providers/acme:1: provider:acme imports \"github.com/ijaidev/gojent/core/llm/llmtest\"", "httpheader", "providers/beta:1: provider:beta", "sessiontest.Run"} {
+	for _, want := range []string{
+		`providers/acme:1: provider:acme imports "github.com/ijaidev/gojent/core/llm/llmtest"`,
+		`providers/acme:1: provider:acme imports "github.com/ijaidev/gojent/providers/internal/httpheader"`,
+		`providers/beta:1: provider:beta`,
+		"sessiontest.Run",
+	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("violations missing %q:\n%s", want, joined)
 		}
+	}
+	if strings.Contains(joined, `providers/beta:1: provider:beta imports "github.com/ijaidev/gojent/providers/internal/httpheader"`) {
+		t.Errorf("providers/beta should not have an httpheader violation:\n%s", joined)
+	}
+}
+
+func TestRunConformanceTestMainAndDirectoryIsolation(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	writeFile(t, root, "go.mod", "module github.com/ijaidev/gojent\n\ngo 1.25.5\n")
+	// TestMain(t *testing.T) is an ordinary test in Go and must satisfy conformance.
+	writeFile(t, root, "providers/mainok/mainok.go", "package mainok\n")
+	writeFile(t, root, "providers/mainok/mainok_test.go", `package mainok_test
+import (
+	"testing"
+	"github.com/ijaidev/gojent/core/llm/llmtest"
+)
+func TestMain(t *testing.T) { llmtest.Run(t, nil) }
+`)
+	// Same package name in two directories must not share helper graph nodes,
+	// and noop.Run("suite", helper) must not count as a *testing.T subtest.
+	writeFile(t, root, "providers/split/split.go", "package split\n")
+	writeFile(t, root, "providers/split/split_test.go", `package split
+import "testing"
+type noop struct{}
+func (noop) Run(string, func(*testing.T)) {}
+func runSuite(*testing.T) {}
+func TestOnlyNoop(t *testing.T) {
+	runSuite(t)
+	noop{}.Run("suite", runSuite)
+}
+`)
+	writeFile(t, root, "providers/split/sub/split_test.go", `package split
+import (
+	"testing"
+	"github.com/ijaidev/gojent/core/llm/llmtest"
+)
+func runSuite(t *testing.T) { llmtest.Run(t, nil) }
+func TestMain(m *testing.M) { _ = m }
+`)
+
+	violations, err := run(root)
+	if err != nil {
+		t.Fatalf("run() error = %v", err)
+	}
+	if len(violations) != 1 {
+		t.Fatalf("run() violations = %d, want 1:\n%s", len(violations), joinViolations(violations))
+	}
+	if violations[0].file != "providers/split" {
+		t.Errorf("violation file = %q, want providers/split", violations[0].file)
 	}
 }
 
@@ -538,7 +595,7 @@ func TestRunReportsJustfileMismatch(t *testing.T) {
 	writeFile(t, root, "go.mod", "module github.com/ijaidev/gojent\n\ngo 1.25.5\n")
 	writeFile(t, root, "justfile", "modules := \"mcp ghost\"\n")
 	writeFile(t, root, "mcp/go.mod", "module github.com/ijaidev/gojent/mcp\n\ngo 1.25.5\n")
-	writeFile(t, root, "mcp/justfile", "test:\n\tgo test ./...\nvet := \"go vet ./...\"\n")
+	writeFile(t, root, "mcp/justfile", "test:\n\tgo test ./...\nvet := \"go vet ./...\"\nbuild target:\n\tgo build {{target}}\n")
 	writeFile(t, root, "stores/sqlite/go.mod", "module github.com/ijaidev/gojent/stores/sqlite\n\ngo 1.25.5\n")
 
 	violations, err := run(root)
@@ -550,6 +607,7 @@ func TestRunReportsJustfileMismatch(t *testing.T) {
 		"non-root Go module must be listed",
 		"must have a justfile",
 		"missing required \"vet\" recipe",
+		"missing required \"build\" recipe",
 		"directory without a go.mod",
 	} {
 		if !strings.Contains(joined, want) {

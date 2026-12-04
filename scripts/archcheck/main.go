@@ -32,9 +32,9 @@ var requiredModuleRecipes = []string{"test", "vet", "build", "lint", "tidy", "ti
 var requiredRecipeRegexes = func() map[string]*regexp.Regexp {
 	m := make(map[string]*regexp.Regexp, len(requiredModuleRecipes))
 	for _, recipe := range requiredModuleRecipes {
-		// Match a Just recipe header (optional @ prefix, optional parameters,
+		// Match a zero-argument Just recipe header (optional @ prefix,
 		// followed by ":" that is not ":=" variable assignment).
-		m[recipe] = regexp.MustCompile(`(?m)^@?` + regexp.QuoteMeta(recipe) + `(?:[ \t]+[^:=\r\n]*)?:(?:[^=\r\n]|$)`)
+		m[recipe] = regexp.MustCompile(`(?m)^@?` + regexp.QuoteMeta(recipe) + `[ \t]*:(?:[^=\r\n]|$)`)
 	}
 	return m
 }()
@@ -222,6 +222,8 @@ func run(root string) ([]violation, error) {
 			osDotImport         bool
 			httpHeaderAliases   = map[string]bool{}
 			httpHeaderDotImport bool
+			testingAliases      = map[string]bool{}
+			testingDotImport    bool
 			llmTestAliases      = map[string]bool{}
 			llmTestDotImport    bool
 			sessionTestAliases  = map[string]bool{}
@@ -264,6 +266,9 @@ func run(root string) ([]violation, error) {
 
 			if strings.HasPrefix(from, "provider:") && !isTest && importPath == modulePath+"/providers/internal/httpheader" {
 				recordImportAlias(spec, "httpheader", httpHeaderAliases, &httpHeaderDotImport)
+			}
+			if isTest && (strings.HasPrefix(from, "provider:") || strings.HasPrefix(from, "store:")) && importPath == "testing" {
+				recordImportAlias(spec, "testing", testingAliases, &testingDotImport)
 			}
 			if isTest && strings.HasPrefix(from, "provider:") && importPath == modulePath+"/core/llm/llmtest" {
 				recordImportAlias(spec, "llmtest", llmTestAliases, &llmTestDotImport)
@@ -328,11 +333,11 @@ func run(root string) ([]violation, error) {
 
 		if isTest && strings.HasPrefix(from, "provider:") {
 			name := strings.TrimPrefix(from, "provider:")
-			recordConformanceCalls(file, providers[name].tests, llmTestAliases, llmTestDotImport)
+			recordConformanceCalls(filepath.ToSlash(filepath.Dir(rel)), file, providers[name].tests, testingAliases, testingDotImport, llmTestAliases, llmTestDotImport)
 		}
 		if isTest && strings.HasPrefix(from, "store:") {
 			name := strings.TrimPrefix(from, "store:")
-			recordConformanceCalls(file, stores[name].tests, sessionTestAliases, sessionTestDot)
+			recordConformanceCalls(filepath.ToSlash(filepath.Dir(rel)), file, stores[name].tests, testingAliases, testingDotImport, sessionTestAliases, sessionTestDot)
 		}
 
 		return nil
@@ -577,7 +582,8 @@ func goModContainsTestify(path string) (line int, found bool, err error) {
 		return 0, false, fmt.Errorf("read %s: %w", path, err)
 	}
 	for i, raw := range strings.Split(string(data), "\n") {
-		if strings.Contains(raw, "github.com/stretchr/testify") {
+		code, _, _ := strings.Cut(raw, "//")
+		if strings.Contains(code, "github.com/stretchr/testify") {
 			return i + 1, true, nil
 		}
 	}
@@ -759,21 +765,31 @@ func isPkgFuncCall(call *ast.CallExpr, aliases map[string]bool, dotImport bool, 
 	}
 }
 
-func recordConformanceCalls(file *ast.File, graph *testCallGraph, pkgAliases map[string]bool, pkgDotImport bool) {
+func recordConformanceCalls(
+	dir string,
+	file *ast.File,
+	graph *testCallGraph,
+	testingAliases map[string]bool,
+	testingDotImport bool,
+	pkgAliases map[string]bool,
+	pkgDotImport bool,
+) {
 	pkgName := ""
 	if file.Name != nil {
 		pkgName = file.Name.Name
 	}
+	pkgPrefix := dir + ":" + pkgName + "."
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
 		if !ok || fn.Recv != nil || fn.Body == nil || fn.Name == nil {
 			continue
 		}
-		key := pkgName + "." + fn.Name.Name
-		if isTestEntryFunc(fn) {
+		key := pkgPrefix + fn.Name.Name
+		if isTestEntryFunc(fn, testingAliases, testingDotImport) {
 			graph.entries[key] = true
 		}
 		shadowed := collectLocalNames(fn)
+		testingTParams := collectTestingTParams(fn, testingAliases, testingDotImport)
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
 			call, ok := n.(*ast.CallExpr)
 			if !ok {
@@ -784,12 +800,14 @@ func recordConformanceCalls(file *ast.File, graph *testCallGraph, pkgAliases map
 				return true
 			}
 			if ident, ok := call.Fun.(*ast.Ident); ok && !shadowed[ident.Name] {
-				graph.calls[key] = append(graph.calls[key], pkgName+"."+ident.Name)
+				graph.calls[key] = append(graph.calls[key], pkgPrefix+ident.Name)
 			}
-			// Also capture helper functions passed directly to t.Run("name", helperFn).
+			// Capture helper functions passed directly to a *testing.T subtest: t.Run("name", helperFn).
 			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Run" && len(call.Args) == 2 {
-				if ident, ok := call.Args[1].(*ast.Ident); ok && !shadowed[ident.Name] {
-					graph.calls[key] = append(graph.calls[key], pkgName+"."+ident.Name)
+				if recv, ok := sel.X.(*ast.Ident); ok && testingTParams[recv.Name] {
+					if ident, ok := call.Args[1].(*ast.Ident); ok && !shadowed[ident.Name] {
+						graph.calls[key] = append(graph.calls[key], pkgPrefix+ident.Name)
+					}
 				}
 			}
 			return true
@@ -797,12 +815,12 @@ func recordConformanceCalls(file *ast.File, graph *testCallGraph, pkgAliases map
 	}
 }
 
-func isTestEntryFunc(fn *ast.FuncDecl) bool {
+func isTestEntryFunc(fn *ast.FuncDecl, testingAliases map[string]bool, testingDotImport bool) bool {
 	if fn.Recv != nil || fn.Body == nil || fn.Name == nil || fn.Type == nil {
 		return false
 	}
 	name := fn.Name.Name
-	if !strings.HasPrefix(name, "Test") || name == "TestMain" {
+	if !strings.HasPrefix(name, "Test") {
 		return false
 	}
 	if len(name) > 4 {
@@ -814,18 +832,48 @@ func isTestEntryFunc(fn *ast.FuncDecl) bool {
 	if fn.Type.Results != nil && len(fn.Type.Results.List) > 0 {
 		return false
 	}
-	if fn.Type.Params == nil {
+	if fn.Type.Params == nil || len(fn.Type.Params.List) != 1 {
 		return false
 	}
-	paramCount := 0
+	param := fn.Type.Params.List[0]
+	if len(param.Names) > 1 {
+		return false
+	}
+	return isTestingTType(param.Type, testingAliases, testingDotImport)
+}
+
+func isTestingTType(expr ast.Expr, testingAliases map[string]bool, testingDotImport bool) bool {
+	star, ok := expr.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	switch x := star.X.(type) {
+	case *ast.SelectorExpr:
+		ident, ok := x.X.(*ast.Ident)
+		return ok && testingAliases[ident.Name] && x.Sel.Name == "T"
+	case *ast.Ident:
+		return testingDotImport && x.Name == "T"
+	default:
+		return false
+	}
+}
+
+func collectTestingTParams(fn *ast.FuncDecl, testingAliases map[string]bool, testingDotImport bool) map[string]bool {
+	params := map[string]bool{}
+	if fn.Type == nil || fn.Type.Params == nil {
+		return params
+	}
 	for _, field := range fn.Type.Params.List {
-		if len(field.Names) == 0 {
-			paramCount++
-		} else {
-			paramCount += len(field.Names)
+		if !isTestingTType(field.Type, testingAliases, testingDotImport) {
+			continue
+		}
+		for _, name := range field.Names {
+			if name != nil && name.Name != "" && name.Name != "_" {
+				params[name.Name] = true
+			}
 		}
 	}
-	return paramCount == 1
+	return params
 }
 
 func collectLocalNames(fn *ast.FuncDecl) map[string]bool {

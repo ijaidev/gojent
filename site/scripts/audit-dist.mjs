@@ -223,14 +223,24 @@ if (!existsSync(globalCssPath)) {
   let hasProseContainer = false;
   let hasValidProseMeasure = false;
   let hasValidProseFontSize = false;
-  const nonBodyProseDescendantRe = /\b(?:code|pre|kbd|samp|th|h[1-6]|small|figcaption|sup|sub)\b|\.code-copy-btn\b/i;
+  const nonBodyProseTargetRe = /\b(?:code|pre|kbd|samp|th|h[1-6]|small|figcaption|sup|sub)\b|\.code-copy-btn\b/i;
+
+  function targetCompoundSelector(selector) {
+    const stripped = selector.replace(/\([^)]*\)/g, '');
+    const parts = stripped.trim().split(/[\s>+~]+/).filter(Boolean);
+    return parts[parts.length - 1] ?? '';
+  }
 
   for (const { prelude, body } of cssRules) {
     const selectors = prelude.split(',').map((s) => s.trim()).filter(Boolean);
     const matchingContainer = selectors.some((s) => /(?:^|[\s>+~])\.prose-gojent$/.test(s));
-    const matchingBodyDescendant = selectors.some(
-      (s) => /\.prose-gojent\b/.test(s) && !/(?:^|[\s>+~])\.prose-gojent$/.test(s) && !nonBodyProseDescendantRe.test(s)
-    );
+    const matchingBodyDescendant = selectors.some((s) => {
+      if (!/\.prose-gojent\b/.test(s) || /(?:^|[\s>+~])\.prose-gojent$/.test(s)) {
+        return false;
+      }
+      const target = targetCompoundSelector(s);
+      return target !== '' && !nonBodyProseTargetRe.test(target);
+    });
     if (!matchingContainer && !matchingBodyDescendant) continue;
 
     if (matchingContainer) {

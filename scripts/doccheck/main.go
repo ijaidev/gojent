@@ -171,7 +171,7 @@ func run(root string) (summary, []compileFailure, error) {
 	return res, failures, nil
 }
 
-var justfileRefRe = regexp.MustCompile(`just\s+--justfile(?:\s+|=)(?:"([^"]+)"|'([^']+)'|([^\s"'` + "`" + `]+))`)
+var justfileRefRe = regexp.MustCompile(`just\s+--justfile(?:\s+|=)(?:"([^"]+)"|'([^']+)'|((?:\\.|[^\s"'` + "`" + `])+))`)
 
 func checkJustfileRefs(repoRoot, file, content string) []compileFailure {
 	var failures []compileFailure
@@ -182,7 +182,7 @@ func checkJustfileRefs(repoRoot, file, content string) []compileFailure {
 				ref = m[2]
 			}
 			if ref == "" {
-				ref = m[3]
+				ref = unescapeShellArg(m[3])
 			}
 			if ref == "" || strings.ContainsAny(ref, "<>$*{}") {
 				continue
@@ -200,6 +200,21 @@ func checkJustfileRefs(repoRoot, file, content string) []compileFailure {
 		}
 	}
 	return failures
+}
+
+func unescapeShellArg(s string) string {
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 func collectMarkdownFiles(root string) ([]string, error) {
