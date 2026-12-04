@@ -6,10 +6,8 @@ import (
 	"github.com/ijaidev/gojent/core/llm"
 )
 
-// ExecutionMode is a tool's scheduling preference.
-//
-// The runner currently executes every call sequentially, so the mode is
-// advisory metadata for schedulers that can parallelize safely.
+// ExecutionMode is a tool's scheduling preference. Parallel tools may run
+// concurrently within a step; sequential tools act as ordering barriers.
 type ExecutionMode string
 
 const (

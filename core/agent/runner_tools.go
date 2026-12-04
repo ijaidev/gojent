@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"runtime/debug"
+	"sync"
 	"time"
 
 	"github.com/ijaidev/gojent/core/llm"
@@ -14,13 +15,59 @@ import (
 // RunOptions.ToolTimeout is zero.
 const DefaultToolTimeout = 2 * time.Minute
 
-// runTools executes locally-runnable calls and groups every result into one
-// user message, in call order. Server calls are recorded in the assistant
-// message and never executed.
-func (r *runner) runTools(ctx context.Context, assistant llm.Message, step int) (llm.Message, bool, error) {
-	results := make([]llm.ToolResult, 0, len(assistant.ToolCalls()))
-	budgetExceeded := false
+// DefaultMaxParallelTools is the maximum number of parallel-safe local tools
+// executed concurrently within a step when MaxParallelTools is zero or
+// negative.
+const DefaultMaxParallelTools = 8
 
+type defaultTimeoutExempter interface {
+	skipDefaultToolTimeout() bool
+}
+
+type noDefaultTimeoutTool struct {
+	tool.Tool
+}
+
+func (noDefaultTimeoutTool) skipDefaultToolTimeout() bool { return true }
+
+// WithoutDefaultToolTimeout wraps t so the runner does not apply
+// DefaultToolTimeout or RunOptions.ToolTimeout to it. Enclosing run deadlines
+// such as Budget.MaxDuration and context cancellation still apply.
+func WithoutDefaultToolTimeout(t tool.Tool) tool.Tool {
+	if tool.IsNilTool(t) {
+		return nil
+	}
+	if isToolTimeoutExempt(t) {
+		return t
+	}
+	return noDefaultTimeoutTool{Tool: t}
+}
+
+func isToolTimeoutExempt(t tool.Tool) bool {
+	exempter, ok := t.(defaultTimeoutExempter)
+	return ok && exempter.skipDefaultToolTimeout()
+}
+
+type localToolCall struct {
+	call  tool.Call
+	impl  tool.Tool
+	found bool
+	spec  tool.Spec
+}
+
+func (r *runner) maxParallelTools() int {
+	if r.opts.MaxParallelTools <= 0 {
+		return DefaultMaxParallelTools
+	}
+	return r.opts.MaxParallelTools
+}
+
+// runTools partitions locally-runnable calls into contiguous batches (parallel
+// batches of parallel-safe tools separated by sequential barrier calls) and
+// groups every result into one user message in exact original call order.
+// Server calls are recorded in the assistant message and never executed.
+func (r *runner) runTools(ctx context.Context, assistant llm.Message, step int) (llm.Message, bool, error) {
+	calls := make([]localToolCall, 0, len(assistant.ToolCalls()))
 	for index, part := range assistant.Content {
 		callPart, ok := part.(*llm.ToolCallPart)
 		if !ok {
@@ -38,37 +85,127 @@ func (r *runner) runTools(ctx context.Context, assistant llm.Message, step int) 
 			Arguments:      append([]byte(nil), raw.Input...),
 			IdempotencyKey: raw.CallID,
 		}
-		spec := tool.Spec{}
+		var spec tool.Spec
 		impl, found := r.tools.byName[call.Name]
 		if found {
 			spec = impl.Spec()
 		}
-		safeEmit(r.opts.Sink, ToolStart{Step: step, Call: call, Spec: spec})
-
-		outcome := r.runToolCall(ctx, impl, found, call, spec, step)
-		var message *llm.Message
-		if outcome.hasResult {
-			observed := resultMessage(outcome.result)
-			message = &observed
-			results = append(results, outcome.result)
-		}
-		safeEmit(r.opts.Sink, ToolEnd{
-			Step:    step,
-			Call:    call,
-			Result:  outcome.raw,
-			Message: message,
-			Err:     outcome.err,
+		calls = append(calls, localToolCall{
+			call:  call,
+			impl:  impl,
+			found: found,
+			spec:  spec,
 		})
-		if outcome.fatal != nil {
-			return llm.Message{}, false, outcome.fatal
+	}
+	if len(calls) == 0 {
+		return llm.Message{}, false, nil
+	}
+
+	outcomes := make([]toolCallOutcome, len(calls))
+	for start := 0; start < len(calls); {
+		end := start + 1
+		if calls[start].spec.ExecutionMode != tool.ExecutionSequential {
+			for end < len(calls) && calls[end].spec.ExecutionMode != tool.ExecutionSequential {
+				end++
+			}
 		}
-		budgetExceeded = budgetExceeded || outcome.budgetExceeded
+		if err := r.runToolBatch(ctx, calls[start:end], outcomes[start:end], step); err != nil {
+			return llm.Message{}, false, err
+		}
+		start = end
+	}
+
+	results := make([]llm.ToolResult, 0, len(calls))
+	budgetExceeded := false
+	for i := range outcomes {
+		if outcomes[i].hasResult {
+			results = append(results, outcomes[i].result)
+		}
+		budgetExceeded = budgetExceeded || outcomes[i].budgetExceeded
 	}
 
 	if len(results) == 0 {
 		return llm.Message{}, budgetExceeded, nil
 	}
 	return llm.ToolResultsMessage(results...), budgetExceeded, nil
+}
+
+func (r *runner) runToolBatch(ctx context.Context, batch []localToolCall, outcomes []toolCallOutcome, step int) error {
+	parallel := r.maxParallelTools()
+	if remaining, hasLimit := r.budget.remainingToolCalls(); hasLimit && remaining > 0 && remaining < parallel {
+		parallel = remaining
+	}
+
+	if len(batch) == 1 || parallel <= 1 {
+		for i := range batch {
+			item := batch[i]
+			r.emit(ToolStart{Step: step, Call: item.call, Spec: item.spec})
+			outcome := r.runToolCall(ctx, item.impl, item.found, item.call, item.spec, step)
+			outcomes[i] = outcome
+			r.emitToolEnd(step, item.call, outcome)
+			if outcome.fatal != nil {
+				return outcome.fatal
+			}
+		}
+		return nil
+	}
+
+	batchCtx, cancelBatch := context.WithCancelCause(ctx)
+	defer cancelBatch(nil)
+
+	sem := make(chan struct{}, parallel)
+	var wg sync.WaitGroup
+	for i := range batch {
+		wg.Add(1)
+		go func(idx int, item localToolCall) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-batchCtx.Done():
+				return
+			}
+			if batchCtx.Err() != nil {
+				return
+			}
+
+			r.emit(ToolStart{Step: step, Call: item.call, Spec: item.spec})
+			outcome := r.runToolCall(batchCtx, item.impl, item.found, item.call, item.spec, step)
+			outcomes[idx] = outcome
+			r.emitToolEnd(step, item.call, outcome)
+			if outcome.fatal != nil {
+				cancelBatch(outcome.fatal)
+			}
+		}(i, batch[i])
+	}
+	wg.Wait()
+
+	for i := range outcomes {
+		if outcomes[i].fatal != nil {
+			return outcomes[i].fatal
+		}
+	}
+	for i := range outcomes {
+		if !outcomes[i].hasResult {
+			return r.contextError(ctx)
+		}
+	}
+	return nil
+}
+
+func (r *runner) emitToolEnd(step int, call tool.Call, outcome toolCallOutcome) {
+	var message *llm.Message
+	if outcome.hasResult {
+		observed := resultMessage(outcome.result)
+		message = &observed
+	}
+	r.emit(ToolEnd{
+		Step:    step,
+		Call:    call,
+		Result:  outcome.raw,
+		Message: message,
+		Err:     outcome.err,
+	})
 }
 
 // toolCallOutcome is the result of one tool call. fatal aborts the run before
@@ -86,7 +223,7 @@ type toolCallOutcome struct {
 // encodes its result. Fatal policy failures still return an outcome so the
 // caller can close the ToolStart/ToolEnd pair.
 func (r *runner) runToolCall(ctx context.Context, impl tool.Tool, found bool, call tool.Call, spec tool.Spec, step int) toolCallOutcome {
-	if r.opts.Budget.MaxToolCalls > 0 && r.toolCalls >= r.opts.Budget.MaxToolCalls {
+	if r.budget.toolBudgetExhausted() {
 		err := fmt.Errorf("%w: tool call budget exceeded", ErrBudgetExceeded)
 		return toolCallOutcome{
 			result:         toolErrorResult(call, llm.ToolStatusError, err),
@@ -96,7 +233,8 @@ func (r *runner) runToolCall(ctx context.Context, impl tool.Tool, found bool, ca
 		}
 	}
 
-	decision, policyErr := r.beforeTool(ctx, step, call, spec)
+	callCtx := withActiveCallID(ctx, call.ID)
+	decision, policyErr := r.beforeTool(callCtx, step, call, spec)
 	if policyErr != nil {
 		return toolCallOutcome{err: policyErr, fatal: policyErr}
 	}
@@ -114,7 +252,7 @@ func (r *runner) runToolCall(ctx context.Context, impl tool.Tool, found bool, ca
 
 	if !found {
 		err := fmt.Errorf("agent: tool %q not found", call.Name)
-		if afterErr := r.afterTool(ctx, step, call, nil, err); afterErr != nil {
+		if afterErr := r.afterTool(callCtx, step, call, nil, err); afterErr != nil {
 			return toolCallOutcome{err: afterErr, fatal: afterErr}
 		}
 		return toolCallOutcome{
@@ -124,9 +262,18 @@ func (r *runner) runToolCall(ctx context.Context, impl tool.Tool, found bool, ca
 		}
 	}
 
-	r.toolCalls++
-	result, execErr := r.executeTool(ctx, impl, call)
-	if afterErr := r.afterTool(ctx, step, call, &result, execErr); afterErr != nil {
+	if !r.budget.reserveToolCall() {
+		err := fmt.Errorf("%w: tool call budget exceeded", ErrBudgetExceeded)
+		return toolCallOutcome{
+			result:         toolErrorResult(call, llm.ToolStatusError, err),
+			hasResult:      true,
+			err:            err,
+			budgetExceeded: true,
+		}
+	}
+
+	result, execErr := r.executeTool(callCtx, impl, call)
+	if afterErr := r.afterTool(callCtx, step, call, &result, execErr); afterErr != nil {
 		return toolCallOutcome{raw: &result, err: afterErr, fatal: afterErr}
 	}
 	if execErr != nil {
@@ -191,6 +338,9 @@ func (r *runner) afterTool(ctx context.Context, step int, call tool.Call, result
 }
 
 func (r *runner) executeTool(ctx context.Context, impl tool.Tool, call tool.Call) (tool.Result, error) {
+	if isToolTimeoutExempt(impl) {
+		return callTool(ctx, impl, call)
+	}
 	timeout := r.opts.ToolTimeout
 	if timeout == 0 {
 		timeout = DefaultToolTimeout

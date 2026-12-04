@@ -10,6 +10,8 @@ import (
 
 // Response is the final result of a run.
 type Response struct {
+	// RunID identifies this execution.
+	RunID string `json:"run_id,omitempty"`
 	// Text is the last assistant message's text.
 	Text string `json:"text"`
 	// Thinking is the last assistant message's reasoning trace.
@@ -21,6 +23,8 @@ type Response struct {
 	Messages []llm.Message `json:"messages"`
 	// FinishReason explains why the final model call ended.
 	FinishReason llm.FinishReason `json:"finish_reason"`
+	// Steps is the number of completed model steps in the run.
+	Steps int `json:"steps,omitempty"`
 	// Usage is cumulative token usage across all model calls.
 	Usage llm.Usage `json:"usage"`
 }

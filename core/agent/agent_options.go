@@ -33,6 +33,12 @@ func (a *Agent) ApplyAgentOptions(opts RunOptions) RunOptions {
 	if opts.ToolTimeout == 0 {
 		opts.ToolTimeout = a.toolTimeout
 	}
+	if opts.MaxParallelTools == 0 {
+		opts.MaxParallelTools = a.maxParallelTools
+	}
+	if opts.MaxSubagentDepth == 0 {
+		opts.MaxSubagentDepth = a.maxSubagentDepth
+	}
 	if opts.Reasoning == nil {
 		opts.Reasoning = a.reasoning.Clone()
 	}

@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ijaidev/gojent/core/llm"
@@ -25,9 +27,11 @@ type runner struct {
 	opts         RunOptions
 	tools        *toolRegistry
 
-	usage      llm.Usage
+	runID      string
+	steps      int
+	budget     *budgetTracker
+	sinkMu     sync.Mutex
 	calls      []llm.ToolCall
-	toolCalls  int
 	usedCallID map[string]bool
 }
 
@@ -64,17 +68,121 @@ func newRunner(a *Agent, opts RunOptions) (*runner, error) {
 	}, nil
 }
 
+func (r *runner) emit(event Event) {
+	if r.opts.Sink == nil {
+		return
+	}
+	r.sinkMu.Lock()
+	defer r.sinkMu.Unlock()
+	safeEmit(r.opts.Sink, event)
+}
+
+func (r *runner) initRuntime(ctx context.Context) (context.Context, RunAncestry, int) {
+	r.runID = newRunID()
+	parent, hasParent := runtimeFromContext(ctx)
+
+	var ancestry RunAncestry
+	var effectiveMaxDepth int
+	if hasParent {
+		path := make([]string, len(parent.ancestry.AgentPath)+1)
+		copy(path, parent.ancestry.AgentPath)
+		path[len(path)-1] = r.name
+		ancestry = RunAncestry{
+			RunID:           r.runID,
+			ParentRunID:     parent.ancestry.RunID,
+			ParentCallID:    parent.callID,
+			ParentSessionID: parent.sessionID,
+			AgentPath:       path,
+			Depth:           parent.ancestry.Depth + 1,
+		}
+		effectiveMaxDepth = parent.maxDepth
+		if effectiveMaxDepth <= 0 {
+			effectiveMaxDepth = DefaultMaxSubagentDepth
+		}
+		if r.opts.MaxSubagentDepth > 0 && r.opts.MaxSubagentDepth < effectiveMaxDepth {
+			effectiveMaxDepth = r.opts.MaxSubagentDepth
+		}
+	} else {
+		ancestry = RunAncestry{
+			RunID:     r.runID,
+			AgentPath: []string{r.name},
+			Depth:     0,
+		}
+		effectiveMaxDepth = r.opts.MaxSubagentDepth
+		if effectiveMaxDepth <= 0 {
+			effectiveMaxDepth = DefaultMaxSubagentDepth
+		}
+	}
+
+	if hasParent && !r.opts.DisablePolicyInheritance {
+		if parent.policy != nil {
+			if r.opts.Policy != nil {
+				r.opts.Policy = inheritedPolicy{parent: parent.policy, child: r.opts.Policy}
+			} else {
+				r.opts.Policy = parent.policy
+			}
+		}
+		if r.opts.Approver == nil {
+			r.opts.Approver = parent.approver
+		}
+	}
+
+	var parentBudget *budgetTracker
+	if hasParent && !r.opts.IsolateBudget {
+		parentBudget = parent.budget
+	}
+	r.budget = newBudgetTracker(parentBudget, r.opts.Budget)
+
+	if hasParent && !r.opts.DisableEventForwarding && parent.emit != nil {
+		forward := SinkFunc(func(event Event) {
+			parent.emit(SubagentEvent{
+				ParentRunID:  ancestry.ParentRunID,
+				ParentCallID: ancestry.ParentCallID,
+				RunID:        ancestry.RunID,
+				Agent:        r.name,
+				AgentPath:    slices.Clone(ancestry.AgentPath),
+				Depth:        ancestry.Depth,
+				Session:      cloneSession(r.opts.Session),
+				Event:        event,
+			})
+		})
+		if r.opts.Sink != nil {
+			r.opts.Sink = multiSink{r.opts.Sink, forward}
+		} else {
+			r.opts.Sink = forward
+		}
+	}
+
+	var sessionID string
+	if r.opts.Session != nil {
+		sessionID = r.opts.Session.ID
+	}
+	var childEmit func(Event)
+	if r.opts.Sink != nil {
+		childEmit = r.emit
+	}
+	ctx = withRunState(ctx, runRuntime{
+		ancestry:  ancestry,
+		sessionID: sessionID,
+		maxDepth:  effectiveMaxDepth,
+		budget:    r.budget,
+		policy:    r.opts.Policy,
+		approver:  r.opts.Approver,
+		emit:      childEmit,
+	})
+	return ctx, ancestry, effectiveMaxDepth
+}
+
 func (r *runner) run(ctx context.Context, input ...llm.Message) (resp *Response, err error) {
 	if r.opts.Session != nil {
 		ctx = session.NewContext(ctx, *r.opts.Session)
 	}
+	ctx, ancestry, effectiveMaxDepth := r.initRuntime(ctx)
 	input = mergeMedia(input, r.opts.Media)
 	started := time.Now()
-	runID := newRunID()
-	emit := func(event Event) { safeEmit(r.opts.Sink, event) }
-	emit(RunStart{RunID: runID, Agent: r.name, Session: cloneSession(r.opts.Session), At: started})
+	r.emit(RunStart{RunID: r.runID, Agent: r.name, Session: cloneSession(r.opts.Session), At: started})
 	defer func() {
-		emit(RunEnd{Response: resp, Err: err})
+		r.emit(RunEnd{Response: resp, Err: err})
 	}()
 	// A panic in a dependency must not escape an asynchronous run. Convert it
 	// to an error before RunEnd so observers see the failure.
@@ -84,6 +192,10 @@ func (r *runner) run(ctx context.Context, input ...llm.Message) (resp *Response,
 			err = &PanicError{Value: recovered, Stack: debug.Stack()}
 		}
 	}()
+
+	if ancestry.Depth > effectiveMaxDepth {
+		return nil, fmt.Errorf("%w: depth %d exceeds max %d", ErrMaxDepthExceeded, ancestry.Depth, effectiveMaxDepth)
+	}
 
 	var budgetCtx context.Context
 	var cancel context.CancelFunc
@@ -112,38 +224,42 @@ func (r *runner) run(ctx context.Context, input ...llm.Message) (resp *Response,
 		if err := budgetCtx.Err(); err != nil {
 			return r.response(conversation, finish), r.contextError(budgetCtx)
 		}
+		if tokens, exceeded := r.budget.tokenBudgetExceeded(); exceeded {
+			return r.response(conversation, finish), fmt.Errorf("%w: %d tokens", ErrBudgetExceeded, tokens)
+		}
 		if step >= maxSteps {
 			return r.response(conversation, llm.FinishReasonLength), ErrMaxSteps
 		}
 
-		emit(StepStart{Step: step})
+		r.emit(StepStart{Step: step})
 		request := r.request(conversation)
 		response, modelErr := r.modelStep(budgetCtx, request, step)
 		if modelErr != nil {
-			emit(StepEnd{Step: step, Err: modelErr})
+			r.emit(StepEnd{Step: step, Err: modelErr})
 			return nil, modelErr
 		}
 
 		assistant := response.Message
 		conversation = append(conversation, assistant)
-		r.usage = addUsage(r.usage, response.Usage)
+		r.budget.recordUsage(response.Usage)
 		r.calls = append(r.calls, assistant.ToolCalls()...)
+		r.steps = step + 1
 		finish = response.FinishReason
 
 		if len(assistant.ToolCalls()) == 0 {
 			if err := r.append(budgetCtx, assistant); err != nil {
 				return nil, err
 			}
-			emit(StepEnd{Step: step, Usage: response.Usage})
-			if r.tokenBudgetExceeded() {
-				return r.response(conversation, finish), fmt.Errorf("%w: %d tokens", ErrBudgetExceeded, r.usage.TotalTokens)
+			r.emit(StepEnd{Step: step, Usage: response.Usage})
+			if tokens, exceeded := r.budget.tokenBudgetExceeded(); exceeded {
+				return r.response(conversation, finish), fmt.Errorf("%w: %d tokens", ErrBudgetExceeded, tokens)
 			}
 			return r.response(conversation, finish), nil
 		}
 
 		results, budgetExceeded, toolsErr := r.runTools(budgetCtx, assistant, step)
 		if toolsErr != nil {
-			emit(StepEnd{Step: step, Usage: response.Usage, Err: toolsErr})
+			r.emit(StepEnd{Step: step, Usage: response.Usage, Err: toolsErr})
 			return nil, toolsErr
 		}
 
@@ -156,18 +272,18 @@ func (r *runner) run(ctx context.Context, input ...llm.Message) (resp *Response,
 		if err := r.append(budgetCtx, batch...); err != nil {
 			return nil, err
 		}
-		emit(StepEnd{Step: step, Usage: response.Usage})
+		r.emit(StepEnd{Step: step, Usage: response.Usage})
 		if len(results.Content) == 0 {
 			// Every call was provider-hosted; there is nothing local to
 			// execute or return to the model.
 			return r.response(conversation, finish), nil
 		}
 
-		if budgetExceeded {
-			return r.response(conversation, llm.FinishReasonLength), fmt.Errorf("%w: %d tool calls", ErrBudgetExceeded, r.toolCalls)
+		if budgetExceeded || r.budget.isToolExceeded() {
+			return r.response(conversation, llm.FinishReasonLength), fmt.Errorf("%w: %d tool calls", ErrBudgetExceeded, r.budget.snapshotToolCalls())
 		}
-		if r.tokenBudgetExceeded() {
-			return r.response(conversation, finish), fmt.Errorf("%w: %d tokens", ErrBudgetExceeded, r.usage.TotalTokens)
+		if tokens, exceeded := r.budget.tokenBudgetExceeded(); exceeded {
+			return r.response(conversation, finish), fmt.Errorf("%w: %d tokens", ErrBudgetExceeded, tokens)
 		}
 		// Replay defense: a hung tool must not outlive its run.
 		if err := budgetCtx.Err(); err != nil {
@@ -250,13 +366,19 @@ func (r *runner) response(conversation []llm.Message, finish llm.FinishReason) *
 		display = append(display, llm.SystemMessage(r.instructions))
 	}
 	display = append(display, llm.CloneMessages(conversation)...)
+	var usage llm.Usage
+	if r.budget != nil {
+		usage = r.budget.snapshotUsage()
+	}
 	return &Response{
+		RunID:        r.runID,
 		Text:         text,
 		Thinking:     thinking,
 		ToolCalls:    append([]llm.ToolCall(nil), r.calls...),
 		Messages:     display,
 		FinishReason: finish,
-		Usage:        r.usage,
+		Steps:        r.steps,
+		Usage:        usage,
 	}
 }
 
@@ -285,11 +407,6 @@ func reasoningText(message llm.Message) string {
 		}
 	}
 	return out.String()
-}
-
-func (r *runner) tokenBudgetExceeded() bool {
-	maxTokens := r.opts.Budget.MaxTotalTokens
-	return maxTokens > 0 && r.usage.TotalTokens > maxTokens
 }
 
 func (r *runner) contextError(ctx context.Context) error {
