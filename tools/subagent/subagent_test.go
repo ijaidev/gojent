@@ -669,8 +669,8 @@ func TestManager_CascadingCancelAndClose_S11(t *testing.T) {
 		}},
 	}}
 
-	var childIDHolder, grandchildIDHolder string
-	var holderMu sync.Mutex
+	childIDCh := make(chan string, 1)
+	grandchildIDCh := make(chan string, 1)
 
 	var m *subagent.Manager
 	childModel := &scriptModel{steps: []modelStep{
@@ -683,9 +683,7 @@ func TestManager_CascadingCancelAndClose_S11(t *testing.T) {
 			if spawnErr != nil {
 				return nil, spawnErr
 			}
-			holderMu.Lock()
-			grandchildIDHolder = gcSnap.SubagentID
-			holderMu.Unlock()
+			grandchildIDCh <- gcSnap.SubagentID
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}},
@@ -701,9 +699,7 @@ func TestManager_CascadingCancelAndClose_S11(t *testing.T) {
 			if spawnErr != nil {
 				return nil, spawnErr
 			}
-			holderMu.Lock()
-			childIDHolder = cSnap.SubagentID
-			holderMu.Unlock()
+			childIDCh <- cSnap.SubagentID
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}},
@@ -730,11 +726,8 @@ func TestManager_CascadingCancelAndClose_S11(t *testing.T) {
 		t.Fatalf("Spawn parent: %v", err)
 	}
 	<-grandchildStarted
-
-	holderMu.Lock()
-	cID := childIDHolder
-	gcID := grandchildIDHolder
-	holderMu.Unlock()
+	cID := <-childIDCh
+	gcID := <-grandchildIDCh
 
 	// Queue a follow-up on grandchild to verify Cancel clears queued follow-ups too.
 	if _, err := m.Send(ctx, subagent.SendInput{SubagentID: gcID, Prompt: "queued", Background: true}); err != nil {
