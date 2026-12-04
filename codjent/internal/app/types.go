@@ -476,6 +476,9 @@ type StartMessageInput struct {
 	// Tools are transport-provided tools, such as MCP server tools, available
 	// only to this run. They are added to the workspace tool set.
 	Tools []tool.Tool `json:"-"`
+	// Subagents overrides the service-managed subagent host for this run when
+	// a transport (such as ACP) owns its own SessionSubagents instance.
+	Subagents *SessionSubagents `json:"-"`
 	// Instructions append transport-provided system context, such as MCP
 	// server instructions, to the workspace instructions for this run.
 	Instructions []string `json:"-"`

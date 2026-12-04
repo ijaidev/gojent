@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/ijaidev/gojent/codjent/internal/app"
 	"github.com/ijaidev/gojent/core/tool"
 	"github.com/ijaidev/gojent/tools/task"
 )
@@ -168,8 +169,8 @@ func (sess *session) toolMutates(name, rawArguments string) bool {
 	if _, ok := sess.mcpIdentity(name); ok {
 		return !sess.mcpToolReadOnly(name)
 	}
-	if name == "subagent_spawn" {
-		return isWorktreeSubagentSpawn(rawArguments)
+	if name == "subagent_spawn" || name == "subagent_send" {
+		return app.SubagentToolMutates(sess.subagents, name, rawArguments)
 	}
 	switch name {
 	case "write_file", "edit_file", "execute_command", "kill_process", "subagent_cleanup":

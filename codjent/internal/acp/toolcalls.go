@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/ijaidev/gojent/codjent/internal/app"
 )
 
 // fileSnapshot is the content of a file before a write or edit runs.
@@ -88,13 +90,9 @@ func toolNeedsPermission(name string) bool {
 	}
 }
 
-func isWorktreeSubagentSpawn(rawArguments string) bool {
-	return strings.TrimSpace(argumentString(toolArguments(rawArguments), "workspace")) == "worktree"
-}
-
-func toolCallNeedsPermission(name, rawArguments string) bool {
-	if name == "subagent_spawn" {
-		return isWorktreeSubagentSpawn(rawArguments)
+func toolCallNeedsPermission(subagents *app.SessionSubagents, name, rawArguments string) bool {
+	if name == "subagent_spawn" || name == "subagent_send" {
+		return app.SubagentToolMutates(subagents, name, rawArguments)
 	}
 	return toolNeedsPermission(name)
 }

@@ -70,6 +70,7 @@ type run struct {
 	approval     ToolApprovalFunc
 	observer     ProcessObserver
 	extraTools   []tool.Tool
+	subagents    *SessionSubagents
 	instructions string
 
 	ctx    context.Context
@@ -308,6 +309,10 @@ func (s *Service) StartMessageWith(ctx context.Context, threadID string, input S
 		s.mu.Unlock()
 		return nil, ErrClosed
 	}
+	if s.deleting[threadID] || s.updating[threadID] {
+		s.mu.Unlock()
+		return nil, ErrThreadBusy
+	}
 	// Load under the lock so a concurrent UpdateThread cannot be overwritten
 	// by this run's title update with a stale snapshot.
 	thread, err := s.store.GetThread(ctx, threadID)
@@ -359,6 +364,7 @@ func (s *Service) StartMessageWith(ctx context.Context, threadID string, input S
 	r.approval = input.Approval
 	r.observer = input.Observer
 	r.extraTools = append([]tool.Tool(nil), input.Tools...)
+	r.subagents = input.Subagents
 	r.instructions = appendInstructions(s.instructionsFor(thread.Cwd), input.Instructions)
 	s.runs[r.id] = r
 	s.activeByThread[threadID] = r.id
@@ -691,6 +697,7 @@ func (s *Service) execute(r *run) {
 			s.failRun(r, fmt.Errorf("create subagent tools: %w", subErr))
 			return
 		}
+		r.setSubagents(subagents)
 		subTools := subagents.Tools()
 		combined := make([]tool.Tool, 0, len(tools)+len(subTools))
 		combined = append(combined, tools...)
@@ -815,9 +822,22 @@ func (s *Service) execute(r *run) {
 	r.complete(final.Response, messageIDs)
 }
 
+func (r *run) setSubagents(subagents *SessionSubagents) {
+	r.mu.Lock()
+	r.subagents = subagents
+	r.mu.Unlock()
+}
+
+func (r *run) getSubagents() *SessionSubagents {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.subagents
+}
+
 func (s *Service) beforeTool(r *run, ctx context.Context, req *agent.ToolRequest) (agent.Decision, error) {
+	subagents := r.getSubagents()
 	if sess, ok := session.FromContext(ctx); ok && sess.ID != "" && sess.ID != r.thread.ID {
-		if r.thread.CollaborationMode == CollaborationPlan && isMutatingTool(req.Call.Name, string(req.Call.Arguments)) {
+		if r.thread.CollaborationMode == CollaborationPlan && isMutatingTool(subagents, req.Call.Name, string(req.Call.Arguments)) {
 			return agent.Deny, nil
 		}
 		return agent.Allow, nil
@@ -861,7 +881,7 @@ func (s *Service) beforeTool(r *run, ctx context.Context, req *agent.ToolRequest
 		return agent.Deny, nil
 	}
 
-	if r.thread.AccessMode == AccessFull || !requiresApprovalForCall(call.Name, arguments) {
+	if r.thread.AccessMode == AccessFull || !requiresApprovalForCall(subagents, call.Name, arguments) {
 		return agent.Allow, nil
 	}
 
@@ -987,11 +1007,14 @@ func requiresApproval(toolName string) bool {
 	return toolName == "execute_command" || toolName == "kill_process" || toolName == "subagent_cancel"
 }
 
-func requiresApprovalForCall(toolName, rawArguments string) bool {
+func requiresApprovalForCall(subagents *SessionSubagents, toolName, rawArguments string) bool {
 	if requiresApproval(toolName) {
 		return true
 	}
-	return toolName == "subagent_spawn" && isWorktreeSpawnArguments(rawArguments)
+	if toolName == "subagent_spawn" || toolName == "subagent_send" {
+		return SubagentToolMutates(subagents, toolName, rawArguments)
+	}
+	return false
 }
 
 // GetRun returns a snapshot of a run.

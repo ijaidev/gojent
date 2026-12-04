@@ -764,21 +764,31 @@ func TestConcurrentRejectAlwaysBlocksInFlightAllowOnce(t *testing.T) {
 			}
 		}
 
-		perm1 := nextPerm()
-		perm2 := nextPerm()
+		permsByCallID := make(map[string]map[string]any, 2)
+		for len(permsByCallID) < 2 {
+			msg := nextPerm()
+			tc := permissionToolCall(t, msg)
+			callID, _ := tc["toolCallId"].(string)
+			permsByCallID[callID] = msg
+		}
+		perm1 := permsByCallID["c1_"+inFlightOption]
+		perm2 := permsByCallID["c2_"+inFlightOption]
+		if perm1 == nil || perm2 == nil {
+			t.Fatalf("missing expected permission requests: %v", permsByCallID)
+		}
 
 		// Record RejectAlways on perm2 first and wait for it to complete.
 		h.respondPermission(perm2, permissionRejectAlways)
 		dec2 := <-res2Ch
-		if dec2.Allow {
-			t.Fatalf("RejectAlways call unexpectedly allowed: %+v", dec2)
+		if dec2.Allow || dec2.Note != "rejected for this session" {
+			t.Fatalf("RejectAlways call unexpected decision: %+v", dec2)
 		}
 
 		// Now resolve the in-flight perm1 with AllowOnce / AllowAlways; must be blocked.
 		h.respondPermission(perm1, inFlightOption)
 		dec1 := <-res1Ch
-		if dec1.Allow {
-			t.Fatalf("in-flight %s unexpectedly allowed after concurrent RejectAlways: %+v", inFlightOption, dec1)
+		if dec1.Allow || dec1.Note != "rejected for this session" {
+			t.Fatalf("in-flight %s unexpected decision after concurrent RejectAlways: %+v", inFlightOption, dec1)
 		}
 	}
 

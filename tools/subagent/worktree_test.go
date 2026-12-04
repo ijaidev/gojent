@@ -7,6 +7,7 @@ import (
 	"os"
 	osExec "os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -489,5 +490,159 @@ func TestWorktreeSubdirectoryScoping(t *testing.T) {
 	}
 	if gitBranchExists(t, repoDir, snap.Branch) {
 		t.Fatalf("expected branch %q deleted", snap.Branch)
+	}
+}
+
+func TestWorktreePrepare_RejectsSymlinkSubdirEscape(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	repoDir := initTestGitRepo(t)
+	outsideDir := t.TempDir()
+	subPath := filepath.Join(repoDir, "sub")
+	if err := os.Symlink(outsideDir, subPath); err != nil {
+		t.Fatalf("symlink sub: %v", err)
+	}
+	runGit(t, repoDir, "add", "sub")
+	runGit(t, repoDir, "commit", "-m", "commit symlink sub")
+
+	// Replace the symlink in the working tree (unstaged) with a real directory
+	// so RepoDir resolves inside repoDir, while HEAD checks out a symlink
+	// pointing outside the worktree.
+	if err := os.Remove(subPath); err != nil {
+		t.Fatalf("remove symlink: %v", err)
+	}
+	if err := os.MkdirAll(subPath, 0o755); err != nil {
+		t.Fatalf("mkdir sub: %v", err)
+	}
+
+	wtRoot := filepath.Join(t.TempDir(), "wt")
+	wsProvider, err := subagent.NewGitWorktreeProvider(subagent.GitWorktreeConfig{
+		RepoDir:      subPath,
+		WorktreeRoot: wtRoot,
+	})
+	if err != nil {
+		t.Fatalf("NewGitWorktreeProvider: %v", err)
+	}
+
+	_, err = wsProvider.Prepare(ctx, subagent.WorkspaceRequest{
+		SubagentID: "sub_escape",
+		Profile:    "worker",
+		Mode:       subagent.WorkspaceWorktree,
+	})
+	if !errors.Is(err, subagent.ErrInvalidInput) {
+		t.Fatalf("Prepare err = %v, want wrapping ErrInvalidInput", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(wtRoot, "sub_escape")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected escaped worktree rolled back, stat err=%v", statErr)
+	}
+	if gitBranchExists(t, repoDir, "gojent-subagent/sub_escape") {
+		t.Fatal("expected escaped worktree branch rolled back")
+	}
+}
+
+func TestWorktreeCleanup_PropagatesBranchLookupError(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	repoDir := initTestGitRepo(t)
+	wtRoot := filepath.Join(t.TempDir(), "wt")
+	wsProvider, err := subagent.NewGitWorktreeProvider(subagent.GitWorktreeConfig{
+		RepoDir:      repoDir,
+		WorktreeRoot: wtRoot,
+	})
+	if err != nil {
+		t.Fatalf("NewGitWorktreeProvider: %v", err)
+	}
+
+	handle, err := wsProvider.Prepare(ctx, subagent.WorkspaceRequest{
+		SubagentID: "sub_branch_err",
+		Profile:    "worker",
+		Mode:       subagent.WorkspaceWorktree,
+	})
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+
+	// Simulate an already-removed worktree directory and canceled context so
+	// branchExists fails rather than returning false (missing).
+	if err := os.RemoveAll(handle.WorktreeRoot); err != nil {
+		t.Fatalf("RemoveAll worktree: %v", err)
+	}
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if err := wsProvider.Cleanup(canceledCtx, handle); err == nil {
+		t.Fatal("expected Cleanup to propagate branch lookup error on canceled context")
+	}
+
+	// Retry with valid context succeeds and deletes the branch.
+	if err := wsProvider.Cleanup(ctx, handle); err != nil {
+		t.Fatalf("Cleanup retry: %v", err)
+	}
+	if gitBranchExists(t, repoDir, handle.Branch) {
+		t.Fatalf("expected branch %q deleted after retry", handle.Branch)
+	}
+}
+
+func TestWorktreeInspect_NulDelimitedPathsWithSpacesNewlinesRenames(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	repoDir := initTestGitRepo(t)
+	oldFile := "old name.txt"
+	if err := os.WriteFile(filepath.Join(repoDir, oldFile), []byte("line1\nline2\nline3\n"), 0o644); err != nil {
+		t.Fatalf("write oldFile: %v", err)
+	}
+	runGit(t, repoDir, "add", oldFile)
+	runGit(t, repoDir, "commit", "-m", "add spaced file")
+
+	wtRoot := filepath.Join(t.TempDir(), "wt")
+	wsProvider, err := subagent.NewGitWorktreeProvider(subagent.GitWorktreeConfig{
+		RepoDir:      repoDir,
+		WorktreeRoot: wtRoot,
+	})
+	if err != nil {
+		t.Fatalf("NewGitWorktreeProvider: %v", err)
+	}
+
+	handle, err := wsProvider.Prepare(ctx, subagent.WorkspaceRequest{
+		SubagentID: "sub_nul",
+		Profile:    "worker",
+		Mode:       subagent.WorkspaceWorktree,
+	})
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	defer func() { _ = wsProvider.Cleanup(context.Background(), handle) }()
+
+	committedSpace := "committed space file.txt"
+	if err := os.WriteFile(filepath.Join(handle.WorktreeRoot, committedSpace), []byte("ok\n"), 0o644); err != nil {
+		t.Fatalf("write committedSpace: %v", err)
+	}
+	runGit(t, handle.WorktreeRoot, "add", committedSpace)
+	runGit(t, handle.WorktreeRoot, "commit", "-m", "commit spaced file")
+
+	// Stage a rename with a newline and space, and create an untracked file with spaces.
+	renamedNew := "renamed\nwith space.txt"
+	runGit(t, handle.WorktreeRoot, "mv", oldFile, renamedNew)
+	dirtySpace := "untracked space.txt"
+	if err := os.WriteFile(filepath.Join(handle.WorktreeRoot, dirtySpace), []byte("dirty\n"), 0o644); err != nil {
+		t.Fatalf("write dirtySpace: %v", err)
+	}
+
+	summary, err := wsProvider.Inspect(ctx, handle)
+	if err != nil {
+		t.Fatalf("Inspect: %v", err)
+	}
+	if !summary.Dirty || summary.CommitsAhead != 1 {
+		t.Fatalf("unexpected summary flags: %+v", summary)
+	}
+	for _, want := range []string{committedSpace, renamedNew, dirtySpace} {
+		if !slices.Contains(summary.ChangedFiles, want) {
+			t.Fatalf("ChangedFiles = %#v, missing %q", summary.ChangedFiles, want)
+		}
+	}
+	if slices.Contains(summary.ChangedFiles, oldFile) {
+		t.Fatalf("ChangedFiles = %#v, unexpectedly included old rename source %q", summary.ChangedFiles, oldFile)
 	}
 }

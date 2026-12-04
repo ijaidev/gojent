@@ -207,6 +207,7 @@ type queuedTurn struct {
 	prompt            string
 	disableForwarding bool
 	done              chan struct{}
+	runDone           *runCompletion
 	canceled          bool
 	snapshot          Snapshot
 	err               error
@@ -244,23 +245,27 @@ type managedSubagent struct {
 	output   string
 	errMsg   string
 
-	workspace        WorkspaceHandle
-	workspaceActive  bool
-	workspaceCleaned bool
-	workspaceDirty   bool
-	workspaceCommits int
-	workspaceSummary string
+	workspace         WorkspaceHandle
+	workspaceActive   bool
+	workspaceCleaning bool
+	workspaceCleaned  bool
+	workspaceDirty    bool
+	workspaceCommits  int
+	workspaceSummary  string
 
 	active          bool
 	exiting         bool
 	waking          bool
+	wakeCanceled    bool
 	wakeDone        chan struct{}
+	wakeCancel      context.CancelCauseFunc
 	cancelRequested bool
 	lifeCtx         context.Context
 	lifeCancel      context.CancelCauseFunc
 	runCancelMu     sync.Mutex
 	runCancel       context.CancelCauseFunc
 	runDone         *runCompletion
+	activeTurn      *queuedTurn
 
 	children []string
 	queue    []*queuedTurn
@@ -427,6 +432,12 @@ func (m *Manager) Spawn(ctx context.Context, input SpawnInput) (Snapshot, error)
 	if wsMode == "" {
 		wsMode = WorkspaceInherit
 	}
+	if hasParentSubagent && wsMode == WorkspaceInherit {
+		if wsErr := m.checkAncestorWorktreeStateLocked(parentCtxInfo.subagentID, ""); wsErr != nil {
+			m.mu.Unlock()
+			return Snapshot{}, wsErr
+		}
+	}
 	if profile.isDynamic && wsMode == WorkspaceWorktree && (m.cfg.Dynamic == nil || !m.cfg.Dynamic.AllowWorktree) {
 		m.mu.Unlock()
 		return Snapshot{}, fmt.Errorf("%w: worktree workspace is not permitted for dynamic profile %q", ErrCapabilityDenied, profile.Name)
@@ -523,18 +534,24 @@ func (m *Manager) Spawn(ctx context.Context, input SpawnInput) (Snapshot, error)
 		childSession.ID = subagentID
 	}
 
-	cleanupPreparedSession := func() {
+	cleanupPreparedSession := func() error {
 		if createdSession && m.cfg.SessionCleanup != nil {
 			cleanupCtx, cancel := context.WithTimeout(context.Background(), defaultCleanupTimeout)
 			defer cancel()
-			_ = m.cfg.SessionCleanup(cleanupCtx, childSession)
+			if rollbackErr := m.cfg.SessionCleanup(cleanupCtx, childSession); rollbackErr != nil {
+				return fmt.Errorf("subagent: rollback session %q: %w", childSession.ID, rollbackErr)
+			}
 		}
+		return nil
 	}
 
 	childTools, err := m.resolveChildTools(ctx, subagentID, parentSessionID, profile, wsHandle)
 	if err != nil {
-		cleanupPreparedSession()
+		rollbackErr := cleanupPreparedSession()
 		cleanupPreparedWorkspace()
+		if rollbackErr != nil {
+			return Snapshot{}, errors.Join(err, rollbackErr)
+		}
 		return Snapshot{}, err
 	}
 
@@ -542,10 +559,12 @@ func (m *Manager) Spawn(ctx context.Context, input SpawnInput) (Snapshot, error)
 	baseCtx := context.WithoutCancel(ctx)
 	lifeCtx, lifeCancel := m.newLifetimeContext(baseCtx)
 
+	runDone := &runCompletion{done: make(chan struct{})}
 	turn := &queuedTurn{
 		prompt:            input.Prompt,
 		disableForwarding: input.Background,
 		done:              make(chan struct{}),
+		runDone:           runDone,
 	}
 	s := &managedSubagent{
 		id:               subagentID,
@@ -571,7 +590,8 @@ func (m *Manager) Spawn(ctx context.Context, input SpawnInput) (Snapshot, error)
 		active:           true,
 		lifeCtx:          lifeCtx,
 		lifeCancel:       lifeCancel,
-		runDone:          &runCompletion{done: make(chan struct{})},
+		runDone:          runDone,
+		activeTurn:       turn,
 	}
 
 	m.mu.Lock()
@@ -582,17 +602,36 @@ func (m *Manager) Spawn(ctx context.Context, input SpawnInput) (Snapshot, error)
 	if m.closed {
 		m.mu.Unlock()
 		lifeCancel(ErrClosed)
-		cleanupPreparedSession()
+		rollbackErr := cleanupPreparedSession()
 		cleanupPreparedWorkspace()
+		if rollbackErr != nil {
+			return Snapshot{}, errors.Join(ErrClosed, rollbackErr)
+		}
 		return Snapshot{}, ErrClosed
 	}
 	if hasParentSubagent {
 		if parent := m.subagents[parentCtxInfo.subagentID]; parent != nil && parent.cancelRequested {
 			m.mu.Unlock()
 			lifeCancel(ErrSubagentCanceled)
-			cleanupPreparedSession()
+			rollbackErr := cleanupPreparedSession()
 			cleanupPreparedWorkspace()
+			if rollbackErr != nil {
+				return Snapshot{}, errors.Join(ErrSubagentCanceled, rollbackErr)
+			}
 			return Snapshot{}, ErrSubagentCanceled
+		}
+		if wsMode == WorkspaceInherit {
+			childDir := workspacePathForHandle(wsHandle)
+			if wsErr := m.checkAncestorWorktreeStateLocked(parentCtxInfo.subagentID, childDir); wsErr != nil {
+				m.mu.Unlock()
+				lifeCancel(wsErr)
+				rollbackErr := cleanupPreparedSession()
+				cleanupPreparedWorkspace()
+				if rollbackErr != nil {
+					return Snapshot{}, errors.Join(wsErr, rollbackErr)
+				}
+				return Snapshot{}, wsErr
+			}
 		}
 	}
 
@@ -651,9 +690,19 @@ func (m *Manager) Send(ctx context.Context, input SendInput) (Snapshot, error) {
 			m.mu.Unlock()
 			return Snapshot{}, fmt.Errorf("%w: %s", ErrSubagentNotFound, id)
 		}
+		if s.workspaceCleaning {
+			m.mu.Unlock()
+			return Snapshot{}, ErrWorkspaceActive
+		}
 		if s.workspaceCleaned {
 			m.mu.Unlock()
 			return Snapshot{}, fmt.Errorf("%w: workspace for %s has been cleaned up", ErrInvalidInput, id)
+		}
+		if s.workspace.Mode == WorkspaceInherit {
+			if wsErr := m.checkInheritedWorkspaceLocked(s); wsErr != nil {
+				m.mu.Unlock()
+				return Snapshot{}, wsErr
+			}
 		}
 		if s.exiting {
 			var doneCh chan struct{}
@@ -694,6 +743,7 @@ func (m *Manager) Send(ctx context.Context, input SendInput) (Snapshot, error) {
 				prompt:            input.Prompt,
 				disableForwarding: input.Background,
 				done:              make(chan struct{}),
+				runDone:           s.runDone,
 			}
 			s.queue = append(s.queue, qt)
 			s.updatedAt = time.Now()
@@ -714,72 +764,93 @@ func (m *Manager) Send(ctx context.Context, input SendInput) (Snapshot, error) {
 		}
 		needReprepare := s.workspace.Mode == WorkspaceWorktree && !s.workspaceActive
 		wakeCh := make(chan struct{})
+		wakeCtx, wakeCancel := context.WithCancelCause(ctx)
 		s.waking = true
+		s.wakeCanceled = false
 		s.wakeDone = wakeCh
+		s.wakeCancel = wakeCancel
 		m.reservedActive++
 		m.mu.Unlock()
 
-		rollbackWake := func() {
+		rollbackWake := func(origErr error) error {
 			m.mu.Lock()
 			m.reservedActive--
 			s.waking = false
+			wasWakeCanceled := s.wakeCanceled
+			s.wakeCanceled = false
+			s.wakeCancel = nil
 			if s.wakeDone == wakeCh {
 				s.wakeDone = nil
 			}
+			closed := m.closed
 			m.mu.Unlock()
+			wakeCancel(nil)
 			close(wakeCh)
+			if closed {
+				return ErrClosed
+			}
+			if wasWakeCanceled {
+				return ErrSubagentCanceled
+			}
+			return origErr
 		}
 
 		var wsHandle WorkspaceHandle
 		var wsErr error
 		if needReprepare {
 			if m.cfg.Workspace == nil {
-				rollbackWake()
-				return Snapshot{}, ErrWorktreeUnsupported
+				return Snapshot{}, rollbackWake(ErrWorktreeUnsupported)
 			}
-			wsHandle, wsErr = m.cfg.Workspace.Prepare(ctx, WorkspaceRequest{
+			wsHandle, wsErr = m.cfg.Workspace.Prepare(wakeCtx, WorkspaceRequest{
 				SubagentID: s.id,
 				Profile:    s.profile.Name,
 				Mode:       WorkspaceWorktree,
 			})
 			if wsErr != nil {
-				rollbackWake()
-				return Snapshot{}, wsErr
+				return Snapshot{}, rollbackWake(wsErr)
 			}
 		}
 
 		var rebuiltTools []tool.Tool
 		if needReprepare {
 			var toolErr error
-			rebuiltTools, toolErr = m.resolveChildTools(ctx, s.id, s.parentSessionID, s.profile, wsHandle)
+			rebuiltTools, toolErr = m.resolveChildTools(wakeCtx, s.id, s.parentSessionID, s.profile, wsHandle)
 			if toolErr != nil {
 				cleanupCtx, cancel := context.WithTimeout(context.Background(), defaultCleanupTimeout)
 				_ = m.cfg.Workspace.Cleanup(cleanupCtx, wsHandle)
 				cancel()
-				rollbackWake()
-				return Snapshot{}, toolErr
+				return Snapshot{}, rollbackWake(toolErr)
 			}
 		}
 
 		m.mu.Lock()
 		m.reservedActive--
 		s.waking = false
+		wasWakeCanceled := s.wakeCanceled
+		s.wakeCanceled = false
+		s.wakeCancel = nil
 		if s.wakeDone == wakeCh {
 			s.wakeDone = nil
 		}
-		if m.closed {
+		if m.closed || wasWakeCanceled {
+			closed := m.closed
 			m.mu.Unlock()
+			wakeCancel(nil)
 			close(wakeCh)
 			if needReprepare {
 				cleanupCtx, cancel := context.WithTimeout(context.Background(), defaultCleanupTimeout)
 				_ = m.cfg.Workspace.Cleanup(cleanupCtx, wsHandle)
 				cancel()
 			}
-			return Snapshot{}, ErrClosed
+			if closed {
+				return Snapshot{}, ErrClosed
+			}
+			return Snapshot{}, ErrSubagentCanceled
 		}
 		// Another caller or cleanup may have modified s while we were unlocked.
-		if s.active || s.exiting || s.workspaceCleaned {
+		if s.active || s.exiting || s.workspaceCleaning || s.workspaceCleaned {
 			m.mu.Unlock()
+			wakeCancel(nil)
 			close(wakeCh)
 			if needReprepare {
 				cleanupCtx, cancel := context.WithTimeout(context.Background(), defaultCleanupTimeout)
@@ -787,6 +858,14 @@ func (m *Manager) Send(ctx context.Context, input SendInput) (Snapshot, error) {
 				cancel()
 			}
 			continue
+		}
+		if s.workspace.Mode == WorkspaceInherit {
+			if wsErr := m.checkInheritedWorkspaceLocked(s); wsErr != nil {
+				m.mu.Unlock()
+				wakeCancel(nil)
+				close(wakeCh)
+				return Snapshot{}, wsErr
+			}
 		}
 
 		if needReprepare {
@@ -800,16 +879,19 @@ func (m *Manager) Send(ctx context.Context, input SendInput) (Snapshot, error) {
 
 		baseCtx := context.WithoutCancel(ctx)
 		lifeCtx, lifeCancel := m.newLifetimeContext(baseCtx)
+		runDone := &runCompletion{done: make(chan struct{})}
 		turn := &queuedTurn{
 			prompt:            input.Prompt,
 			disableForwarding: input.Background,
 			done:              make(chan struct{}),
+			runDone:           runDone,
 		}
 
 		s.baseCtx = baseCtx
 		s.lifeCtx = lifeCtx
 		s.lifeCancel = lifeCancel
-		s.runDone = &runCompletion{done: make(chan struct{})}
+		s.runDone = runDone
+		s.activeTurn = turn
 		s.status = StatusRunning
 		s.promoted = false
 		s.cancelRequested = false
@@ -821,6 +903,7 @@ func (m *Manager) Send(ctx context.Context, input SendInput) (Snapshot, error) {
 		snap := s.snapshotLocked()
 		m.wg.Add(1)
 		m.mu.Unlock()
+		wakeCancel(nil)
 		close(wakeCh)
 
 		s.emitEvent(Event{
@@ -892,13 +975,15 @@ func (m *Manager) Wait(ctx context.Context, input WaitInput) (WaitResult, error)
 		if s.runDone != nil {
 			ch = s.runDone.done
 		}
+		running := s.status == StatusRunning
 		targets[i] = waitTarget{
 			id:          id,
+			running:     running,
 			runDone:     s.runDone,
 			initialSnap: s.snapshotLocked(),
 		}
 		doneChans[i] = ch
-		if s.status != StatusRunning {
+		if !running {
 			anyDone = true
 		} else {
 			allDone = false
@@ -994,6 +1079,52 @@ func (m *Manager) List() []Snapshot {
 	return snapshots
 }
 
+// EffectiveWorkspace resolves the workspace mode that Spawn would use for
+// profileName with an optional requested override. It returns ("", false) when
+// profileName is unknown or requested is not a valid WorkspaceMode.
+func (m *Manager) EffectiveWorkspace(profileName string, requested WorkspaceMode) (WorkspaceMode, bool) {
+	if m == nil || !requested.valid() {
+		return "", false
+	}
+	name := strings.TrimSpace(profileName)
+	if name == "" {
+		return "", false
+	}
+	m.mu.Lock()
+	profile, ok := m.lookupProfileLocked(name)
+	m.mu.Unlock()
+	if !ok {
+		return "", false
+	}
+	if requested != "" {
+		return requested, true
+	}
+	if profile.Workspace == "" {
+		return WorkspaceInherit, true
+	}
+	return profile.Workspace, true
+}
+
+// SendRequiresWorktreePrepare reports whether sending to id may provision or
+// mutate an isolated worktree workspace. Unknown IDs return false because Send
+// rejects them without touching workspaces.
+func (m *Manager) SendRequiresWorktreePrepare(id string) bool {
+	if m == nil {
+		return false
+	}
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := m.subagents[trimmed]
+	if s == nil {
+		return false
+	}
+	return s.workspace.Mode == WorkspaceWorktree && (!s.workspaceActive || s.workspaceCleaned || s.exiting)
+}
+
 // Cancel cancels the target subagent and recursively cancels all of its
 // descendant subagents, clearing any queued follow-ups.
 func (m *Manager) Cancel(id string) (Snapshot, error) {
@@ -1002,6 +1133,10 @@ func (m *Manager) Cancel(id string) (Snapshot, error) {
 }
 
 func (m *Manager) cancelTree(id string) (Snapshot, []string, error) {
+	return m.cancelTreeForTurn(id, nil)
+}
+
+func (m *Manager) cancelTreeForTurn(id string, expectedTurn *queuedTurn) (Snapshot, []string, error) {
 	trimmed := strings.TrimSpace(id)
 	if trimmed == "" {
 		return Snapshot{}, nil, fmt.Errorf("%w: subagent_id is required", ErrInvalidInput)
@@ -1012,6 +1147,30 @@ func (m *Manager) cancelTree(id string) (Snapshot, []string, error) {
 	if root == nil {
 		m.mu.Unlock()
 		return Snapshot{}, nil, fmt.Errorf("%w: %s", ErrSubagentNotFound, trimmed)
+	}
+	if expectedTurn != nil {
+		if isChannelClosed(expectedTurn.done) {
+			snap := root.snapshotLocked()
+			m.mu.Unlock()
+			return snap, nil, nil
+		}
+		for i, queued := range root.queue {
+			if queued != expectedTurn {
+				continue
+			}
+			root.queue = append(root.queue[:i], root.queue[i+1:]...)
+			expectedTurn.canceled = true
+			expectedTurn.snapshot = root.snapshotLocked()
+			expectedTurn.err = context.Canceled
+			m.mu.Unlock()
+			close(expectedTurn.done)
+			return expectedTurn.snapshot, nil, nil
+		}
+		if root.activeTurn != expectedTurn || (expectedTurn.runDone != nil && root.runDone != expectedTurn.runDone) {
+			snap := root.snapshotLocked()
+			m.mu.Unlock()
+			return snap, nil, nil
+		}
 	}
 
 	visited := map[string]bool{trimmed: true}
@@ -1055,9 +1214,21 @@ func (m *Manager) cancelTree(id string) (Snapshot, []string, error) {
 			}
 			t.queue = nil
 		}
-		if t.active || t.exiting {
+		if t.active || t.exiting || t.waking {
 			t.cancelRequested = true
 			canceledIDs = append(canceledIDs, t.id)
+			if t.waking {
+				t.wakeCanceled = true
+				t.status = StatusCanceled
+				t.errMsg = ErrSubagentCanceled.Error()
+				t.updatedAt = time.Now()
+				if t.wakeCancel != nil {
+					cancelFns = append(cancelFns, t.wakeCancel)
+				}
+				if t.wakeDone != nil {
+					waitDone = append(waitDone, t.wakeDone)
+				}
+			}
 			if rc := t.getRunCancel(); rc != nil {
 				cancelFns = append(cancelFns, rc)
 			}
@@ -1116,7 +1287,7 @@ func (m *Manager) CleanupWorkspace(ctx context.Context, id string) (Snapshot, er
 		m.mu.Unlock()
 		return Snapshot{}, fmt.Errorf("%w: %s", ErrSubagentNotFound, trimmed)
 	}
-	if s.active || s.exiting || s.waking {
+	if s.active || s.exiting || s.waking || s.workspaceCleaning {
 		m.mu.Unlock()
 		return Snapshot{}, ErrWorkspaceActive
 	}
@@ -1125,8 +1296,13 @@ func (m *Manager) CleanupWorkspace(ctx context.Context, id string) (Snapshot, er
 		m.mu.Unlock()
 		return snap, nil
 	}
+	if s.workspace.Isolated && m.hasActiveDescendantInWorktreeLocked(s, s.workspace) {
+		m.mu.Unlock()
+		return Snapshot{}, ErrWorkspaceActive
+	}
 	handle := s.workspace
 	s.exiting = true
+	s.workspaceCleaning = true
 	m.mu.Unlock()
 
 	var cleanupErr error
@@ -1136,6 +1312,7 @@ func (m *Manager) CleanupWorkspace(ctx context.Context, id string) (Snapshot, er
 
 	m.mu.Lock()
 	s.exiting = false
+	s.workspaceCleaning = false
 	if cleanupErr != nil {
 		m.mu.Unlock()
 		return Snapshot{}, cleanupErr
@@ -1165,6 +1342,7 @@ func (m *Manager) Close(ctx context.Context) error {
 	m.closed = true
 	var cancelFns []context.CancelCauseFunc
 	var clearedTurns []*queuedTurn
+	var wakeDone []chan struct{}
 	for _, s := range m.subagents {
 		if len(s.queue) > 0 {
 			snap := s.snapshotLocked()
@@ -1176,8 +1354,20 @@ func (m *Manager) Close(ctx context.Context) error {
 			clearedTurns = append(clearedTurns, s.queue...)
 			s.queue = nil
 		}
-		if s.active || s.exiting {
+		if s.active || s.exiting || s.waking {
 			s.cancelRequested = true
+			if s.waking {
+				s.wakeCanceled = true
+				s.status = StatusCanceled
+				s.errMsg = ErrClosed.Error()
+				s.updatedAt = time.Now()
+				if s.wakeCancel != nil {
+					cancelFns = append(cancelFns, s.wakeCancel)
+				}
+				if s.wakeDone != nil {
+					wakeDone = append(wakeDone, s.wakeDone)
+				}
+			}
 			if rc := s.getRunCancel(); rc != nil {
 				cancelFns = append(cancelFns, rc)
 			}
@@ -1198,6 +1388,11 @@ func (m *Manager) Close(ctx context.Context) error {
 	done := make(chan struct{})
 	go func() {
 		m.wg.Wait()
+		for _, ch := range wakeDone {
+			if ch != nil {
+				<-ch
+			}
+		}
 		close(done)
 	}()
 
@@ -1277,6 +1472,7 @@ func (m *Manager) runLoop(s *managedSubagent, prompt string, curTurn *queuedTurn
 		if turnSucceeded && !m.closed && len(s.queue) > 0 {
 			nextQT := s.queue[0]
 			s.queue = s.queue[1:]
+			s.activeTurn = nextQT
 			turnSnap := s.snapshotLocked()
 			if activeTurn != nil {
 				activeTurn.snapshot = turnSnap
@@ -1332,6 +1528,9 @@ func (m *Manager) runLoop(s *managedSubagent, prompt string, curTurn *queuedTurn
 			if inspectErr == nil && !summary.Dirty && summary.CommitsAhead == 0 {
 				m.mu.Lock()
 				sharedByDescendant := m.hasActiveDescendantInWorktreeLocked(s, wsHandle)
+				if !sharedByDescendant {
+					s.workspaceCleaning = true
+				}
 				m.mu.Unlock()
 
 				if sharedByDescendant {
@@ -1347,6 +1546,9 @@ func (m *Manager) runLoop(s *managedSubagent, prompt string, curTurn *queuedTurn
 					cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), defaultCleanupTimeout)
 					cleanupErr := m.cfg.Workspace.Cleanup(cleanupCtx, wsHandle)
 					cancelCleanup()
+					m.mu.Lock()
+					s.workspaceCleaning = false
+					m.mu.Unlock()
 					if cleanupErr == nil {
 						wsHandle.Retained = false
 						wsActive = false
@@ -1413,6 +1615,7 @@ func (m *Manager) runLoop(s *managedSubagent, prompt string, curTurn *queuedTurn
 		m.mu.Lock()
 		s.active = false
 		s.exiting = false
+		s.activeTurn = nil
 		finalSnap = s.snapshotLocked()
 		runDone := s.runDone
 		if runDone != nil {
@@ -1597,23 +1800,7 @@ func (m *Manager) waitTurnOrPromote(ctx context.Context, s *managedSubagent, qt 
 }
 
 func (m *Manager) handleForegroundCancel(s *managedSubagent, qt *queuedTurn) {
-	if qt != nil {
-		m.mu.Lock()
-		for i, queued := range s.queue {
-			if queued != qt {
-				continue
-			}
-			s.queue = append(s.queue[:i], s.queue[i+1:]...)
-			qt.canceled = true
-			qt.snapshot = s.snapshotLocked()
-			qt.err = context.Canceled
-			m.mu.Unlock()
-			close(qt.done)
-			return
-		}
-		m.mu.Unlock()
-	}
-	_, _ = m.Cancel(s.id)
+	_, _, _ = m.cancelTreeForTurn(s.id, qt)
 }
 
 func (m *Manager) promote(s *managedSubagent) Snapshot {
@@ -1820,7 +2007,7 @@ func (m *Manager) runningCountLocked() int {
 func (m *Manager) pruneFinishedLocked() {
 	finished := make([]*managedSubagent, 0, len(m.subagents))
 	for _, s := range m.subagents {
-		if !s.active && !s.exiting && !s.waking && (!s.workspaceActive || !s.workspace.Retained) {
+		if !s.active && !s.exiting && !s.waking && !s.workspaceCleaning && (!s.workspaceActive || !s.workspace.Retained) {
 			finished = append(finished, s)
 		}
 	}
@@ -1860,6 +2047,57 @@ func (m *Manager) pruneFinishedLocked() {
 	}
 }
 
+func workspacePathForHandle(ws WorkspaceHandle) string {
+	if ws.ResolvedPath != "" {
+		return ws.ResolvedPath
+	}
+	return ws.Path
+}
+
+func (m *Manager) checkInheritedWorkspaceLocked(s *managedSubagent) error {
+	childDir := workspacePathForHandle(s.workspace)
+	startID := s.parentSubagentID
+	if startID == "" {
+		startID = s.lineageParentID
+	}
+	if err := m.checkAncestorWorktreeStateLocked(startID, childDir); err != nil {
+		return err
+	}
+	if s.lineageParentID != "" && s.lineageParentID != startID {
+		return m.checkAncestorWorktreeStateLocked(s.lineageParentID, childDir)
+	}
+	return nil
+}
+
+func (m *Manager) checkAncestorWorktreeStateLocked(startID, childDir string) error {
+	visited := make(map[string]bool)
+	curID := startID
+	for curID != "" && !visited[curID] {
+		visited[curID] = true
+		owner := m.subagents[curID]
+		if owner == nil {
+			break
+		}
+		if owner.workspace.Mode == WorkspaceWorktree {
+			wtDir := worktreeDir(owner.workspace)
+			if childDir == "" || wtDir == "" || pathWithinDir(wtDir, childDir) {
+				if owner.workspaceCleaning {
+					return ErrWorkspaceActive
+				}
+				if owner.workspaceCleaned || (!owner.workspaceActive && !owner.active && !owner.exiting && !owner.waking) {
+					return fmt.Errorf("%w: parent workspace %s has been cleaned up", ErrInvalidInput, owner.id)
+				}
+			}
+		}
+		nextID := owner.parentSubagentID
+		if nextID == "" {
+			nextID = owner.lineageParentID
+		}
+		curID = nextID
+	}
+	return nil
+}
+
 func (m *Manager) hasActiveDescendantInWorktreeLocked(root *managedSubagent, wsHandle WorkspaceHandle) bool {
 	wtDir := worktreeDir(wsHandle)
 	if wtDir == "" {
@@ -1891,10 +2129,7 @@ func (m *Manager) hasActiveDescendantInWorktreeLocked(root *managedSubagent, wsH
 		if !cur.active && !cur.exiting && !cur.waking {
 			continue
 		}
-		descDir := cur.workspace.ResolvedPath
-		if descDir == "" {
-			descDir = cur.workspace.Path
-		}
+		descDir := workspacePathForHandle(cur.workspace)
 		if descDir != "" && pathWithinDir(wtDir, descDir) {
 			return true
 		}
@@ -1914,6 +2149,7 @@ func pathWithinDir(baseDir, targetPath string) bool {
 
 type waitTarget struct {
 	id          string
+	running     bool
 	runDone     *runCompletion
 	initialSnap Snapshot
 }
@@ -1926,10 +2162,10 @@ func (m *Manager) buildWaitResult(targets []waitTarget, mode string, timedOut bo
 		target := &targets[i]
 		var snap Snapshot
 		switch {
+		case !target.running:
+			snap = target.initialSnap
 		case target.runDone != nil && isChannelClosed(target.runDone.done):
 			snap = target.runDone.snapshot
-		case target.initialSnap.Status != StatusRunning:
-			snap = target.initialSnap
 		default:
 			if s := m.subagents[target.id]; s != nil {
 				snap = s.snapshotLocked()

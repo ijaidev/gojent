@@ -57,6 +57,8 @@ type Service struct {
 	closedFlag     atomic.Bool
 	runs           map[string]*run
 	activeByThread map[string]string
+	deleting       map[string]bool
+	updating       map[string]bool
 	wg             sync.WaitGroup
 	closeOnce      sync.Once
 	closeErr       error
@@ -176,6 +178,8 @@ func New(cfg Config) (*Service, error) {
 		cancel:             cancel,
 		runs:               make(map[string]*run),
 		activeByThread:     make(map[string]string),
+		deleting:           make(map[string]bool),
+		updating:           make(map[string]bool),
 		workspaces: map[workspaceKey]*workspaceTools{
 			{cwd: workspace}: {tools: tools, execTools: execTools},
 		},
@@ -363,31 +367,77 @@ func (s *Service) GetThread(ctx context.Context, id string) (*ThreadDetail, erro
 // UpdateThread applies a partial update to a thread.
 func (s *Service) UpdateThread(ctx context.Context, id string, input UpdateThreadInput) (*Thread, error) {
 	s.mu.Lock()
-	thread, staleSubagents, err := s.updateThreadLocked(ctx, id, input)
+	thread, workspaceChanged, err := s.prepareThreadUpdateLocked(ctx, id, input)
+	if err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	var staleSubagents *SessionSubagents
+	if workspaceChanged {
+		staleSubagents = s.detachThreadSubagents(id)
+	}
+	if staleSubagents == nil {
+		err = s.store.UpdateThread(ctx, thread)
+		s.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		return thread, nil
+	}
+	s.updating[id] = true
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		delete(s.updating, id)
+		s.mu.Unlock()
+	}()
+
+	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.closeTimeout())
+	closeErr := staleSubagents.Close(closeCtx)
+	cancel()
+
+	s.mu.Lock()
+	if closeErr != nil {
+		if !s.closed {
+			s.reattachThreadSubagents(id, staleSubagents)
+		}
+		delete(s.updating, id)
+		s.mu.Unlock()
+		return nil, fmt.Errorf("app: close thread subagents: %w", closeErr)
+	}
+	if s.closed {
+		delete(s.updating, id)
+		s.mu.Unlock()
+		return nil, ErrClosed
+	}
+	s.clearFinishedActiveLocked(id)
+	if s.activeByThread[id] != "" || s.deleting[id] {
+		delete(s.updating, id)
+		s.mu.Unlock()
+		return nil, ErrThreadBusy
+	}
+	err = s.store.UpdateThread(ctx, thread)
+	delete(s.updating, id)
 	s.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	if staleSubagents != nil {
-		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.closeTimeout())
-		_ = staleSubagents.Close(closeCtx)
-		cancel()
-	}
 	return thread, nil
 }
 
-func (s *Service) updateThreadLocked(ctx context.Context, id string, input UpdateThreadInput) (*Thread, *SessionSubagents, error) {
+func (s *Service) prepareThreadUpdateLocked(ctx context.Context, id string, input UpdateThreadInput) (*Thread, bool, error) {
 	if s.closed {
-		return nil, nil, ErrClosed
+		return nil, false, ErrClosed
 	}
 	s.clearFinishedActiveLocked(id)
-	if s.activeByThread[id] != "" {
-		return nil, nil, ErrThreadBusy
+	if s.activeByThread[id] != "" || s.deleting[id] || s.updating[id] {
+		return nil, false, ErrThreadBusy
 	}
 
 	thread, err := s.store.GetThread(ctx, id)
 	if err != nil {
-		return nil, nil, err
+		return nil, false, err
 	}
 	s.normalizeThread(thread)
 	prevCwd := thread.Cwd
@@ -396,7 +446,7 @@ func (s *Service) updateThreadLocked(ctx context.Context, id string, input Updat
 	if input.Title != nil {
 		title := strings.TrimSpace(*input.Title)
 		if title == "" {
-			return nil, nil, fmt.Errorf("%w: title cannot be empty", ErrInvalidInput)
+			return nil, false, fmt.Errorf("%w: title cannot be empty", ErrInvalidInput)
 		}
 		thread.Title = title
 	}
@@ -412,14 +462,14 @@ func (s *Service) updateThreadLocked(ctx context.Context, id string, input Updat
 	if input.Cwd != nil {
 		cwd, err := s.resolveCwd(*input.Cwd)
 		if err != nil {
-			return nil, nil, err
+			return nil, false, err
 		}
 		thread.Cwd = cwd
 	}
 	if input.AdditionalDirs != nil {
 		dirs, err := s.resolveAdditionalDirs(*input.AdditionalDirs, thread.Cwd)
 		if err != nil {
-			return nil, nil, err
+			return nil, false, err
 		}
 		thread.AdditionalDirs = dirs
 	}
@@ -432,7 +482,7 @@ func (s *Service) updateThreadLocked(ctx context.Context, id string, input Updat
 			mode = DefaultCollaborationMode
 		}
 		if !mode.Valid() {
-			return nil, nil, fmt.Errorf("%w: collaboration mode %q", ErrInvalidInput, mode)
+			return nil, false, fmt.Errorf("%w: collaboration mode %q", ErrInvalidInput, mode)
 		}
 		thread.CollaborationMode = mode
 	}
@@ -444,21 +494,21 @@ func (s *Service) updateThreadLocked(ctx context.Context, id string, input Updat
 		thread.Model = s.defaultModel
 	}
 	if !thread.AccessMode.Valid() {
-		return nil, nil, fmt.Errorf("%w: access mode %q", ErrInvalidInput, thread.AccessMode)
+		return nil, false, fmt.Errorf("%w: access mode %q", ErrInvalidInput, thread.AccessMode)
 	}
 	if input.Provider == nil && input.Model == nil && thread.Provider == "" && thread.Model == "" && len(s.models.List()) == 0 {
 		// Keep an unconfigured ACP session editable while no providers exist.
 	} else {
 		providerID, modelID, err := s.resolveSelection(thread.Provider, thread.Model)
 		if err != nil {
-			return nil, nil, err
+			return nil, false, err
 		}
 		thread.Provider = providerID
 		thread.Model = modelID
 	}
 	if input.ReasoningLevel != nil {
 		if !s.validReasoningLevelForModel(thread.Provider, thread.Model, thread.ReasoningLevel) {
-			return nil, nil, fmt.Errorf("%w: reasoning level %q", ErrInvalidInput, thread.ReasoningLevel)
+			return nil, false, fmt.Errorf("%w: reasoning level %q", ErrInvalidInput, thread.ReasoningLevel)
 		}
 	} else if (input.Provider != nil || input.Model != nil) && thread.ReasoningLevel != "" &&
 		!s.validReasoningLevelForModel(thread.Provider, thread.Model, thread.ReasoningLevel) {
@@ -468,14 +518,8 @@ func (s *Service) updateThreadLocked(ctx context.Context, id string, input Updat
 	}
 
 	thread.UpdatedAt = nowUTC()
-	if err := s.store.UpdateThread(ctx, thread); err != nil {
-		return nil, nil, err
-	}
-	var staleSubagents *SessionSubagents
-	if thread.Cwd != prevCwd || !slices.Equal(thread.AdditionalDirs, prevDirs) {
-		staleSubagents = s.detachThreadSubagents(id)
-	}
-	return thread, staleSubagents, nil
+	workspaceChanged := thread.Cwd != prevCwd || !slices.Equal(thread.AdditionalDirs, prevDirs)
+	return thread, workspaceChanged, nil
 }
 
 func (s *Service) validReasoningLevelForModel(providerID, modelID string, level llm.ReasoningLevel) bool {
@@ -506,7 +550,7 @@ func (s *Service) ForkThread(ctx context.Context, id string) (*Thread, error) {
 		return nil, ErrClosed
 	}
 	s.clearFinishedActiveLocked(id)
-	if s.activeByThread[id] != "" {
+	if s.activeByThread[id] != "" || s.deleting[id] || s.updating[id] {
 		return nil, ErrThreadBusy
 	}
 
@@ -539,12 +583,19 @@ func (s *Service) DeleteThread(ctx context.Context, id string) error {
 		return ErrClosed
 	}
 	s.clearFinishedActiveLocked(id)
-	if s.activeByThread[id] != "" {
+	if s.activeByThread[id] != "" || s.deleting[id] || s.updating[id] {
 		s.mu.Unlock()
 		return ErrThreadBusy
 	}
+	s.deleting[id] = true
 	sub := s.detachThreadSubagents(id)
 	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		delete(s.deleting, id)
+		s.mu.Unlock()
+	}()
 
 	if sub != nil {
 		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.closeTimeout())
@@ -555,21 +606,36 @@ func (s *Service) DeleteThread(ctx context.Context, id string) error {
 			if !s.closed {
 				s.reattachThreadSubagents(id, sub)
 			}
+			delete(s.deleting, id)
 			s.mu.Unlock()
 			return fmt.Errorf("app: close thread subagents: %w", err)
 		}
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		delete(s.deleting, id)
+		s.mu.Unlock()
 		return ErrClosed
 	}
 	s.clearFinishedActiveLocked(id)
 	if s.activeByThread[id] != "" {
+		delete(s.deleting, id)
+		s.mu.Unlock()
 		return ErrThreadBusy
 	}
-	return s.store.DeleteThread(ctx, id)
+	if leftover := s.detachThreadSubagents(id); leftover != nil {
+		if !s.closed {
+			s.reattachThreadSubagents(id, leftover)
+		}
+		delete(s.deleting, id)
+		s.mu.Unlock()
+		return ErrThreadBusy
+	}
+	err := s.store.DeleteThread(ctx, id)
+	delete(s.deleting, id)
+	s.mu.Unlock()
+	return err
 }
 
 // ReleaseWorkspace closes and forgets the cached tool set for one root set

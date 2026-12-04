@@ -92,6 +92,7 @@ func (s *Server) prompt(ctx context.Context, raw json.RawMessage) (any, *rpcErro
 		Content:      content,
 		Attachments:  attachments,
 		Tools:        sess.runTools(),
+		Subagents:    sess.subagents,
 		Instructions: instructions,
 		Approval: func(ctx context.Context, req app.ToolApprovalRequest) (app.ToolApprovalDecision, error) {
 			return s.approveTool(ctx, sess, permissions, req)

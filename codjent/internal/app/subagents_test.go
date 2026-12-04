@@ -868,3 +868,156 @@ func TestDeleteThreadPreservesThreadWhenSubagentCloseFails(t *testing.T) {
 		t.Fatalf("expected ErrThreadNotFound after successful DeleteThread, got %v", err)
 	}
 }
+
+func TestUpdateThreadAbortsWorkspaceUpdateWhenSubagentCloseTimesOut(t *testing.T) {
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	childEntered := make(chan struct{})
+	childRelease := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(childRelease) })
+	})
+
+	svc, _, _ := newCallbackService(t, AccessFull, dirA, func(_ context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
+		lastUser := ""
+		for i := len(req.Messages) - 1; i >= 0; i-- {
+			if req.Messages[i].Role == llm.RoleUser {
+				lastUser = req.Messages[i].Text()
+				break
+			}
+		}
+		switch lastUser {
+		case "spawn bg":
+			return llm.AssistantMessageWithParts(llm.NewToolCallPart(llm.ToolCall{
+				CallID: "c_bg",
+				Name:   "subagent_spawn",
+				Input:  json.RawMessage(`{"profile":"explorer","prompt":"block bg","background":true}`),
+			})), llm.FinishReasonTool, nil
+		case "block bg":
+			close(childEntered)
+			<-childRelease
+			return llm.AssistantMessage("released"), llm.FinishReasonStop, nil
+		default:
+			return llm.AssistantMessage("parent done"), llm.FinishReasonStop, nil
+		}
+	})
+	svc.subagentCloseTimeout = 25 * time.Millisecond
+
+	ctx := context.Background()
+	thread, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: dirA, AccessMode: AccessFull})
+	if err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+	run, err := svc.StartMessage(ctx, thread.ID, "spawn bg")
+	if err != nil {
+		t.Fatalf("StartMessage: %v", err)
+	}
+	r := subscribe(t, svc, run.ID)
+	r.drain(t)
+	r.cancel()
+
+	<-childEntered
+
+	if _, err := svc.UpdateThread(ctx, thread.ID, UpdateThreadInput{Cwd: &dirB}); err == nil {
+		t.Fatal("expected UpdateThread to fail when subagent host close times out")
+	}
+	detail, err := svc.GetThread(ctx, thread.ID)
+	if err != nil {
+		t.Fatalf("GetThread: %v", err)
+	}
+	if detail.Thread.Cwd != dirA {
+		t.Fatalf("Thread.Cwd = %q, want %q (workspace change must not persist on close timeout)", detail.Thread.Cwd, dirA)
+	}
+
+	releaseOnce.Do(func() { close(childRelease) })
+	updated, err := svc.UpdateThread(ctx, thread.ID, UpdateThreadInput{Cwd: &dirB})
+	if err != nil {
+		t.Fatalf("UpdateThread retry: %v", err)
+	}
+	if updated.Cwd != dirB {
+		t.Fatalf("updated Thread.Cwd = %q, want %q", updated.Cwd, dirB)
+	}
+}
+
+func TestDeleteThreadBlocksConcurrentRunDuringClose(t *testing.T) {
+	workspace := t.TempDir()
+	otherDir := t.TempDir()
+	childEntered := make(chan struct{})
+	childCloseObserved := make(chan struct{})
+	childRelease := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(childRelease) })
+	})
+
+	svc, _, _ := newCallbackService(t, AccessFull, workspace, func(ctx context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
+		lastUser := ""
+		for i := len(req.Messages) - 1; i >= 0; i-- {
+			if req.Messages[i].Role == llm.RoleUser {
+				lastUser = req.Messages[i].Text()
+				break
+			}
+		}
+		switch lastUser {
+		case "spawn bg":
+			return llm.AssistantMessageWithParts(llm.NewToolCallPart(llm.ToolCall{
+				CallID: "c_bg",
+				Name:   "subagent_spawn",
+				Input:  json.RawMessage(`{"profile":"explorer","prompt":"block bg","background":true}`),
+			})), llm.FinishReasonTool, nil
+		case "block bg":
+			close(childEntered)
+			<-ctx.Done()
+			close(childCloseObserved)
+			<-childRelease
+			return llm.AssistantMessage("released"), llm.FinishReasonStop, nil
+		default:
+			return llm.AssistantMessage("parent done"), llm.FinishReasonStop, nil
+		}
+	})
+	svc.subagentCloseTimeout = 500 * time.Millisecond
+
+	ctx := context.Background()
+	thread, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: workspace, AccessMode: AccessFull})
+	if err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+	run, err := svc.StartMessage(ctx, thread.ID, "spawn bg")
+	if err != nil {
+		t.Fatalf("StartMessage: %v", err)
+	}
+	r := subscribe(t, svc, run.ID)
+	r.drain(t)
+	r.cancel()
+
+	<-childEntered
+
+	deleteErrCh := make(chan error, 1)
+	go func() {
+		deleteErrCh <- svc.DeleteThread(ctx, thread.ID)
+	}()
+
+	// Wait until DeleteThread has set s.deleting[thread.ID] and invoked sub.Close
+	// (which cancels the child's ctx while childRelease keeps sub.Close blocked).
+	select {
+	case <-childCloseObserved:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for DeleteThread to start closing subagent")
+	}
+
+	if _, err := svc.StartMessage(ctx, thread.ID, "replacement"); !errors.Is(err, ErrThreadBusy) {
+		t.Fatalf("StartMessage during DeleteThread err = %v, want ErrThreadBusy", err)
+	}
+	if _, err := svc.UpdateThread(ctx, thread.ID, UpdateThreadInput{Cwd: &otherDir}); !errors.Is(err, ErrThreadBusy) {
+		t.Fatalf("UpdateThread during DeleteThread err = %v, want ErrThreadBusy", err)
+	}
+	if _, err := svc.ForkThread(ctx, thread.ID); !errors.Is(err, ErrThreadBusy) {
+		t.Fatalf("ForkThread during DeleteThread err = %v, want ErrThreadBusy", err)
+	}
+
+	releaseOnce.Do(func() { close(childRelease) })
+	if err := <-deleteErrCh; err != nil {
+		t.Fatalf("DeleteThread: %v", err)
+	}
+}

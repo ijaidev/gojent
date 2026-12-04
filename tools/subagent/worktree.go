@@ -136,11 +136,15 @@ func (p *GitWorktreeProvider) Prepare(ctx context.Context, req WorkspaceRequest)
 			return WorkspaceHandle{}, fmt.Errorf("subagent: create git worktree: %w", err)
 		}
 
+		rollbackWorktree := func(path string) {
+			_, _ = gitOutput(context.Background(), resolvedTop, "worktree", "remove", "--force", path)
+			_, _ = gitOutput(context.Background(), resolvedTop, "branch", "-D", "--", branch)
+		}
+
 		resolvedWT, err := filepath.EvalSymlinks(wtPath)
 		if err != nil {
 			// Best-effort rollback if symlink resolution fails.
-			_, _ = gitOutput(context.Background(), resolvedTop, "worktree", "remove", "--force", wtPath)
-			_, _ = gitOutput(context.Background(), resolvedTop, "branch", "-D", "--", branch)
+			rollbackWorktree(wtPath)
 			return WorkspaceHandle{}, fmt.Errorf("subagent: resolve worktree path: %w", err)
 		}
 
@@ -149,8 +153,7 @@ func (p *GitWorktreeProvider) Prepare(ctx context.Context, req WorkspaceRequest)
 			candidate := filepath.Join(resolvedWT, rel)
 			info, statErr := os.Stat(candidate)
 			if statErr != nil || !info.IsDir() {
-				_, _ = gitOutput(context.Background(), resolvedTop, "worktree", "remove", "--force", resolvedWT)
-				_, _ = gitOutput(context.Background(), resolvedTop, "branch", "-D", "--", branch)
+				rollbackWorktree(resolvedWT)
 				if statErr != nil {
 					return WorkspaceHandle{}, fmt.Errorf("%w: worktree missing subdirectory %q: %w", ErrInvalidInput, rel, statErr)
 				}
@@ -158,9 +161,13 @@ func (p *GitWorktreeProvider) Prepare(ctx context.Context, req WorkspaceRequest)
 			}
 			resolvedCandidate, evalErr := filepath.EvalSymlinks(candidate)
 			if evalErr != nil {
-				_, _ = gitOutput(context.Background(), resolvedTop, "worktree", "remove", "--force", resolvedWT)
-				_, _ = gitOutput(context.Background(), resolvedTop, "branch", "-D", "--", branch)
+				rollbackWorktree(resolvedWT)
 				return WorkspaceHandle{}, fmt.Errorf("subagent: resolve worktree subdirectory: %w", evalErr)
+			}
+			relCheck, relErr := filepath.Rel(resolvedWT, resolvedCandidate)
+			if relErr != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) || filepath.IsAbs(relCheck) {
+				rollbackWorktree(resolvedWT)
+				return WorkspaceHandle{}, fmt.Errorf("%w: worktree subdirectory %q escapes worktree %q", ErrInvalidInput, rel, resolvedWT)
 			}
 			scopedPath = resolvedCandidate
 		}
@@ -205,7 +212,7 @@ func (p *GitWorktreeProvider) Inspect(ctx context.Context, handle WorkspaceHandl
 		return WorkspaceSummary{}, fmt.Errorf("subagent: stat worktree: %w", err)
 	}
 
-	statusRaw, err := gitOutputRaw(ctx, wtDir, "status", "--porcelain")
+	statusRaw, err := gitOutputRaw(ctx, wtDir, "status", "--porcelain", "-z")
 	if err != nil {
 		return WorkspaceSummary{}, fmt.Errorf("subagent: inspect worktree status: %w", err)
 	}
@@ -226,16 +233,11 @@ func (p *GitWorktreeProvider) Inspect(ctx context.Context, handle WorkspaceHandl
 		}
 		commitsAhead = n
 		if commitsAhead > 0 {
-			diffRaw, err := gitOutputRaw(ctx, wtDir, "diff", "--name-only", revRange, "--")
+			diffRaw, err := gitOutputRaw(ctx, wtDir, "diff", "--name-only", "-z", revRange, "--")
 			if err != nil {
 				return WorkspaceSummary{}, fmt.Errorf("subagent: inspect worktree diff: %w", err)
 			}
-			for _, line := range strings.Split(strings.TrimSpace(diffRaw), "\n") {
-				trimmed := strings.TrimSpace(line)
-				if trimmed != "" {
-					committedFiles = append(committedFiles, trimmed)
-				}
-			}
+			committedFiles = parseNulPaths(diffRaw)
 		}
 	}
 
@@ -275,7 +277,11 @@ func (p *GitWorktreeProvider) Cleanup(ctx context.Context, handle WorkspaceHandl
 	}
 
 	if handle.Branch != "" {
-		if branchExists(ctx, topLevel, handle.Branch) {
+		exists, err := branchExists(ctx, topLevel, handle.Branch)
+		if err != nil {
+			return fmt.Errorf("subagent: check worktree branch: %w", err)
+		}
+		if exists {
 			if _, err := gitOutput(ctx, topLevel, "branch", "-D", "--", handle.Branch); err != nil {
 				return fmt.Errorf("subagent: delete worktree branch: %w", err)
 			}
@@ -294,9 +300,26 @@ func worktreeDir(handle WorkspaceHandle) string {
 	return handle.Path
 }
 
-func branchExists(ctx context.Context, repoDir, branch string) bool {
+func branchExists(ctx context.Context, repoDir, branch string) (bool, error) {
 	cmd := osExec.CommandContext(ctx, "git", "-C", repoDir, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
-	return cmd.Run() == nil
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if err == nil {
+		return true, nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return false, ctxErr
+	}
+	var exitErr *osExec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && stderr.Len() == 0 {
+		return false, nil
+	}
+	errMsg := strings.TrimSpace(stderr.String())
+	if errMsg != "" {
+		return false, fmt.Errorf("git show-ref: %w: %s", err, errMsg)
+	}
+	return false, fmt.Errorf("git show-ref: %w", err)
 }
 
 func gitOutput(ctx context.Context, dir string, args ...string) (string, error) {
@@ -326,18 +349,37 @@ func gitOutputRaw(ctx context.Context, dir string, args ...string) (string, erro
 }
 
 func parsePorcelainFiles(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, "\x00")
 	var files []string
-	for _, line := range strings.Split(raw, "\n") {
-		if len(line) < 4 {
+	for i := 0; i < len(parts); i++ {
+		entry := parts[i]
+		if len(entry) < 4 {
 			continue
 		}
-		entry := line[3:]
-		if idx := strings.Index(entry, " -> "); idx >= 0 {
-			entry = entry[idx+4:]
+		x, y := entry[0], entry[1]
+		path := entry[3:]
+		if path != "" {
+			files = append(files, path)
 		}
-		entry = strings.Trim(entry, `"`)
-		if entry != "" {
-			files = append(files, entry)
+		if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
+			i++
+		}
+	}
+	return files
+}
+
+func parseNulPaths(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, "\x00")
+	var files []string
+	for _, part := range parts {
+		if part != "" {
+			files = append(files, part)
 		}
 	}
 	return files

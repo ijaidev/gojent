@@ -75,7 +75,6 @@ type acpSubagent struct {
 	turn            int
 	idleSentForTurn int
 	running         bool
-	cancelRequested bool
 	text            streamTextReducer
 	thinking        streamTextReducer
 	permissions     *runPermissions
@@ -176,11 +175,16 @@ func (b *subagentBridge) handleCreated(ev subagent.Event) {
 	}
 
 	roots := sessionRoots(cwd, additionalDirs)
+	var subagents *app.SessionSubagents
+	if b.rootSess != nil {
+		subagents = b.rootSess.subagents
+	}
 	childACP := &session{
 		id:            ev.SessionID,
 		cwd:           cwd,
 		roots:         roots,
 		resolvedRoots: resolveSessionRoots(roots),
+		subagents:     subagents,
 		permissions:   make(map[string]string),
 	}
 
@@ -230,7 +234,6 @@ func (b *subagentBridge) handleTurnStarted(ev subagent.Event) {
 
 	child.turn = ev.Turn
 	child.running = true
-	child.cancelRequested = false
 	child.text = streamTextReducer{}
 	child.thinking = streamTextReducer{}
 	child.lastUsage = llm.Usage{}
@@ -298,8 +301,7 @@ func (b *subagentBridge) handleIdle(ev subagent.Event) {
 	}
 	child.running = false
 
-	reason, errMessage := resolveChildStopReason(ev, child.cancelRequested)
-	child.cancelRequested = false
+	reason, errMessage := resolveChildStopReason(ev)
 	usage := ev.Usage
 	if usage.TotalTokens == 0 && usage.PromptTokens == 0 && usage.CompletionTokens == 0 {
 		usage = child.lastUsage
@@ -570,14 +572,6 @@ func (c *acpSubagent) copyAdditionalDirs() []string {
 	return slices.Clone(c.additionalDirs)
 }
 
-func (c *acpSubagent) markCancelRequested() {
-	c.mu.Lock()
-	if c.running {
-		c.cancelRequested = true
-	}
-	c.mu.Unlock()
-}
-
 // metadataPatchLocked updates cached metadata from snap and returns a map
 // containing only changed fields. Caller must hold c.mu.
 func (c *acpSubagent) metadataPatchLocked(snap *subagent.Snapshot) map[string]any {
@@ -631,8 +625,8 @@ func (c *acpSubagent) ancestorRejected(toolName string) bool {
 	return false
 }
 
-func resolveChildStopReason(ev subagent.Event, cancelRequested bool) (reason, errMessage string) {
-	if ev.Kind == subagent.EventCanceled || cancelRequested ||
+func resolveChildStopReason(ev subagent.Event) (reason, errMessage string) {
+	if ev.Kind == subagent.EventCanceled ||
 		(ev.Snapshot != nil && ev.Snapshot.Status == subagent.StatusCanceled) ||
 		isSubagentCanceledMsg(ev.Error) {
 		return acpCancelledStatus, ""
@@ -652,6 +646,7 @@ func isSubagentCanceledMsg(msg string) bool {
 		return false
 	}
 	return msg == subagent.ErrSubagentCanceled.Error() ||
+		msg == agent.ErrRunCanceled.Error() ||
 		msg == context.Canceled.Error() ||
 		strings.Contains(msg, context.Canceled.Error())
 }
@@ -776,6 +771,7 @@ func (s *Server) approveChildTool(ctx context.Context, rootSess *session, req ap
 			cwd:           req.Cwd,
 			roots:         roots,
 			resolvedRoots: resolveSessionRoots(roots),
+			subagents:     rootSess.subagents,
 			permissions:   make(map[string]string),
 		}
 	}

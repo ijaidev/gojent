@@ -65,13 +65,12 @@ func thoughtAndTextStep(thought, text string) []llm.StreamEvent {
 	}
 }
 
-func findSubagentIDFromResult(t *testing.T, res llm.ToolResult) (subagentID, sessionID string) {
-	t.Helper()
+func findSubagentIDFromResult(res llm.ToolResult) (subagentID, sessionID string, err error) {
 	var snap subagent.Snapshot
 	if err := json.Unmarshal([]byte(res.Text()), &snap); err != nil {
-		t.Fatalf("unmarshal snapshot %q: %v", res.Text(), err)
+		return "", "", fmt.Errorf("unmarshal snapshot %q: %w", res.Text(), err)
 	}
-	return snap.SubagentID, snap.SessionID
+	return snap.SubagentID, snap.SessionID, nil
 }
 
 func hasSessionContentItem(update map[string]any, wantSessionID string) bool {
@@ -178,7 +177,10 @@ func TestSubagentsACPStreamingLinksCancelRestrictedMethodsAndReplay(t *testing.T
 				})...), nil
 			}
 			if _, ok := results["p_send"]; !ok {
-				subID, _ := findSubagentIDFromResult(t, results["p_spawn"])
+				subID, _, err := findSubagentIDFromResult(results["p_spawn"])
+				if err != nil {
+					return nil, err
+				}
 				input, _ := json.Marshal(map[string]any{
 					"subagent_id": subID,
 					"prompt":      "follow up task",
@@ -190,7 +192,10 @@ func TestSubagentsACPStreamingLinksCancelRestrictedMethodsAndReplay(t *testing.T
 				})...), nil
 			}
 			if _, ok := results["p_wait"]; !ok {
-				subID, _ := findSubagentIDFromResult(t, results["p_spawn"])
+				subID, _, err := findSubagentIDFromResult(results["p_spawn"])
+				if err != nil {
+					return nil, err
+				}
 				input, _ := json.Marshal(map[string]any{
 					"subagent_ids": []string{subID},
 					"mode":         "all",
@@ -235,7 +240,10 @@ func TestSubagentsACPStreamingLinksCancelRestrictedMethodsAndReplay(t *testing.T
 				)...), nil
 			}
 			if _, ok := results["p_wait_b"]; !ok {
-				idB, _ := findSubagentIDFromResult(t, results["p_spawn_b"])
+				idB, _, err := findSubagentIDFromResult(results["p_spawn_b"])
+				if err != nil {
+					return nil, err
+				}
 				waitIn, _ := json.Marshal(map[string]any{"subagent_ids": []string{idB}, "mode": "all"})
 				return sliceStream(ctx, toolCallStep(
 					llm.ToolCall{CallID: "p_wait_b", Name: "subagent_wait", Input: waitIn},
@@ -598,7 +606,10 @@ func TestSubagentsACPAskModeNestedGrandchildPermissionsAndWorktree(t *testing.T)
 				})...), nil
 			}
 			if _, ok := results["root_cleanup"]; !ok {
-				subID, _ := findSubagentIDFromResult(t, results["root_spawn"])
+				subID, _, err := findSubagentIDFromResult(results["root_spawn"])
+				if err != nil {
+					return nil, err
+				}
 				in, _ := json.Marshal(map[string]string{"subagent_id": subID})
 				return sliceStream(ctx, toolCallStep(llm.ToolCall{
 					CallID: "root_cleanup",
@@ -1012,15 +1023,25 @@ func TestSubagentsConcurrentChildRejectAlwaysBlocksInFlightAllowOnce(t *testing.
 		}
 	}
 
-	p1 := nextPerm()
-	p2 := nextPerm()
+	childPerms := make(map[string]map[string]any, 2)
+	for len(childPerms) < 2 {
+		msg := nextPerm()
+		tc := permissionToolCall(t, msg)
+		callID, _ := tc["toolCallId"].(string)
+		childPerms[callID] = msg
+	}
+	p1 := childPerms["cc1"]
+	p2 := childPerms["cc2"]
+	if p1 == nil || p2 == nil {
+		t.Fatalf("missing child permission requests: %v", childPerms)
+	}
 	h.respondPermission(p2, permissionRejectAlways)
-	if dec2 := <-child2Ch; dec2.Allow {
-		t.Fatalf("child RejectAlways unexpectedly allowed: %+v", dec2)
+	if dec2 := <-child2Ch; dec2.Allow || dec2.Note != "rejected for this session" {
+		t.Fatalf("child RejectAlways unexpected decision: %+v", dec2)
 	}
 	h.respondPermission(p1, permissionAllowOnce)
-	if dec1 := <-child1Ch; dec1.Allow {
-		t.Fatalf("in-flight child AllowOnce allowed despite concurrent child RejectAlways: %+v", dec1)
+	if dec1 := <-child1Ch; dec1.Allow || dec1.Note != "rejected for this session" {
+		t.Fatalf("in-flight child AllowOnce unexpected decision despite concurrent child RejectAlways: %+v", dec1)
 	}
 
 	// 2. Concurrent root RejectAlways blocks in-flight child AllowAlways via ancestor check.
@@ -1097,7 +1118,11 @@ func TestSubagentsACPCancelIdleAndReuseAfterCancel(t *testing.T) {
 				for _, m := range req.Messages {
 					for _, r := range m.ToolResults() {
 						if r.CallID == "p_spawn" {
-							subID, _ = findSubagentIDFromResult(t, r)
+							var err error
+							subID, _, err = findSubagentIDFromResult(r)
+							if err != nil {
+								return nil, err
+							}
 						}
 					}
 				}
@@ -1117,7 +1142,11 @@ func TestSubagentsACPCancelIdleAndReuseAfterCancel(t *testing.T) {
 				for _, m := range req.Messages {
 					for _, r := range m.ToolResults() {
 						if r.CallID == "p_spawn" {
-							subID, _ = findSubagentIDFromResult(t, r)
+							var err error
+							subID, _, err = findSubagentIDFromResult(r)
+							if err != nil {
+								return nil, err
+							}
 						}
 					}
 				}
@@ -1139,7 +1168,11 @@ func TestSubagentsACPCancelIdleAndReuseAfterCancel(t *testing.T) {
 				for _, m := range req.Messages {
 					for _, r := range m.ToolResults() {
 						if r.CallID == "p_spawn" {
-							subID, _ = findSubagentIDFromResult(t, r)
+							var err error
+							subID, _, err = findSubagentIDFromResult(r)
+							if err != nil {
+								return nil, err
+							}
 						}
 					}
 				}
@@ -1192,7 +1225,13 @@ func TestSubagentsACPCancelIdleAndReuseAfterCancel(t *testing.T) {
 
 	// 3. Cancel the RUNNING child on turn 3 -> reports canceled.
 	promptText(h, 6, rootID, "cancel running child")
-	<-childBlocked
+	blockTimer := time.NewTimer(5 * time.Second)
+	select {
+	case <-childBlocked:
+		blockTimer.Stop()
+	case <-blockTimer.C:
+		t.Fatal("timed out waiting for child to block on turn 3")
+	}
 	cancelResp3, _ := h.call(7, "session/cancel", map[string]any{"sessionId": childID})
 	resultOf(t, cancelResp3)
 	frames3 := collectUntilRootIdle(h, rootID, nil, nil)
@@ -1251,7 +1290,10 @@ func TestSubagentsACPCancelToolRequiresPermissionAndRejectChildFailsClosed(t *te
 				})...), nil
 			}
 			if _, ok := results["p_cancel"]; !ok {
-				subID, _ := findSubagentIDFromResult(t, results["p_spawn_bg"])
+				subID, _, err := findSubagentIDFromResult(results["p_spawn_bg"])
+				if err != nil {
+					return nil, err
+				}
 				in, _ := json.Marshal(map[string]any{"subagent_id": subID})
 				return sliceStream(ctx, toolCallStep(llm.ToolCall{
 					CallID: "p_cancel",
@@ -1307,5 +1349,123 @@ func TestSubagentsACPCancelToolRequiresPermissionAndRejectChildFailsClosed(t *te
 	}
 	if rpcErr := h.server.rejectIfChildSession(context.Background(), "unknown_session_id"); rpcErr == nil {
 		t.Fatal("expected rejectIfChildSession to fail closed when GetThread returns non-ErrThreadNotFound error")
+	}
+}
+
+func TestSubagentsACPDynamicWorktreeProfileRequiresPermissionAndBlockedInPlan(t *testing.T) {
+	repoDir := initACPTestGitRepo(t)
+
+	h := newHarness(t, customStreamModel(func(ctx context.Context, req *llm.Request) (llm.Stream, error) {
+		prompt := lastUserText(req)
+		results := allToolResults(req)
+		switch prompt {
+		case "define and spawn dynamic worktree":
+			if _, ok := results["d_define"]; !ok {
+				in, _ := json.Marshal(map[string]any{
+					"name":         "dyn_wt",
+					"instructions": "work in isolated worktree",
+					"tools":        []string{"read_file"},
+					"workspace":    "worktree",
+				})
+				return sliceStream(ctx, toolCallStep(llm.ToolCall{
+					CallID: "d_define",
+					Name:   "subagent_define",
+					Input:  in,
+				})...), nil
+			}
+			if _, ok := results["d_spawn_default"]; !ok {
+				// Spawn WITHOUT passing workspace, using mixed-case JSON keys to test typed decoding.
+				return sliceStream(ctx, toolCallStep(llm.ToolCall{
+					CallID: "d_spawn_default",
+					Name:   "subagent_spawn",
+					Input:  json.RawMessage(`{"PROFILE":"dyn_wt","Prompt":"child default worktree"}`),
+				})...), nil
+			}
+			if _, ok := results["d_spawn_inherit"]; !ok {
+				// Explicit workspace="inherit" override must NOT require permission.
+				return sliceStream(ctx, toolCallStep(llm.ToolCall{
+					CallID: "d_spawn_inherit",
+					Name:   "subagent_spawn",
+					Input:  json.RawMessage(`{"profile":"dyn_wt","workspace":"inherit","prompt":"child inherit override"}`),
+				})...), nil
+			}
+			return sliceStream(ctx, textStep("ask checked")...), nil
+		case "plan spawn dynamic worktree":
+			if _, ok := results["d_plan_spawn"]; !ok {
+				return sliceStream(ctx, toolCallStep(llm.ToolCall{
+					CallID: "d_plan_spawn",
+					Name:   "subagent_spawn",
+					Input:  json.RawMessage(`{"profile":"dyn_wt","prompt":"should be blocked in plan"}`),
+				})...), nil
+			}
+			return sliceStream(ctx, textStep("plan checked")...), nil
+		default:
+			return sliceStream(ctx, textStep("ok")...), nil
+		}
+	}))
+	initializeHarness(t, h)
+	rootID := createSession(t, h, 2, repoDir, nil)
+
+	// 1. In ask mode: spawning dynamic worktree profile without workspace prompts; explicit inherit does not.
+	promptText(h, 3, rootID, "define and spawn dynamic worktree")
+	var askedDefault bool
+	var askedInherit bool
+	collectUntilRootIdle(h, rootID, func(permission map[string]any) string {
+		tc := permissionToolCall(t, permission)
+		switch tc["toolCallId"] {
+		case "d_spawn_default":
+			askedDefault = true
+			return permissionAllowOnce
+		case "d_spawn_inherit":
+			askedInherit = true
+			return permissionAllowOnce
+		default:
+			t.Fatalf("unexpected permission request: %v", permission)
+			return permissionRejectOnce
+		}
+	}, nil)
+	if !askedDefault {
+		t.Fatal("dynamic worktree profile spawned without workspace arg did not request permission in ask mode")
+	}
+	if askedInherit {
+		t.Fatal("dynamic worktree profile spawned with workspace=inherit unexpectedly requested permission")
+	}
+
+	// 2. In plan mode: spawning dynamic worktree profile without workspace fails closed without prompting.
+	setCollaborationMode(t, h, 4, rootID, "plan")
+	promptText(h, 5, rootID, "plan spawn dynamic worktree")
+	planFrames := collectUntilRootIdle(h, rootID, func(permission map[string]any) string {
+		t.Fatalf("plan mode requested permission instead of blocking dynamic worktree spawn: %v", permission)
+		return ""
+	}, nil)
+	var sawPlanBlocked bool
+	for _, f := range planFrames {
+		if f.sessionID == rootID && f.update != nil && f.update["sessionUpdate"] == "tool_call_update" && f.update["toolCallId"] == "d_plan_spawn" {
+			if f.update["status"] == "failed" {
+				sawPlanBlocked = true
+			}
+		}
+	}
+	if !sawPlanBlocked {
+		t.Fatal("expected dynamic worktree spawn without workspace arg to be blocked in plan mode")
+	}
+}
+
+func TestResolveChildStopReasonUsesManagerOutcome(t *testing.T) {
+	reason, errMsg := resolveChildStopReason(subagent.Event{
+		Kind:         subagent.EventCompleted,
+		FinishReason: llm.FinishReasonStop,
+		Snapshot:     &subagent.Snapshot{Status: subagent.StatusCompleted},
+	})
+	if reason != "end_turn" || errMsg != "" {
+		t.Fatalf("completed event got (%q, %q), want (end_turn, \"\")", reason, errMsg)
+	}
+
+	reason, errMsg = resolveChildStopReason(subagent.Event{
+		Kind:     subagent.EventCanceled,
+		Snapshot: &subagent.Snapshot{Status: subagent.StatusCanceled},
+	})
+	if reason != acpCancelledStatus || errMsg != "" {
+		t.Fatalf("canceled event got (%q, %q), want (%q, \"\")", reason, errMsg, acpCancelledStatus)
 	}
 }

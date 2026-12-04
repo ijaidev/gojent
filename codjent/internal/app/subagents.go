@@ -195,6 +195,24 @@ func (h *SessionSubagents) Manager() *subagent.Manager {
 	return h.manager
 }
 
+// EffectiveWorkspace resolves the effective workspace mode for profileName
+// with an optional requested override.
+func (h *SessionSubagents) EffectiveWorkspace(profileName string, requested subagent.WorkspaceMode) (subagent.WorkspaceMode, bool) {
+	if h == nil || h.manager == nil {
+		return "", false
+	}
+	return h.manager.EffectiveWorkspace(profileName, requested)
+}
+
+// SendRequiresWorktreePrepare reports whether sending to subagentID may
+// provision or mutate an isolated git worktree.
+func (h *SessionSubagents) SendRequiresWorktreePrepare(subagentID string) bool {
+	if h == nil || h.manager == nil {
+		return false
+	}
+	return h.manager.SendRequiresWorktreePrepare(subagentID)
+}
+
 // ContextWindow returns the last observed model context window for a child
 // session ID, or zero if unknown.
 func (h *SessionSubagents) ContextWindow(sessionID string) int {
@@ -490,13 +508,13 @@ func (s *Service) subagentRunHooks(
 				// grandchild's own RunHooks policy handle its tool gating with
 				// its own session ID while still enforcing plan mode here.
 				if activeSess, ok := session.FromContext(toolCtx); ok && activeSess.ID != "" && activeSess.ID != meta.Session.ID {
-					if planMode && isMutatingTool(req.Call.Name, args) {
+					if planMode && isMutatingTool(host, req.Call.Name, args) {
 						return agent.Deny, nil
 					}
 					return agent.Allow, nil
 				}
 
-				if planMode && isMutatingTool(req.Call.Name, args) {
+				if planMode && isMutatingTool(host, req.Call.Name, args) {
 					return agent.Deny, nil
 				}
 				if approval != nil {
@@ -518,7 +536,7 @@ func (s *Service) subagentRunHooks(
 					}
 					return agent.Allow, nil
 				}
-				if childThread.AccessMode == AccessAsk && (isMutatingTool(req.Call.Name, args) || req.Call.Name == "subagent_cancel") {
+				if childThread.AccessMode == AccessAsk && (isMutatingTool(host, req.Call.Name, args) || req.Call.Name == "subagent_cancel") {
 					return agent.Deny, nil
 				}
 				return agent.Allow, nil
@@ -527,9 +545,24 @@ func (s *Service) subagentRunHooks(
 	}
 }
 
-func isMutatingTool(name, rawArguments string) bool {
-	if name == "subagent_spawn" {
-		return isWorktreeSpawnArguments(rawArguments)
+// SubagentToolMutates reports whether a subagent lifecycle tool call may
+// provision or mutate an isolated git worktree. It fails closed when JSON
+// arguments are invalid or a spawn profile's effective workspace cannot be
+// resolved.
+func SubagentToolMutates(subagents *SessionSubagents, name, rawArguments string) bool {
+	switch name {
+	case "subagent_spawn":
+		return subagentSpawnRequiresWorktree(subagents, rawArguments)
+	case "subagent_send":
+		return subagentSendRequiresWorktree(subagents, rawArguments)
+	default:
+		return false
+	}
+}
+
+func isMutatingTool(subagents *SessionSubagents, name, rawArguments string) bool {
+	if name == "subagent_spawn" || name == "subagent_send" {
+		return SubagentToolMutates(subagents, name, rawArguments)
 	}
 	switch name {
 	case "write_file", "edit_file", "execute_command", "kill_process", "subagent_cleanup":
@@ -539,17 +572,41 @@ func isMutatingTool(name, rawArguments string) bool {
 	}
 }
 
-func isWorktreeSpawnArguments(rawArguments string) bool {
+func subagentSpawnRequiresWorktree(subagents *SessionSubagents, rawArguments string) bool {
 	if strings.TrimSpace(rawArguments) == "" {
+		return true
+	}
+	var input subagent.SpawnToolInput
+	if err := json.Unmarshal([]byte(rawArguments), &input); err != nil {
+		return true
+	}
+	switch input.Workspace {
+	case "", subagent.WorkspaceInherit, subagent.WorkspaceWorktree:
+	default:
+		return true
+	}
+	if subagents == nil {
+		return input.Workspace != subagent.WorkspaceInherit
+	}
+	effective, ok := subagents.EffectiveWorkspace(input.Profile, input.Workspace)
+	if !ok {
+		return true
+	}
+	return effective == subagent.WorkspaceWorktree
+}
+
+func subagentSendRequiresWorktree(subagents *SessionSubagents, rawArguments string) bool {
+	if subagents == nil {
 		return false
 	}
-	var args struct {
-		Workspace string `json:"workspace"`
+	if strings.TrimSpace(rawArguments) == "" {
+		return true
 	}
-	if err := json.Unmarshal([]byte(rawArguments), &args); err != nil {
-		return false
+	var input subagent.SendToolInput
+	if err := json.Unmarshal([]byte(rawArguments), &input); err != nil {
+		return true
 	}
-	return strings.TrimSpace(args.Workspace) == "worktree"
+	return subagents.SendRequiresWorktreePrepare(input.SubagentID)
 }
 
 func hasToolNamed(tools []tool.Tool, name string) bool {
@@ -562,6 +619,17 @@ func hasToolNamed(tools []tool.Tool, name string) bool {
 }
 
 func (s *Service) subagentsForThread(thread *Thread) (*SessionSubagents, error) {
+	s.mu.RLock()
+	closed := s.closed
+	busy := s.deleting[thread.ID] || s.updating[thread.ID]
+	s.mu.RUnlock()
+	if closed {
+		return nil, ErrClosed
+	}
+	if busy {
+		return nil, ErrThreadBusy
+	}
+
 	s.subagentsMu.Lock()
 	existing := s.subagents[thread.ID]
 	s.subagentsMu.Unlock()
@@ -578,16 +646,27 @@ func (s *Service) subagentsForThread(thread *Thread) (*SessionSubagents, error) 
 		return nil, err
 	}
 
+	s.mu.RLock()
 	s.subagentsMu.Lock()
 	if s.isClosed() {
 		s.subagentsMu.Unlock()
+		s.mu.RUnlock()
 		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = created.Close(closeCtx)
 		cancel()
 		return nil, ErrClosed
 	}
+	if s.deleting[thread.ID] || s.updating[thread.ID] {
+		s.subagentsMu.Unlock()
+		s.mu.RUnlock()
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = created.Close(closeCtx)
+		cancel()
+		return nil, ErrThreadBusy
+	}
 	if existing = s.subagents[thread.ID]; existing != nil {
 		s.subagentsMu.Unlock()
+		s.mu.RUnlock()
 		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = created.Close(closeCtx)
 		cancel()
@@ -595,6 +674,7 @@ func (s *Service) subagentsForThread(thread *Thread) (*SessionSubagents, error) 
 	}
 	s.subagents[thread.ID] = created
 	s.subagentsMu.Unlock()
+	s.mu.RUnlock()
 	return created, nil
 }
 

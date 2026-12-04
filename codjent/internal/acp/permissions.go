@@ -167,7 +167,7 @@ func (sess *session) toolNeedsPermission(name, rawArguments string) bool {
 	if _, ok := sess.mcpIdentity(name); ok {
 		return !sess.mcpToolReadOnly(name)
 	}
-	return toolCallNeedsPermission(name, rawArguments)
+	return toolCallNeedsPermission(sess.subagents, name, rawArguments)
 }
 
 // permissionFor returns the remembered session decision for a tool, if any.

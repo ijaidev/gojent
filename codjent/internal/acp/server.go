@@ -547,7 +547,6 @@ func (s *Server) cancelSession(raw json.RawMessage) (any, *rpcError) {
 		return nil, err
 	}
 	if child := s.lookupChildSession(params.SessionID); child != nil {
-		child.markCancelRequested()
 		if child.bridge != nil && child.bridge.rootSess != nil && child.bridge.rootSess.subagents != nil {
 			if _, err := child.bridge.rootSess.subagents.Manager().Cancel(child.subagentID); err != nil &&
 				!errors.Is(err, app.ErrClosed) {
