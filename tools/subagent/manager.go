@@ -1227,8 +1227,6 @@ func (m *Manager) runLoop(s *managedSubagent, prompt string, curTurnDone chan st
 					wsSummary = summary
 				} else {
 					wsSummary = WorkspaceSummary{
-						Path:    wsHandle.Path,
-						Branch:  wsHandle.Branch,
 						Summary: fmt.Sprintf("retained (inspect failed: %v)", inspectErr),
 					}
 				}
