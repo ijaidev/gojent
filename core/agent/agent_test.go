@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ijaidev/gojent/core/agent"
 	"github.com/ijaidev/gojent/core/llm"
@@ -122,11 +124,16 @@ func TestGenerateWith_RunToolReplacesAgentTool(t *testing.T) {
 	}
 }
 
-type concurrentModel struct{}
+type concurrentModel struct {
+	inFlight    atomic.Int32
+	maxInFlight atomic.Int32
+	overlapOnce sync.Once
+	overlap     chan struct{}
+}
 
-func (concurrentModel) ModelID() string { return "concurrent" }
+func (*concurrentModel) ModelID() string { return "concurrent" }
 
-func (concurrentModel) Info() llm.Info {
+func (*concurrentModel) Info() llm.Info {
 	return llm.Info{
 		Provider: "test",
 		Model:    "concurrent",
@@ -134,7 +141,24 @@ func (concurrentModel) Info() llm.Info {
 	}
 }
 
-func (concurrentModel) Generate(_ context.Context, req *llm.Request) (*llm.Response, error) {
+func (m *concurrentModel) Generate(ctx context.Context, req *llm.Request) (*llm.Response, error) {
+	active := m.inFlight.Add(1)
+	defer m.inFlight.Add(-1)
+	for {
+		prev := m.maxInFlight.Load()
+		if active <= prev || m.maxInFlight.CompareAndSwap(prev, active) {
+			break
+		}
+	}
+	if active >= 2 {
+		m.overlapOnce.Do(func() { close(m.overlap) })
+	}
+	select {
+	case <-m.overlap:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
 	last := req.Messages[len(req.Messages)-1]
 	return &llm.Response{
 		Message:      llm.AssistantMessage("reply:" + last.Text()),
@@ -145,12 +169,16 @@ func (concurrentModel) Generate(_ context.Context, req *llm.Request) (*llm.Respo
 func TestAgent_ConcurrentRuns(t *testing.T) {
 	t.Parallel()
 
+	model := &concurrentModel{overlap: make(chan struct{})}
 	a := mustAgent(t, agent.Config{
 		Name:         "shared",
 		Instructions: "immutable",
-		Model:        concurrentModel{},
+		Model:        model,
 		Tools:        []tool.Tool{newEchoTool(t, "echo", nil)},
 	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 
 	const workers = 16
 	var wg sync.WaitGroup
@@ -175,7 +203,7 @@ func TestAgent_ConcurrentRuns(t *testing.T) {
 			}
 
 			if id%2 == 0 {
-				res, err := a.GenerateWith(context.Background(), prompt, runOpts)
+				res, err := a.GenerateWith(ctx, prompt, runOpts)
 				if err != nil {
 					errs <- fmt.Errorf("worker %d GenerateWith: %w", id, err)
 					return
@@ -185,14 +213,14 @@ func TestAgent_ConcurrentRuns(t *testing.T) {
 					return
 				}
 			} else {
-				run, err := a.StreamWith(context.Background(), prompt, runOpts)
+				run, err := a.StreamWith(ctx, prompt, runOpts)
 				if err != nil {
 					errs <- fmt.Errorf("worker %d StreamWith: %w", id, err)
 					return
 				}
 				for range run.Events() {
 				}
-				res, err := run.Wait(context.Background())
+				res, err := run.Wait(ctx)
 				if err != nil {
 					errs <- fmt.Errorf("worker %d StreamWith wait: %w", id, err)
 					return
@@ -203,7 +231,7 @@ func TestAgent_ConcurrentRuns(t *testing.T) {
 				}
 			}
 
-			msgs, err := store.Load(context.Background(), sess)
+			msgs, err := store.Load(ctx, sess)
 			if err != nil {
 				errs <- fmt.Errorf("worker %d Load: %w", id, err)
 				return
@@ -218,5 +246,8 @@ func TestAgent_ConcurrentRuns(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		t.Error(err)
+	}
+	if got := model.maxInFlight.Load(); got < 2 {
+		t.Fatalf("max concurrent model calls = %d, want >= 2", got)
 	}
 }

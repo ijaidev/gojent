@@ -171,14 +171,20 @@ func run(root string) (summary, []compileFailure, error) {
 	return res, failures, nil
 }
 
-var justfileRefRe = regexp.MustCompile(`just\s+--justfile\s+([^\s"'` + "`" + `]+)`)
+var justfileRefRe = regexp.MustCompile(`just\s+--justfile(?:\s+|=)(?:"([^"]+)"|'([^']+)'|([^\s"'` + "`" + `]+))`)
 
 func checkJustfileRefs(repoRoot, file, content string) []compileFailure {
 	var failures []compileFailure
 	for idx, line := range strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n") {
 		for _, m := range justfileRefRe.FindAllStringSubmatch(line, -1) {
 			ref := m[1]
-			if strings.ContainsAny(ref, "<>$*{}") {
+			if ref == "" {
+				ref = m[2]
+			}
+			if ref == "" {
+				ref = m[3]
+			}
+			if ref == "" || strings.ContainsAny(ref, "<>$*{}") {
 				continue
 			}
 			target := filepath.Join(repoRoot, filepath.FromSlash(ref))

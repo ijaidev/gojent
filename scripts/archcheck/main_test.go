@@ -198,17 +198,39 @@ import _ "github.com/ijaidev/gojent/core/tool"
 	writeFile(t, root, "providers/mockllm/mockllm.go", `package mockllm
 import _ "github.com/ijaidev/gojent/core/llm"
 `)
+	writeFile(t, root, "providers/mockllm/conformance_test.go", `package mockllm_test
+import (
+	"testing"
+	"github.com/ijaidev/gojent/core/llm/llmtest"
+)
+func TestConformance(t *testing.T) { llmtest.Run(t, nil) }
+`)
 	writeFile(t, root, "providers/openai/openai.go", `package openai
 import (
 	_ "github.com/ijaidev/gojent/core/llm"
 	_ "github.com/openai/openai-go"
 )
 `)
+	writeFile(t, root, "providers/openai/conformance_test.go", `package openai_test
+import (
+	"testing"
+	conf "github.com/ijaidev/gojent/core/llm/llmtest"
+)
+func TestConformance(t *testing.T) { runHelper(t) }
+func runHelper(t *testing.T) { conf.Run(t, nil) }
+`)
 	writeFile(t, root, "stores/sqlite/sqlite.go", `package sqlite
 import (
 	_ "github.com/ijaidev/gojent/core/session"
 	_ "github.com/mattn/go-sqlite3"
 )
+`)
+	writeFile(t, root, "stores/sqlite/conformance_test.go", `package sqlite_test
+import (
+	"testing"
+	st "github.com/ijaidev/gojent/core/session/sessiontest"
+)
+func TestConformance(t *testing.T) { st.Run(t, nil) }
 `)
 	writeFile(t, root, "codjent/internal/app/app.go", `package app
 import (
@@ -268,6 +290,13 @@ import _ "github.com/ijaidev/gojent/stores/sqlite"
 `)
 	writeFile(t, root, "providers/openai/bad.go", `package openai
 import _ "github.com/ijaidev/gojent/providers/anthropic"
+`)
+	writeFile(t, root, "providers/openai/conformance_test.go", `package openai_test
+import (
+	"testing"
+	"github.com/ijaidev/gojent/core/llm/llmtest"
+)
+func TestConformance(t *testing.T) { llmtest.Run(t, nil) }
 `)
 	writeFile(t, root, "codjent/internal/app/bad.go", `package app
 import _ "github.com/ijaidev/gojent/codjent/internal/tui"
@@ -363,11 +392,23 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"os"
 )
 func bad() {
 	log.Println("x")
 	slog.Info("y")
 	fmt.Println("z")
+	fmt.Fprintf(os.Stdout, "w")
+}
+`)
+	writeFile(t, root, "core/agent/dot.go", `package agent
+import (
+	. "fmt"
+	. "os"
+)
+func dot() {
+	Println("dot")
+	Fprintln(Stderr, "err")
 }
 `)
 	// Logging in core test files is allowed.
@@ -386,8 +427,8 @@ func helper() {
 	if err != nil {
 		t.Fatalf("run() error = %v", err)
 	}
-	if len(violations) != 3 {
-		t.Fatalf("run() violations = %d, want 3:\n%s", len(violations), joinViolations(violations))
+	if len(violations) != 6 {
+		t.Fatalf("run() violations = %d, want 6:\n%s", len(violations), joinViolations(violations))
 	}
 }
 
@@ -397,13 +438,23 @@ func TestRunReportsNonSnakeCaseJSON(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, root, "go.mod", "module github.com/ijaidev/gojent\n\ngo 1.25.5\n")
 	writeFile(t, root, "core/llm/types.go", `package llm
+type Base struct {
+	ID string `+"`json:\"id\"`"+`
+}
+type NonJSONConfig struct {
+	MaxRetries int
+}
 type Good struct {
+	Base
 	UserID   string `+"`json:\"user_id,omitempty\"`"+`
 	Hidden   string `+"`json:\"-\"`"+`
 	internal string `+"`json:\"camelCaseOK\"`"+`
 }
 type Bad struct {
 	UserID string `+"`json:\"userId\"`"+`
+	Empty  string `+"`json:\",omitempty\"`"+`
+	Untagged string
+	*Base `+"`json:\"baseObj\"`"+`
 }
 `)
 	writeFile(t, root, "tools/fs/types.go", `package fs
@@ -422,12 +473,14 @@ type Req struct {
 	if err != nil {
 		t.Fatalf("run() error = %v", err)
 	}
-	if len(violations) != 2 {
-		t.Fatalf("run() violations = %d, want 2:\n%s", len(violations), joinViolations(violations))
+	if len(violations) != 5 {
+		t.Fatalf("run() violations = %d, want 5:\n%s", len(violations), joinViolations(violations))
 	}
 	joined := joinViolations(violations)
-	if !strings.Contains(joined, "core/llm/types.go") || !strings.Contains(joined, "tools/fs/types.go") {
-		t.Fatalf("unexpected violations:\n%s", joined)
+	for _, want := range []string{"userId", ",omitempty", "Untagged", "baseObj", "maxBytes"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("violations missing %q:\n%s", want, joined)
+		}
 	}
 }
 
@@ -436,21 +489,42 @@ func TestRunReportsConformanceAndHTTPHeader(t *testing.T) {
 
 	root := t.TempDir()
 	writeFile(t, root, "go.mod", "module github.com/ijaidev/gojent\n\ngo 1.25.5\n")
+	// Blank-import of httpheader without calling Merge and testless provider.
 	writeFile(t, root, "providers/acme/go.mod", "module github.com/ijaidev/gojent/providers/acme\n\ngo 1.25.5\n")
-	writeFile(t, root, "providers/acme/acme.go", "package acme\n")
-	writeFile(t, root, "providers/acme/acme_test.go", "package acme\n")
+	writeFile(t, root, "providers/acme/acme.go", `package acme
+import _ "github.com/ijaidev/gojent/providers/internal/httpheader"
+`)
+	// Uncalled helper and shadowed local llmtest variable must not pass.
+	writeFile(t, root, "providers/beta/go.mod", "module github.com/ijaidev/gojent/providers/beta\n\ngo 1.25.5\n")
+	writeFile(t, root, "providers/beta/beta.go", `package beta
+import hh "github.com/ijaidev/gojent/providers/internal/httpheader"
+func initHeaders() { _, _ = hh.Merge(nil) }
+`)
+	writeFile(t, root, "providers/beta/beta_test.go", `package beta_test
+import (
+	"testing"
+	"github.com/ijaidev/gojent/core/llm/llmtest"
+)
+type fake struct{}
+func (fake) Run() {}
+func unusedHelper(t *testing.T) { llmtest.Run(t, nil) }
+func TestFake(t *testing.T) {
+	llmtest := fake{}
+	llmtest.Run()
+}
+`)
+	// Testless store must fail conformance check.
 	writeFile(t, root, "stores/redis/store.go", "package redis\n")
-	writeFile(t, root, "stores/redis/store_test.go", "package redis\n")
 
 	violations, err := run(root)
 	if err != nil {
 		t.Fatalf("run() error = %v", err)
 	}
-	if len(violations) != 3 {
-		t.Fatalf("run() violations = %d, want 3:\n%s", len(violations), joinViolations(violations))
+	if len(violations) != 4 {
+		t.Fatalf("run() violations = %d, want 4:\n%s", len(violations), joinViolations(violations))
 	}
 	joined := joinViolations(violations)
-	for _, want := range []string{"llmtest.Run", "httpheader", "sessiontest.Run"} {
+	for _, want := range []string{"providers/acme:1: provider:acme imports \"github.com/ijaidev/gojent/core/llm/llmtest\"", "httpheader", "providers/beta:1: provider:beta", "sessiontest.Run"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("violations missing %q:\n%s", want, joined)
 		}
@@ -464,7 +538,7 @@ func TestRunReportsJustfileMismatch(t *testing.T) {
 	writeFile(t, root, "go.mod", "module github.com/ijaidev/gojent\n\ngo 1.25.5\n")
 	writeFile(t, root, "justfile", "modules := \"mcp ghost\"\n")
 	writeFile(t, root, "mcp/go.mod", "module github.com/ijaidev/gojent/mcp\n\ngo 1.25.5\n")
-	writeFile(t, root, "mcp/justfile", "test:\n\tgo test ./...\n")
+	writeFile(t, root, "mcp/justfile", "test:\n\tgo test ./...\nvet := \"go vet ./...\"\n")
 	writeFile(t, root, "stores/sqlite/go.mod", "module github.com/ijaidev/gojent/stores/sqlite\n\ngo 1.25.5\n")
 
 	violations, err := run(root)
@@ -477,6 +551,29 @@ func TestRunReportsJustfileMismatch(t *testing.T) {
 		"must have a justfile",
 		"missing required \"vet\" recipe",
 		"directory without a go.mod",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("violations missing %q:\n%s", want, joined)
+		}
+	}
+}
+
+func TestRunReportsMissingRootJustfileModules(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	writeFile(t, root, "go.mod", "module github.com/ijaidev/gojent\n\ngo 1.25.5\n")
+	writeFile(t, root, "justfile", "check:\n\tgo test ./...\n")
+	writeFile(t, root, "mcp/go.mod", "module github.com/ijaidev/gojent/mcp\n\ngo 1.25.5\n")
+
+	violations, err := run(root)
+	if err != nil {
+		t.Fatalf("run() error = %v", err)
+	}
+	joined := joinViolations(violations)
+	for _, want := range []string{
+		"root justfile must declare modules",
+		"must have a justfile",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("violations missing %q:\n%s", want, joined)

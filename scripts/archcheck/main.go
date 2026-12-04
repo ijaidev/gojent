@@ -29,6 +29,56 @@ var snakeCaseTagRe = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 
 var requiredModuleRecipes = []string{"test", "vet", "build", "lint", "tidy", "tidy-check"}
 
+var requiredRecipeRegexes = func() map[string]*regexp.Regexp {
+	m := make(map[string]*regexp.Regexp, len(requiredModuleRecipes))
+	for _, recipe := range requiredModuleRecipes {
+		// Match a Just recipe header (optional @ prefix, optional parameters,
+		// followed by ":" that is not ":=" variable assignment).
+		m[recipe] = regexp.MustCompile(`(?m)^@?` + regexp.QuoteMeta(recipe) + `(?:[ \t]+[^:=\r\n]*)?:(?:[^=\r\n]|$)`)
+	}
+	return m
+}()
+
+type testCallGraph struct {
+	entries map[string]bool
+	direct  map[string]bool
+	calls   map[string][]string
+}
+
+func newTestCallGraph() *testCallGraph {
+	return &testCallGraph{
+		entries: map[string]bool{},
+		direct:  map[string]bool{},
+		calls:   map[string][]string{},
+	}
+}
+
+func (g *testCallGraph) hasReachableConformance() bool {
+	if g == nil || len(g.entries) == 0 || len(g.direct) == 0 {
+		return false
+	}
+	visited := make(map[string]bool, len(g.entries))
+	queue := make([]string, 0, len(g.entries))
+	for entry := range g.entries {
+		visited[entry] = true
+		queue = append(queue, entry)
+	}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if g.direct[cur] {
+			return true
+		}
+		for _, next := range g.calls[cur] {
+			if !visited[next] {
+				visited[next] = true
+				queue = append(queue, next)
+			}
+		}
+	}
+	return false
+}
+
 type violation struct {
 	file       string
 	line       int
@@ -81,13 +131,13 @@ func run(root string) ([]violation, error) {
 
 	type providerInfo struct {
 		hasGoMod       bool
-		hasTestFiles   bool
-		hasLLMTestRun  bool
+		hasGoFiles     bool
 		usesHTTPHeader bool
+		tests          *testCallGraph
 	}
 	type storeInfo struct {
-		hasTestFiles      bool
-		hasSessionTestRun bool
+		hasGoFiles bool
+		tests      *testCallGraph
 	}
 
 	providers := map[string]*providerInfo{}
@@ -118,7 +168,7 @@ func run(root string) ([]violation, error) {
 				if strings.HasPrefix(modDir, "providers/") && !strings.HasPrefix(modDir, "providers/internal") {
 					name := pathSegment(modDir+"/", "providers/")
 					if providers[name] == nil {
-						providers[name] = &providerInfo{}
+						providers[name] = &providerInfo{tests: newTestCallGraph()}
 					}
 					providers[name].hasGoMod = true
 				}
@@ -147,20 +197,16 @@ func run(root string) ([]violation, error) {
 		if strings.HasPrefix(from, "provider:") {
 			name := strings.TrimPrefix(from, "provider:")
 			if providers[name] == nil {
-				providers[name] = &providerInfo{}
+				providers[name] = &providerInfo{tests: newTestCallGraph()}
 			}
-			if isTest {
-				providers[name].hasTestFiles = true
-			}
+			providers[name].hasGoFiles = true
 		}
 		if strings.HasPrefix(from, "store:") {
 			name := strings.TrimPrefix(from, "store:")
 			if stores[name] == nil {
-				stores[name] = &storeInfo{}
+				stores[name] = &storeInfo{tests: newTestCallGraph()}
 			}
-			if isTest {
-				stores[name].hasTestFiles = true
-			}
+			stores[name].hasGoFiles = true
 		}
 
 		fset := token.NewFileSet()
@@ -169,7 +215,18 @@ func run(root string) ([]violation, error) {
 			return fmt.Errorf("parse %s: %w", rel, err)
 		}
 
-		var fmtAliases = map[string]bool{}
+		var (
+			fmtAliases          = map[string]bool{}
+			fmtDotImport        bool
+			osAliases           = map[string]bool{}
+			osDotImport         bool
+			httpHeaderAliases   = map[string]bool{}
+			httpHeaderDotImport bool
+			llmTestAliases      = map[string]bool{}
+			llmTestDotImport    bool
+			sessionTestAliases  = map[string]bool{}
+			sessionTestDot      bool
+		)
 		for _, spec := range file.Imports {
 			importPath, err := strconv.Unquote(spec.Path.Value)
 			if err != nil {
@@ -198,19 +255,21 @@ func run(root string) ([]violation, error) {
 					})
 				}
 				if importPath == "fmt" {
-					alias := "fmt"
-					if spec.Name != nil {
-						alias = spec.Name.Name
-					}
-					if alias != "_" && alias != "." {
-						fmtAliases[alias] = true
-					}
+					recordImportAlias(spec, "fmt", fmtAliases, &fmtDotImport)
+				}
+				if importPath == "os" {
+					recordImportAlias(spec, "os", osAliases, &osDotImport)
 				}
 			}
 
 			if strings.HasPrefix(from, "provider:") && !isTest && importPath == modulePath+"/providers/internal/httpheader" {
-				name := strings.TrimPrefix(from, "provider:")
-				providers[name].usesHTTPHeader = true
+				recordImportAlias(spec, "httpheader", httpHeaderAliases, &httpHeaderDotImport)
+			}
+			if isTest && strings.HasPrefix(from, "provider:") && importPath == modulePath+"/core/llm/llmtest" {
+				recordImportAlias(spec, "llmtest", llmTestAliases, &llmTestDotImport)
+			}
+			if isTest && strings.HasPrefix(from, "store:") && importPath == modulePath+"/core/session/sessiontest" {
+				recordImportAlias(spec, "sessiontest", sessionTestAliases, &sessionTestDot)
 			}
 
 			if isThirdParty(importPath) {
@@ -238,86 +297,42 @@ func run(root string) ([]violation, error) {
 			})
 		}
 
-		// Check AST invariants: no fmt.Print* in core, snake_case JSON tags in core/tools,
-		// and conformance suite calls in providers/stores tests.
+		// Check AST invariants: no fmt stdout writes in core, snake_case JSON tags in core/tools,
+		// httpheader.Merge usage in external providers, and reachable conformance suite calls in tests.
 		checkJSONTags := !isTest && (from == "core" || from == "tools") &&
 			!strings.HasPrefix(rel, "core/llm/llmtest/") &&
 			!strings.HasPrefix(rel, "core/session/sessiontest/")
+		checkCoreFmt := from == "core" && !isTest && (len(fmtAliases) > 0 || fmtDotImport)
+		checkHTTPHeader := strings.HasPrefix(from, "provider:") && !isTest && (len(httpHeaderAliases) > 0 || httpHeaderDotImport)
 
-		if (from == "core" && !isTest && len(fmtAliases) > 0) || checkJSONTags ||
-			(isTest && (strings.HasPrefix(from, "provider:") || strings.HasPrefix(from, "store:"))) {
+		if checkCoreFmt || checkJSONTags || checkHTTPHeader {
 			ast.Inspect(file, func(n ast.Node) bool {
 				switch node := n.(type) {
 				case *ast.CallExpr:
-					sel, ok := node.Fun.(*ast.SelectorExpr)
-					if !ok {
-						return true
-					}
-					ident, ok := sel.X.(*ast.Ident)
-					if !ok {
-						return true
-					}
-					if from == "core" && !isTest && fmtAliases[ident.Name] {
-						switch sel.Sel.Name {
-						case "Print", "Printf", "Println":
-							violations = append(violations, violation{
-								file:       rel,
-								line:       fset.Position(sel.Pos()).Line,
-								from:       from,
-								importPath: ident.Name + "." + sel.Sel.Name,
-								reason:     "core must not write directly to stdout; return errors or emit events",
-							})
+					if checkCoreFmt {
+						if v, ok := checkCoreFmtCall(node, fset, rel, from, fmtAliases, fmtDotImport, osAliases, osDotImport); ok {
+							violations = append(violations, v)
 						}
 					}
-					if isTest && strings.HasPrefix(from, "provider:") && ident.Name == "llmtest" && sel.Sel.Name == "Run" {
-						providers[strings.TrimPrefix(from, "provider:")].hasLLMTestRun = true
-					}
-					if isTest && strings.HasPrefix(from, "store:") && ident.Name == "sessiontest" && sel.Sel.Name == "Run" {
-						stores[strings.TrimPrefix(from, "store:")].hasSessionTestRun = true
+					if checkHTTPHeader && isPkgFuncCall(node, httpHeaderAliases, httpHeaderDotImport, "Merge", nil) {
+						providers[strings.TrimPrefix(from, "provider:")].usesHTTPHeader = true
 					}
 				case *ast.StructType:
-					if !checkJSONTags || node.Fields == nil {
-						return true
-					}
-					for _, field := range node.Fields.List {
-						if field.Tag == nil || len(field.Names) == 0 {
-							continue
-						}
-						exported := false
-						for _, name := range field.Names {
-							if name.IsExported() {
-								exported = true
-								break
-							}
-						}
-						if !exported {
-							continue
-						}
-						rawTag, uErr := strconv.Unquote(field.Tag.Value)
-						if uErr != nil {
-							continue
-						}
-						jsonTag := reflect.StructTag(rawTag).Get("json")
-						if jsonTag == "" {
-							continue
-						}
-						name := strings.Split(jsonTag, ",")[0]
-						if name == "" || name == "-" {
-							continue
-						}
-						if !snakeCaseTagRe.MatchString(name) {
-							violations = append(violations, violation{
-								file:       rel,
-								line:       fset.Position(field.Tag.Pos()).Line,
-								from:       from,
-								importPath: fmt.Sprintf("json:%q", name),
-								reason:     "public JSON struct tags in core and tools must use snake_case",
-							})
-						}
+					if checkJSONTags {
+						violations = append(violations, checkStructJSONTags(node, fset, rel, from)...)
 					}
 				}
 				return true
 			})
+		}
+
+		if isTest && strings.HasPrefix(from, "provider:") {
+			name := strings.TrimPrefix(from, "provider:")
+			recordConformanceCalls(file, providers[name].tests, llmTestAliases, llmTestDotImport)
+		}
+		if isTest && strings.HasPrefix(from, "store:") {
+			name := strings.TrimPrefix(from, "store:")
+			recordConformanceCalls(file, stores[name].tests, sessionTestAliases, sessionTestDot)
 		}
 
 		return nil
@@ -326,9 +341,9 @@ func run(root string) ([]violation, error) {
 		return nil, err
 	}
 
-	// Enforce conformance test suites and shared httpheader in real provider/store trees.
+	// Enforce conformance test suites and shared httpheader in provider/store trees.
 	for name, info := range providers {
-		if info.hasTestFiles && !info.hasLLMTestRun {
+		if info.hasGoFiles && !info.tests.hasReachableConformance() {
 			violations = append(violations, violation{
 				file:       "providers/" + name,
 				line:       1,
@@ -348,7 +363,7 @@ func run(root string) ([]violation, error) {
 		}
 	}
 	for name, info := range stores {
-		if info.hasTestFiles && !info.hasSessionTestRun {
+		if info.hasGoFiles && !info.tests.hasReachableConformance() {
 			violations = append(violations, violation{
 				file:       "stores/" + name,
 				line:       1,
@@ -581,20 +596,27 @@ func checkJustfiles(root string, subModules []string) ([]violation, error) {
 		return nil, fmt.Errorf("read %s: %w", rootJustPath, err)
 	}
 
+	var violations []violation
+	listed := map[string]bool{}
 	m := justModulesRe.FindSubmatch(data)
 	if m == nil {
-		return nil, nil
-	}
-	listed := map[string]bool{}
-	for _, field := range strings.Fields(string(m[1])) {
-		listed[field] = true
+		violations = append(violations, violation{
+			file:       "justfile",
+			line:       1,
+			from:       "root",
+			importPath: "modules",
+			reason:     "root justfile must declare modules := \"...\" listing every non-root Go module",
+		})
+	} else {
+		for _, field := range strings.Fields(string(m[1])) {
+			listed[field] = true
+		}
 	}
 
-	var violations []violation
 	actual := map[string]bool{}
 	for _, dir := range subModules {
 		actual[dir] = true
-		if !listed[dir] {
+		if m != nil && !listed[dir] {
 			violations = append(violations, violation{
 				file:       "justfile",
 				line:       1,
@@ -621,8 +643,7 @@ func checkJustfiles(root string, subModules []string) ([]violation, error) {
 		}
 		modJustStr := string(modJust)
 		for _, recipe := range requiredModuleRecipes {
-			re := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(recipe) + `\s*:`)
-			if !re.MatchString(modJustStr) {
+			if !requiredRecipeRegexes[recipe].MatchString(modJustStr) {
 				violations = append(violations, violation{
 					file:       dir + "/justfile",
 					line:       1,
@@ -646,4 +667,314 @@ func checkJustfiles(root string, subModules []string) ([]violation, error) {
 		}
 	}
 	return violations, nil
+}
+
+func recordImportAlias(spec *ast.ImportSpec, defaultName string, aliases map[string]bool, dotImport *bool) {
+	if spec.Name == nil {
+		aliases[defaultName] = true
+		return
+	}
+	switch spec.Name.Name {
+	case "_":
+		return
+	case ".":
+		*dotImport = true
+	default:
+		aliases[spec.Name.Name] = true
+	}
+}
+
+func checkCoreFmtCall(
+	call *ast.CallExpr,
+	fset *token.FileSet,
+	rel, from string,
+	fmtAliases map[string]bool,
+	fmtDotImport bool,
+	osAliases map[string]bool,
+	osDotImport bool,
+) (violation, bool) {
+	var calleeName, display string
+	switch fn := call.Fun.(type) {
+	case *ast.SelectorExpr:
+		ident, ok := fn.X.(*ast.Ident)
+		if !ok || !fmtAliases[ident.Name] {
+			return violation{}, false
+		}
+		calleeName = fn.Sel.Name
+		display = ident.Name + "." + fn.Sel.Name
+	case *ast.Ident:
+		if !fmtDotImport {
+			return violation{}, false
+		}
+		calleeName = fn.Name
+		display = "fmt." + fn.Name
+	default:
+		return violation{}, false
+	}
+
+	switch calleeName {
+	case "Print", "Printf", "Println":
+		return violation{
+			file:       rel,
+			line:       fset.Position(call.Fun.Pos()).Line,
+			from:       from,
+			importPath: display,
+			reason:     "core must not write directly to stdout; return errors or emit events",
+		}, true
+	case "Fprint", "Fprintf", "Fprintln":
+		if len(call.Args) > 0 && isStdStreamExpr(call.Args[0], osAliases, osDotImport) {
+			return violation{
+				file:       rel,
+				line:       fset.Position(call.Fun.Pos()).Line,
+				from:       from,
+				importPath: display,
+				reason:     "core must not write directly to stdout/stderr; return errors or emit events",
+			}, true
+		}
+	}
+	return violation{}, false
+}
+
+func isStdStreamExpr(arg ast.Expr, osAliases map[string]bool, osDotImport bool) bool {
+	switch expr := arg.(type) {
+	case *ast.SelectorExpr:
+		ident, ok := expr.X.(*ast.Ident)
+		return ok && osAliases[ident.Name] && (expr.Sel.Name == "Stdout" || expr.Sel.Name == "Stderr")
+	case *ast.Ident:
+		return osDotImport && (expr.Name == "Stdout" || expr.Name == "Stderr")
+	default:
+		return false
+	}
+}
+
+func isPkgFuncCall(call *ast.CallExpr, aliases map[string]bool, dotImport bool, funcName string, shadowed map[string]bool) bool {
+	switch fn := call.Fun.(type) {
+	case *ast.SelectorExpr:
+		ident, ok := fn.X.(*ast.Ident)
+		return ok && aliases[ident.Name] && !shadowed[ident.Name] && fn.Sel.Name == funcName
+	case *ast.Ident:
+		return dotImport && !shadowed[funcName] && fn.Name == funcName
+	default:
+		return false
+	}
+}
+
+func recordConformanceCalls(file *ast.File, graph *testCallGraph, pkgAliases map[string]bool, pkgDotImport bool) {
+	pkgName := ""
+	if file.Name != nil {
+		pkgName = file.Name.Name
+	}
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Recv != nil || fn.Body == nil || fn.Name == nil {
+			continue
+		}
+		key := pkgName + "." + fn.Name.Name
+		if isTestEntryFunc(fn) {
+			graph.entries[key] = true
+		}
+		shadowed := collectLocalNames(fn)
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			if (len(pkgAliases) > 0 || pkgDotImport) && isPkgFuncCall(call, pkgAliases, pkgDotImport, "Run", shadowed) {
+				graph.direct[key] = true
+				return true
+			}
+			if ident, ok := call.Fun.(*ast.Ident); ok && !shadowed[ident.Name] {
+				graph.calls[key] = append(graph.calls[key], pkgName+"."+ident.Name)
+			}
+			// Also capture helper functions passed directly to t.Run("name", helperFn).
+			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Run" && len(call.Args) == 2 {
+				if ident, ok := call.Args[1].(*ast.Ident); ok && !shadowed[ident.Name] {
+					graph.calls[key] = append(graph.calls[key], pkgName+"."+ident.Name)
+				}
+			}
+			return true
+		})
+	}
+}
+
+func isTestEntryFunc(fn *ast.FuncDecl) bool {
+	if fn.Recv != nil || fn.Body == nil || fn.Name == nil || fn.Type == nil {
+		return false
+	}
+	name := fn.Name.Name
+	if !strings.HasPrefix(name, "Test") || name == "TestMain" {
+		return false
+	}
+	if len(name) > 4 {
+		next := name[4]
+		if next >= 'a' && next <= 'z' {
+			return false
+		}
+	}
+	if fn.Type.Results != nil && len(fn.Type.Results.List) > 0 {
+		return false
+	}
+	if fn.Type.Params == nil {
+		return false
+	}
+	paramCount := 0
+	for _, field := range fn.Type.Params.List {
+		if len(field.Names) == 0 {
+			paramCount++
+		} else {
+			paramCount += len(field.Names)
+		}
+	}
+	return paramCount == 1
+}
+
+func collectLocalNames(fn *ast.FuncDecl) map[string]bool {
+	names := map[string]bool{}
+	record := func(ident *ast.Ident) {
+		if ident != nil && ident.Name != "" && ident.Name != "_" {
+			names[ident.Name] = true
+		}
+	}
+	if fn.Type != nil && fn.Type.Params != nil {
+		for _, field := range fn.Type.Params.List {
+			for _, name := range field.Names {
+				record(name)
+			}
+		}
+	}
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.ValueSpec:
+			for _, name := range node.Names {
+				record(name)
+			}
+		case *ast.AssignStmt:
+			if node.Tok == token.DEFINE {
+				for _, lhs := range node.Lhs {
+					if ident, ok := lhs.(*ast.Ident); ok {
+						record(ident)
+					}
+				}
+			}
+		case *ast.RangeStmt:
+			if node.Tok == token.DEFINE {
+				if ident, ok := node.Key.(*ast.Ident); ok {
+					record(ident)
+				}
+				if ident, ok := node.Value.(*ast.Ident); ok {
+					record(ident)
+				}
+			}
+		}
+		return true
+	})
+	return names
+}
+
+func checkStructJSONTags(node *ast.StructType, fset *token.FileSet, rel, from string) []violation {
+	if node.Fields == nil {
+		return nil
+	}
+	structHasJSONTag := false
+	for _, field := range node.Fields.List {
+		if field.Tag == nil {
+			continue
+		}
+		rawTag, err := strconv.Unquote(field.Tag.Value)
+		if err != nil {
+			continue
+		}
+		if _, ok := reflect.StructTag(rawTag).Lookup("json"); ok {
+			structHasJSONTag = true
+			break
+		}
+	}
+
+	var violations []violation
+	for _, field := range node.Fields.List {
+		var exportedNames []string
+		isAnonymous := len(field.Names) == 0
+		if isAnonymous {
+			typeName := embeddedFieldTypeName(field.Type)
+			if typeName != "" && ast.IsExported(typeName) {
+				exportedNames = append(exportedNames, typeName)
+			}
+		} else {
+			for _, name := range field.Names {
+				if name.IsExported() {
+					exportedNames = append(exportedNames, name.Name)
+				}
+			}
+		}
+		if len(exportedNames) == 0 {
+			continue
+		}
+
+		var (
+			jsonTag string
+			hasTag  bool
+		)
+		if field.Tag != nil {
+			if rawTag, err := strconv.Unquote(field.Tag.Value); err == nil {
+				jsonTag, hasTag = reflect.StructTag(rawTag).Lookup("json")
+			}
+		}
+
+		if hasTag {
+			if jsonTag == "-" {
+				continue
+			}
+			key := strings.Split(jsonTag, ",")[0]
+			if key == "" {
+				violations = append(violations, violation{
+					file:       rel,
+					line:       fset.Position(field.Tag.Pos()).Line,
+					from:       from,
+					importPath: fmt.Sprintf("json:%q", jsonTag),
+					reason:     "public JSON struct tags in core and tools must declare an explicit snake_case name",
+				})
+				continue
+			}
+			if !snakeCaseTagRe.MatchString(key) {
+				violations = append(violations, violation{
+					file:       rel,
+					line:       fset.Position(field.Tag.Pos()).Line,
+					from:       from,
+					importPath: fmt.Sprintf("json:%q", key),
+					reason:     "public JSON struct tags in core and tools must use snake_case",
+				})
+			}
+			continue
+		}
+
+		// Inside a JSON-tagged struct, an untagged exported named field falls back
+		// to its Go field name (which starts with an uppercase letter and violates snake_case).
+		if structHasJSONTag && !isAnonymous {
+			violations = append(violations, violation{
+				file:       rel,
+				line:       fset.Position(field.Pos()).Line,
+				from:       from,
+				importPath: exportedNames[0],
+				reason:     "exported fields in JSON-tagged core/tools structs must declare a snake_case json tag or json:\"-\"",
+			})
+		}
+	}
+	return violations
+}
+
+func embeddedFieldTypeName(expr ast.Expr) string {
+	switch t := expr.(type) {
+	case *ast.Ident:
+		return t.Name
+	case *ast.StarExpr:
+		return embeddedFieldTypeName(t.X)
+	case *ast.SelectorExpr:
+		return t.Sel.Name
+	case *ast.IndexExpr:
+		return embeddedFieldTypeName(t.X)
+	case *ast.IndexListExpr:
+		return embeddedFieldTypeName(t.X)
+	default:
+		return ""
+	}
 }
