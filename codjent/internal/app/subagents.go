@@ -82,6 +82,10 @@ type SessionSubagents struct {
 	closed         bool
 	execTools      []*exec.Tools
 	contextWindows map[string]int
+
+	closeStartOnce sync.Once
+	closeDone      chan struct{}
+	closeErr       error
 }
 
 // NewSessionSubagents constructs a session-scoped subagent host using built-in
@@ -230,25 +234,73 @@ func (h *SessionSubagents) Close(ctx context.Context) error {
 	if h == nil {
 		return nil
 	}
-	var closeErr error
-	if h.tools != nil {
-		closeErr = h.tools.Close(ctx)
-	} else if h.manager != nil {
-		closeErr = h.manager.Close(ctx)
-	}
+	h.closeStartOnce.Do(func() {
+		h.mu.Lock()
+		if h.closeDone == nil {
+			h.closeDone = make(chan struct{})
+		}
+		done := h.closeDone
+		h.mu.Unlock()
+
+		go func() {
+			var closeErr error
+			if h.tools != nil {
+				closeErr = h.tools.Close(context.Background())
+			} else if h.manager != nil {
+				closeErr = h.manager.Close(context.Background())
+			}
+
+			h.mu.Lock()
+			h.closed = true
+			execSets := h.execTools
+			h.execTools = nil
+			h.mu.Unlock()
+
+			for _, set := range execSets {
+				if set != nil {
+					closeErr = errors.Join(closeErr, set.Close(context.Background()))
+				}
+			}
+
+			h.closeErr = closeErr
+			close(done)
+		}()
+	})
 
 	h.mu.Lock()
-	h.closed = true
-	execSets := h.execTools
-	h.execTools = nil
+	done := h.closeDone
 	h.mu.Unlock()
 
-	for _, set := range execSets {
-		if set != nil {
-			closeErr = errors.Join(closeErr, set.Close(ctx))
-		}
+	select {
+	case <-done:
+		return h.closeErr
+	default:
 	}
-	return closeErr
+
+	select {
+	case <-done:
+		return h.closeErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (h *SessionSubagents) isCloseDone() bool {
+	if h == nil {
+		return true
+	}
+	h.mu.Lock()
+	done := h.closeDone
+	h.mu.Unlock()
+	if done == nil {
+		return false
+	}
+	select {
+	case <-done:
+		return true
+	default:
+		return false
+	}
 }
 
 func (h *SessionSubagents) setContextWindow(sessionID string, window int) {
@@ -618,6 +670,31 @@ func hasToolNamed(tools []tool.Tool, name string) bool {
 	return false
 }
 
+func (s *Service) hasActiveDrainingSubagents(threadID string) bool {
+	s.subagentsMu.Lock()
+	defer s.subagentsMu.Unlock()
+	return s.hasActiveDrainingSubagentsLocked(threadID)
+}
+
+func (s *Service) hasActiveDrainingSubagentsLocked(threadID string) bool {
+	draining := s.drainingSubagents[threadID]
+	if len(draining) == 0 {
+		return false
+	}
+	kept := draining[:0]
+	for _, host := range draining {
+		if !host.isCloseDone() {
+			kept = append(kept, host)
+		}
+	}
+	if len(kept) > 0 {
+		s.drainingSubagents[threadID] = kept
+		return true
+	}
+	delete(s.drainingSubagents, threadID)
+	return false
+}
+
 func (s *Service) subagentsForThread(thread *Thread) (*SessionSubagents, error) {
 	s.mu.RLock()
 	closed := s.closed
@@ -631,6 +708,10 @@ func (s *Service) subagentsForThread(thread *Thread) (*SessionSubagents, error) 
 	}
 
 	s.subagentsMu.Lock()
+	if s.hasActiveDrainingSubagentsLocked(thread.ID) {
+		s.subagentsMu.Unlock()
+		return nil, ErrThreadBusy
+	}
 	existing := s.subagents[thread.ID]
 	s.subagentsMu.Unlock()
 	if existing != nil {
@@ -656,7 +737,7 @@ func (s *Service) subagentsForThread(thread *Thread) (*SessionSubagents, error) 
 		cancel()
 		return nil, ErrClosed
 	}
-	if s.deleting[thread.ID] || s.updating[thread.ID] {
+	if s.deleting[thread.ID] || s.updating[thread.ID] || s.hasActiveDrainingSubagentsLocked(thread.ID) {
 		s.subagentsMu.Unlock()
 		s.mu.RUnlock()
 		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -686,31 +767,56 @@ func (s *Service) detachThreadSubagents(threadID string) *SessionSubagents {
 	return sub
 }
 
-// detachThreadSubagentsForCloseLocked moves a thread's subagent host from
-// s.subagents to s.closingSubagents and registers it on s.wg so Service.Close
-// waits for the in-progress close and still closes/reports the host if it fails
-// or shutdown proceeds early. Caller must hold s.mu.
-func (s *Service) detachThreadSubagentsForCloseLocked(threadID string) *SessionSubagents {
+// detachThreadSubagentsForCloseLocked moves a thread's subagent hosts from
+// s.subagents and s.drainingSubagents to s.closingSubagents and registers the
+// operation on s.wg so Service.Close waits for the in-progress close and still
+// closes/reports the hosts if it fails or shutdown proceeds early. Caller must
+// hold s.mu.
+func (s *Service) detachThreadSubagentsForCloseLocked(threadID string) []*SessionSubagents {
 	s.subagentsMu.Lock()
 	defer s.subagentsMu.Unlock()
 	sub := s.subagents[threadID]
-	if sub == nil {
+	draining := s.drainingSubagents[threadID]
+	if sub == nil && len(draining) == 0 {
 		return nil
 	}
 	delete(s.subagents, threadID)
+	delete(s.drainingSubagents, threadID)
 	if s.closingSubagents == nil {
 		s.closingSubagents = make(map[*SessionSubagents]struct{})
 	}
-	s.closingSubagents[sub] = struct{}{}
+	hosts := make([]*SessionSubagents, 0, len(draining)+1)
+	seen := make(map[*SessionSubagents]struct{}, len(draining)+1)
+	if sub != nil {
+		seen[sub] = struct{}{}
+		s.closingSubagents[sub] = struct{}{}
+		hosts = append(hosts, sub)
+	}
+	for _, host := range draining {
+		if host == nil {
+			continue
+		}
+		if _, ok := seen[host]; ok {
+			continue
+		}
+		seen[host] = struct{}{}
+		s.closingSubagents[host] = struct{}{}
+		hosts = append(hosts, host)
+	}
+	if len(hosts) == 0 {
+		return nil
+	}
 	s.wg.Add(1)
-	return sub
+	return hosts
 }
 
 // finishClosingThreadSubagentsLocked settles a detached host after Close
 // returns. On success, it forgets the host. On failure while the service is
-// still open, it reattaches the host to threadID. On failure after Service.Close
-// began, it leaves the host in s.closingSubagents so closeAllThreadSubagents
-// retries closing it and reports any error. Caller must hold s.mu.
+// still open, it moves the host into s.drainingSubagents so future runs reject
+// with ErrThreadBusy until the close finishes rather than reusing a closed
+// host. On failure after Service.Close began, it leaves the host in
+// s.closingSubagents so closeAllThreadSubagents retries closing it and reports
+// any error. Caller must hold s.mu.
 func (s *Service) finishClosingThreadSubagentsLocked(threadID string, sub *SessionSubagents, closeErr error) {
 	if sub == nil {
 		return
@@ -723,8 +829,11 @@ func (s *Service) finishClosingThreadSubagentsLocked(threadID string, sub *Sessi
 	}
 	if !s.closed {
 		delete(s.closingSubagents, sub)
-		if _, exists := s.subagents[threadID]; !exists {
-			s.subagents[threadID] = sub
+		if s.drainingSubagents == nil {
+			s.drainingSubagents = make(map[string][]*SessionSubagents)
+		}
+		if !slices.Contains(s.drainingSubagents[threadID], sub) {
+			s.drainingSubagents[threadID] = append(s.drainingSubagents[threadID], sub)
 		}
 	}
 }
@@ -742,27 +851,34 @@ func (s *Service) reattachThreadSubagents(threadID string, sub *SessionSubagents
 
 func (s *Service) closeAllThreadSubagents(ctx context.Context) error {
 	s.subagentsMu.Lock()
-	seen := make(map[*SessionSubagents]struct{}, len(s.subagents)+len(s.closingSubagents))
-	hosts := make([]*SessionSubagents, 0, len(s.subagents)+len(s.closingSubagents))
-	for _, host := range s.subagents {
+	total := len(s.subagents) + len(s.closingSubagents)
+	for _, draining := range s.drainingSubagents {
+		total += len(draining)
+	}
+	seen := make(map[*SessionSubagents]struct{}, total)
+	hosts := make([]*SessionSubagents, 0, total)
+	addHost := func(host *SessionSubagents) {
 		if host == nil {
-			continue
+			return
 		}
 		if _, ok := seen[host]; !ok {
 			seen[host] = struct{}{}
 			hosts = append(hosts, host)
+		}
+	}
+	for _, host := range s.subagents {
+		addHost(host)
+	}
+	for _, draining := range s.drainingSubagents {
+		for _, host := range draining {
+			addHost(host)
 		}
 	}
 	for host := range s.closingSubagents {
-		if host == nil {
-			continue
-		}
-		if _, ok := seen[host]; !ok {
-			seen[host] = struct{}{}
-			hosts = append(hosts, host)
-		}
+		addHost(host)
 	}
 	s.subagents = make(map[string]*SessionSubagents)
+	s.drainingSubagents = make(map[string][]*SessionSubagents)
 	s.closingSubagents = make(map[*SessionSubagents]struct{})
 	s.subagentsMu.Unlock()
 

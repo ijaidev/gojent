@@ -1997,7 +1997,6 @@ func TestManager_RunLoopReservesWorkspaceCleaningBeforeInspect(t *testing.T) {
 	inspectEntered := make(chan struct{})
 	inspectRelease := make(chan struct{})
 	var releaseOnce sync.Once
-	defer releaseOnce.Do(func() { close(inspectRelease) })
 
 	ws := &stubWorkspaceProvider{
 		prepareFn: func(_ context.Context, req subagent.WorkspaceRequest) (subagent.WorkspaceHandle, error) {
@@ -2060,7 +2059,14 @@ func TestManager_RunLoopReservesWorkspaceCleaningBeforeInspect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
-	defer func() { _ = m.Close(ctx) }()
+	defer func() {
+		releaseOnce.Do(func() { close(inspectRelease) })
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer closeCancel()
+		if closeErr := m.Close(closeCtx); closeErr != nil {
+			t.Errorf("Manager.Close: %v", closeErr)
+		}
+	}()
 
 	parentSnap, err := m.Spawn(ctx, subagent.SpawnInput{Profile: "parent", Prompt: "go", Background: true})
 	if err != nil {
@@ -2114,7 +2120,6 @@ func TestManager_RunLoopAutoCleanupBlocksInheritedChildResume(t *testing.T) {
 	cleanupEntered := make(chan struct{})
 	cleanupRelease := make(chan struct{})
 	var releaseOnce sync.Once
-	defer releaseOnce.Do(func() { close(cleanupRelease) })
 
 	ws := &stubWorkspaceProvider{
 		prepareFn: func(_ context.Context, req subagent.WorkspaceRequest) (subagent.WorkspaceHandle, error) {
@@ -2208,7 +2213,14 @@ func TestManager_RunLoopAutoCleanupBlocksInheritedChildResume(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
-	defer func() { _ = m.Close(ctx) }()
+	defer func() {
+		releaseOnce.Do(func() { close(cleanupRelease) })
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer closeCancel()
+		if closeErr := m.Close(closeCtx); closeErr != nil {
+			t.Errorf("Manager.Close: %v", closeErr)
+		}
+	}()
 
 	parentSnap, err := m.Spawn(ctx, subagent.SpawnInput{Profile: "parent", Prompt: "go", Background: true})
 	if err != nil {
@@ -2255,5 +2267,244 @@ func TestManager_RunLoopAutoCleanupBlocksInheritedChildResume(t *testing.T) {
 	// After parent auto-cleanup completes, resuming the inherited child must remain blocked.
 	if _, err := m.Send(ctx, subagent.SendInput{SubagentID: childID, Prompt: "resume after auto-cleanup"}); !errors.Is(err, subagent.ErrInvalidInput) {
 		t.Fatalf("Send after runLoop auto-cleanup err = %v, want ErrInvalidInput", err)
+	}
+}
+
+func TestManager_CanceledWakeRollbackFailureRemainsRetryable(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	wtPath1 := t.TempDir()
+	wtPath2 := t.TempDir()
+	var prepareCalls atomic.Int32
+	var cleanupCalls atomic.Int32
+	var failSecondCleanup atomic.Bool
+	failSecondCleanup.Store(true)
+	rollbackErr := errors.New("rollback cleanup failed")
+
+	wakeBuildEntered := make(chan struct{})
+	var wakeBuildOnce sync.Once
+
+	ws := &stubWorkspaceProvider{
+		prepareFn: func(_ context.Context, _ subagent.WorkspaceRequest) (subagent.WorkspaceHandle, error) {
+			n := prepareCalls.Add(1)
+			path := wtPath1
+			if n >= 2 {
+				path = wtPath2
+			}
+			return subagent.WorkspaceHandle{
+				Mode:         subagent.WorkspaceWorktree,
+				Path:         path,
+				ResolvedPath: path,
+				WorktreeRoot: path,
+				Isolated:     true,
+			}, nil
+		},
+		inspectFn: func(_ context.Context, handle subagent.WorkspaceHandle) (subagent.WorkspaceSummary, error) {
+			return subagent.WorkspaceSummary{Path: handle.Path, Summary: "clean"}, nil
+		},
+		cleanupFn: func(_ context.Context, _ subagent.WorkspaceHandle) error {
+			n := cleanupCalls.Add(1)
+			if n == 2 && failSecondCleanup.Load() {
+				return rollbackErr
+			}
+			return nil
+		},
+	}
+
+	m, err := subagent.NewManager(subagent.ManagerConfig{
+		Workspace: ws,
+		ToolBuilder: func(buildCtx context.Context, _ subagent.ToolBuildRequest) ([]tool.Tool, error) {
+			if prepareCalls.Load() >= 2 {
+				wakeBuildOnce.Do(func() { close(wakeBuildEntered) })
+				<-buildCtx.Done()
+			}
+			return nil, nil
+		},
+		Profiles: []subagent.Profile{{
+			Name:      "wt",
+			Workspace: subagent.WorkspaceWorktree,
+			Model: &scriptModel{steps: []modelStep{
+				finalText("turn-1"),
+				finalText("turn-2-should-not-run"),
+			}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer closeCancel()
+		if closeErr := m.Close(closeCtx); closeErr != nil {
+			t.Errorf("Manager.Close: %v", closeErr)
+		}
+	}()
+
+	snap, err := m.Spawn(ctx, subagent.SpawnInput{Profile: "wt", Prompt: "turn 1"})
+	if err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+	if cleanupCalls.Load() != 1 {
+		t.Fatalf("cleanupCalls after turn 1 = %d, want 1", cleanupCalls.Load())
+	}
+
+	sendErrCh := make(chan error, 1)
+	go func() {
+		_, sendErr := m.Send(ctx, subagent.SendInput{SubagentID: snap.SubagentID, Prompt: "wake turn 2"})
+		sendErrCh <- sendErr
+	}()
+
+	select {
+	case <-wakeBuildEntered:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for wake ToolBuilder: %v", ctx.Err())
+	}
+
+	if _, err := m.Cancel(snap.SubagentID); err != nil {
+		t.Fatalf("Cancel: %v", err)
+	}
+
+	sendErr := <-sendErrCh
+	if !errors.Is(sendErr, subagent.ErrSubagentCanceled) {
+		t.Fatalf("Send err = %v, want ErrSubagentCanceled", sendErr)
+	}
+	if !errors.Is(sendErr, rollbackErr) {
+		t.Fatalf("Send err = %v, want wrapped rollback cleanup err %v", sendErr, rollbackErr)
+	}
+
+	// Subsequent Send must fail closed instead of running in a partially rolled-back worktree.
+	if _, err := m.Send(ctx, subagent.SendInput{SubagentID: snap.SubagentID, Prompt: "after failed rollback"}); !errors.Is(err, subagent.ErrInvalidInput) {
+		t.Fatalf("Send after failed wake rollback err = %v, want ErrInvalidInput", err)
+	}
+
+	// Retry CleanupWorkspace succeeds once the underlying cleanup error resolves.
+	failSecondCleanup.Store(false)
+	cleaned, err := m.CleanupWorkspace(ctx, snap.SubagentID)
+	if err != nil {
+		t.Fatalf("CleanupWorkspace retry: %v", err)
+	}
+	if cleaned.WorkspaceSummary != "cleaned" {
+		t.Fatalf("cleaned snapshot = %+v, want WorkspaceSummary=cleaned", cleaned)
+	}
+}
+
+func TestManager_CleanedParentPrunedStillBlocksInheritedChildSend(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	wtPath := t.TempDir()
+	ws := &stubWorkspaceProvider{
+		prepareFn: func(_ context.Context, req subagent.WorkspaceRequest) (subagent.WorkspaceHandle, error) {
+			if req.Mode == subagent.WorkspaceWorktree {
+				return subagent.WorkspaceHandle{
+					Mode:         subagent.WorkspaceWorktree,
+					Path:         wtPath,
+					ResolvedPath: wtPath,
+					WorktreeRoot: wtPath,
+					Isolated:     true,
+				}, nil
+			}
+			return subagent.WorkspaceHandle{
+				Mode:         subagent.WorkspaceInherit,
+				Path:         wtPath,
+				ResolvedPath: wtPath,
+				Isolated:     false,
+			}, nil
+		},
+		inspectFn: func(_ context.Context, handle subagent.WorkspaceHandle) (subagent.WorkspaceSummary, error) {
+			return subagent.WorkspaceSummary{
+				Path:    handle.Path,
+				Dirty:   true,
+				Summary: "1 dirty file(s)",
+			}, nil
+		},
+	}
+
+	childEntered := make(chan struct{})
+	childRelease := make(chan struct{})
+	var releaseChildOnce sync.Once
+	childIDCh := make(chan string, 1)
+	var m *subagent.Manager
+
+	parentModel := &scriptModel{steps: []modelStep{{
+		run: func(runCtx context.Context, _ *llm.Request) (*llm.Response, error) {
+			childSnap, err := m.Spawn(runCtx, subagent.SpawnInput{Profile: "child", Prompt: "child 1", Background: true})
+			if err != nil {
+				return nil, err
+			}
+			childIDCh <- childSnap.SubagentID
+			return textResponse("parent done"), nil
+		},
+	}}}
+	childModel := &scriptModel{steps: []modelStep{
+		{run: func(runCtx context.Context, _ *llm.Request) (*llm.Response, error) {
+			close(childEntered)
+			select {
+			case <-childRelease:
+				return textResponse("child done"), nil
+			case <-runCtx.Done():
+				return nil, runCtx.Err()
+			}
+		}},
+		finalText("child turn 2 must be blocked"),
+	}}
+
+	var err error
+	m, err = subagent.NewManager(subagent.ManagerConfig{
+		MaxFinished: 2,
+		Workspace:   ws,
+		Profiles: []subagent.Profile{
+			{Name: "parent", Model: parentModel, Workspace: subagent.WorkspaceWorktree, AllowNested: true},
+			{Name: "child", Model: childModel, Workspace: subagent.WorkspaceInherit},
+			{Name: "other", Model: &scriptModel{steps: []modelStep{finalText("other done")}}, Workspace: subagent.WorkspaceInherit},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() {
+		releaseChildOnce.Do(func() { close(childRelease) })
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer closeCancel()
+		if closeErr := m.Close(closeCtx); closeErr != nil {
+			t.Errorf("Manager.Close: %v", closeErr)
+		}
+	}()
+
+	parentSnap, err := m.Spawn(ctx, subagent.SpawnInput{Profile: "parent", Prompt: "go"})
+	if err != nil {
+		t.Fatalf("Spawn parent: %v", err)
+	}
+	childID := <-childIDCh
+	select {
+	case <-childEntered:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for child start: %v", ctx.Err())
+	}
+
+	// Child finishes AFTER parent so parent has the older finishedAt.
+	releaseChildOnce.Do(func() { close(childRelease) })
+	if _, err := m.Wait(ctx, subagent.WaitInput{SubagentIDs: []string{childID}, Timeout: 2 * time.Second}); err != nil {
+		t.Fatalf("Wait child: %v", err)
+	}
+
+	if _, err := m.CleanupWorkspace(ctx, parentSnap.SubagentID); err != nil {
+		t.Fatalf("CleanupWorkspace parent: %v", err)
+	}
+
+	// Spawning one more finished subagent with MaxFinished=2 evicts parent (oldest) while keeping child.
+	if _, err := m.Spawn(ctx, subagent.SpawnInput{Profile: "other", Prompt: "evict parent"}); err != nil {
+		t.Fatalf("Spawn other: %v", err)
+	}
+	if _, err := m.Status(parentSnap.SubagentID); !errors.Is(err, subagent.ErrSubagentNotFound) {
+		t.Fatalf("Status(parent) err = %v, want ErrSubagentNotFound (evicted)", err)
+	}
+	if _, err := m.Status(childID); err != nil {
+		t.Fatalf("Status(child) err = %v, want tracked child", err)
+	}
+
+	if _, err := m.Send(ctx, subagent.SendInput{SubagentID: childID, Prompt: "resume after parent pruned"}); !errors.Is(err, subagent.ErrInvalidInput) {
+		t.Fatalf("Send(child) after cleaned parent pruned err = %v, want ErrInvalidInput", err)
 	}
 }

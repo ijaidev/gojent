@@ -173,6 +173,8 @@ type Manager struct {
 	reservedActive  int
 	reservedSpawns  int
 
+	waitScanHook func()
+
 	wg sync.WaitGroup
 }
 
@@ -199,6 +201,11 @@ func subagentContextFromContext(ctx context.Context) (subagentContextValue, bool
 }
 
 type runCompletion struct {
+	done     chan struct{}
+	snapshot Snapshot
+}
+
+type cleanCompletion struct {
 	done     chan struct{}
 	snapshot Snapshot
 }
@@ -259,7 +266,7 @@ type managedSubagent struct {
 	wakeCanceled    bool
 	wakeDone        chan struct{}
 	wakeCancel      context.CancelCauseFunc
-	cleanDone       chan struct{}
+	cleanResult     *cleanCompletion
 	cancelRequested bool
 	lifeCtx         context.Context
 	lifeCancel      context.CancelCauseFunc
@@ -773,7 +780,18 @@ func (m *Manager) Send(ctx context.Context, input SendInput) (Snapshot, error) {
 		m.reservedActive++
 		m.mu.Unlock()
 
-		rollbackWake := func(origErr error) error {
+		var wsHandle WorkspaceHandle
+		var wsErr error
+		cleanupWakeWorkspace := func() error {
+			if !needReprepare || m.cfg.Workspace == nil {
+				return nil
+			}
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), defaultCleanupTimeout)
+			defer cancel()
+			return m.cfg.Workspace.Cleanup(cleanupCtx, wsHandle)
+		}
+
+		rollbackWake := func(origErr, cleanupErr error) error {
 			m.mu.Lock()
 			m.reservedActive--
 			s.waking = false
@@ -783,24 +801,41 @@ func (m *Manager) Send(ctx context.Context, input SendInput) (Snapshot, error) {
 			if s.wakeDone == wakeCh {
 				s.wakeDone = nil
 			}
+			if cleanupErr != nil {
+				s.workspace = wsHandle
+				s.workspace.Retained = true
+				s.workspaceActive = true
+				s.workspaceCleaned = true
+				s.workspaceDirty = false
+				s.workspaceCommits = 0
+				s.workspaceSummary = fmt.Sprintf("cleanup failed (retryable): %v", cleanupErr)
+				s.updatedAt = time.Now()
+			}
 			closed := m.closed
 			m.mu.Unlock()
 			wakeCancel(nil)
 			close(wakeCh)
-			if closed {
-				return ErrClosed
+			var abortErr error
+			switch {
+			case closed:
+				abortErr = ErrClosed
+			case wasWakeCanceled:
+				abortErr = ErrSubagentCanceled
+			default:
+				abortErr = origErr
 			}
-			if wasWakeCanceled {
-				return ErrSubagentCanceled
+			if cleanupErr != nil {
+				if abortErr != nil {
+					return errors.Join(abortErr, cleanupErr)
+				}
+				return cleanupErr
 			}
-			return origErr
+			return abortErr
 		}
 
-		var wsHandle WorkspaceHandle
-		var wsErr error
 		if needReprepare {
 			if m.cfg.Workspace == nil {
-				return Snapshot{}, rollbackWake(ErrWorktreeUnsupported)
+				return Snapshot{}, rollbackWake(ErrWorktreeUnsupported, nil)
 			}
 			wsHandle, wsErr = m.cfg.Workspace.Prepare(wakeCtx, WorkspaceRequest{
 				SubagentID: s.id,
@@ -808,7 +843,7 @@ func (m *Manager) Send(ctx context.Context, input SendInput) (Snapshot, error) {
 				Mode:       WorkspaceWorktree,
 			})
 			if wsErr != nil {
-				return Snapshot{}, rollbackWake(wsErr)
+				return Snapshot{}, rollbackWake(wsErr, nil)
 			}
 		}
 
@@ -817,32 +852,22 @@ func (m *Manager) Send(ctx context.Context, input SendInput) (Snapshot, error) {
 			var toolErr error
 			rebuiltTools, toolErr = m.resolveChildTools(wakeCtx, s.id, s.parentSessionID, s.profile, wsHandle)
 			if toolErr != nil {
-				cleanupCtx, cancel := context.WithTimeout(context.Background(), defaultCleanupTimeout)
-				_ = m.cfg.Workspace.Cleanup(cleanupCtx, wsHandle)
-				cancel()
-				return Snapshot{}, rollbackWake(toolErr)
+				cleanupErr := cleanupWakeWorkspace()
+				return Snapshot{}, rollbackWake(toolErr, cleanupErr)
 			}
 		}
 
 		m.mu.Lock()
 		if m.closed || s.wakeCanceled {
 			m.mu.Unlock()
-			if needReprepare {
-				cleanupCtx, cancel := context.WithTimeout(context.Background(), defaultCleanupTimeout)
-				_ = m.cfg.Workspace.Cleanup(cleanupCtx, wsHandle)
-				cancel()
-			}
-			return Snapshot{}, rollbackWake(ErrSubagentCanceled)
+			cleanupErr := cleanupWakeWorkspace()
+			return Snapshot{}, rollbackWake(ErrSubagentCanceled, cleanupErr)
 		}
 		// Another caller or cleanup may have modified s while we were unlocked.
 		if s.active || s.exiting || s.workspaceCleaning || s.workspaceCleaned {
 			m.mu.Unlock()
-			if needReprepare {
-				cleanupCtx, cancel := context.WithTimeout(context.Background(), defaultCleanupTimeout)
-				_ = m.cfg.Workspace.Cleanup(cleanupCtx, wsHandle)
-				cancel()
-			}
-			if rbErr := rollbackWake(nil); rbErr != nil {
+			cleanupErr := cleanupWakeWorkspace()
+			if rbErr := rollbackWake(nil, cleanupErr); rbErr != nil {
 				return Snapshot{}, rbErr
 			}
 			continue
@@ -958,6 +983,9 @@ func (m *Manager) Wait(ctx context.Context, input WaitInput) (WaitResult, error)
 	scan, err := m.scanWaitTargets(ids, nil)
 	if err != nil {
 		return WaitResult{}, err
+	}
+	if m.waitScanHook != nil {
+		m.waitScanHook()
 	}
 
 	if (mode == "any" && scan.anyDone) || (mode == "all" && scan.allDone) {
@@ -1278,10 +1306,10 @@ func (m *Manager) CleanupWorkspace(ctx context.Context, id string) (Snapshot, er
 		return Snapshot{}, ErrWorkspaceActive
 	}
 	handle := s.workspace
-	cleanCh := make(chan struct{})
+	cleanRes := &cleanCompletion{done: make(chan struct{})}
 	s.exiting = true
 	s.workspaceCleaning = true
-	s.cleanDone = cleanCh
+	s.cleanResult = cleanRes
 	m.mu.Unlock()
 
 	var cleanupErr error
@@ -1292,8 +1320,8 @@ func (m *Manager) CleanupWorkspace(ctx context.Context, id string) (Snapshot, er
 	m.mu.Lock()
 	s.exiting = false
 	s.workspaceCleaning = false
-	if s.cleanDone == cleanCh {
-		s.cleanDone = nil
+	if s.cleanResult == cleanRes {
+		s.cleanResult = nil
 	}
 	if cleanupErr != nil {
 		if errors.Is(cleanupErr, errPartialWorkspaceCleanup) {
@@ -1302,9 +1330,11 @@ func (m *Manager) CleanupWorkspace(ctx context.Context, id string) (Snapshot, er
 			s.workspaceCleaned = true
 			s.workspaceSummary = fmt.Sprintf("cleanup failed (retryable): %v", cleanupErr)
 			s.updatedAt = time.Now()
+			m.propagateCleanedToDescendantsLocked(s)
 		}
+		cleanRes.snapshot = s.snapshotLocked()
 		m.mu.Unlock()
-		close(cleanCh)
+		close(cleanRes.done)
 		return Snapshot{}, cleanupErr
 	}
 	s.workspace.Retained = false
@@ -1314,9 +1344,11 @@ func (m *Manager) CleanupWorkspace(ctx context.Context, id string) (Snapshot, er
 	s.workspaceCommits = 0
 	s.workspaceSummary = "cleaned"
 	s.updatedAt = time.Now()
+	m.propagateCleanedToDescendantsLocked(s)
 	snap := s.snapshotLocked()
+	cleanRes.snapshot = snap
 	m.mu.Unlock()
-	close(cleanCh)
+	close(cleanRes.done)
 
 	s.emitEvent(Event{
 		Kind:     EventUpdated,
@@ -1582,6 +1614,9 @@ func (m *Manager) runLoop(s *managedSubagent, prompt string, curTurn *queuedTurn
 			s.workspaceDirty = wsSummary.Dirty
 			s.workspaceCommits = wsSummary.CommitsAhead
 			s.workspaceSummary = wsSummary.Summary
+			if !wsActive || wsCleaned {
+				m.propagateCleanedToDescendantsLocked(s)
+			}
 		}
 		finishedAt := time.Now()
 		s.finishedAt = &finishedAt
@@ -1639,9 +1674,6 @@ func (m *Manager) runLoop(s *managedSubagent, prompt string, curTurn *queuedTurn
 				qt.err = drainedErr
 			}
 		}
-		m.pruneFinishedLocked()
-		m.mu.Unlock()
-
 		if activeTurn != nil {
 			close(activeTurn.done)
 		}
@@ -1651,6 +1683,8 @@ func (m *Manager) runLoop(s *managedSubagent, prompt string, curTurn *queuedTurn
 		if runDone != nil {
 			close(runDone.done)
 		}
+		m.pruneFinishedLocked()
+		m.mu.Unlock()
 		return
 	}
 }
@@ -2097,6 +2131,41 @@ func (m *Manager) checkAncestorWorktreeStateLocked(startID, childDir string) err
 	return nil
 }
 
+func (m *Manager) propagateCleanedToDescendantsLocked(root *managedSubagent) {
+	if root == nil || root.workspace.Mode != WorkspaceWorktree {
+		return
+	}
+	wtDir := worktreeDir(root.workspace)
+	visited := map[string]bool{root.id: true}
+	queue := []*managedSubagent{root}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, childID := range cur.children {
+			if visited[childID] {
+				continue
+			}
+			visited[childID] = true
+			if child := m.subagents[childID]; child != nil {
+				queue = append(queue, child)
+			}
+		}
+		for candidateID, candidate := range m.subagents {
+			if !visited[candidateID] && (candidate.parentSubagentID == cur.id || candidate.lineageParentID == cur.id) {
+				visited[candidateID] = true
+				queue = append(queue, candidate)
+			}
+		}
+		if cur == root || cur.workspace.Mode != WorkspaceInherit {
+			continue
+		}
+		descDir := workspacePathForHandle(cur.workspace)
+		if wtDir == "" || descDir == "" || pathWithinDir(wtDir, descDir) {
+			cur.workspaceCleaned = true
+		}
+	}
+}
+
 func (m *Manager) hasActiveDescendantInWorktreeLocked(root *managedSubagent, wsHandle WorkspaceHandle) bool {
 	wtDir := worktreeDir(wsHandle)
 	if wtDir == "" {
@@ -2147,10 +2216,12 @@ func pathWithinDir(baseDir, targetPath string) bool {
 }
 
 type waitTarget struct {
-	id          string
-	running     bool
-	runDone     *runCompletion
-	initialSnap Snapshot
+	id             string
+	running        bool
+	waitingCleanup bool
+	runDone        *runCompletion
+	cleanResult    *cleanCompletion
+	initialSnap    Snapshot
 }
 
 type waitScanResult struct {
@@ -2170,47 +2241,90 @@ func (m *Manager) scanWaitTargets(ids []string, prev []waitTarget) (waitScanResu
 		allDone:   true,
 	}
 	for i, id := range ids {
-		s := m.subagents[id]
-		if s == nil {
-			if prev == nil {
-				return waitScanResult{}, fmt.Errorf("%w: %s", ErrSubagentNotFound, id)
-			}
-			snap := prev[i].initialSnap
-			if prev[i].runDone != nil && isChannelClosed(prev[i].runDone.done) {
-				snap = prev[i].runDone.snapshot
-			}
+		if i < len(prev) && !prev[i].waitingCleanup && prev[i].runDone != nil && isChannelClosed(prev[i].runDone.done) {
 			res.targets[i] = waitTarget{
 				id:          id,
 				running:     false,
 				runDone:     prev[i].runDone,
-				initialSnap: snap,
+				initialSnap: prev[i].runDone.snapshot,
+			}
+			res.anyDone = true
+			continue
+		}
+		if i < len(prev) && prev[i].waitingCleanup && prev[i].cleanResult != nil && isChannelClosed(prev[i].cleanResult.done) {
+			snap := prev[i].cleanResult.snapshot
+			if s := m.subagents[id]; s != nil {
+				snap = s.snapshotLocked()
+			}
+			res.targets[i] = waitTarget{
+				id:             id,
+				running:        false,
+				waitingCleanup: true,
+				cleanResult:    prev[i].cleanResult,
+				initialSnap:    snap,
+			}
+			res.anyDone = true
+			continue
+		}
+
+		s := m.subagents[id]
+		if s == nil {
+			if i >= len(prev) {
+				return waitScanResult{}, fmt.Errorf("%w: %s", ErrSubagentNotFound, id)
+			}
+			snap := prev[i].initialSnap
+			if prev[i].waitingCleanup {
+				if prev[i].cleanResult != nil && isChannelClosed(prev[i].cleanResult.done) {
+					snap = prev[i].cleanResult.snapshot
+				}
+			} else if prev[i].runDone != nil && isChannelClosed(prev[i].runDone.done) {
+				snap = prev[i].runDone.snapshot
+			}
+			res.targets[i] = waitTarget{
+				id:             id,
+				running:        false,
+				waitingCleanup: prev[i].waitingCleanup,
+				runDone:        prev[i].runDone,
+				cleanResult:    prev[i].cleanResult,
+				initialSnap:    snap,
 			}
 			res.anyDone = true
 			continue
 		}
 		running := s.active || s.exiting || s.waking || s.workspaceCleaning
 		var ch chan struct{}
+		waitingCleanup := false
+		var runDone *runCompletion
+		var cleanRes *cleanCompletion
 		if running {
 			switch {
 			case s.active:
 				if s.runDone != nil {
 					ch = s.runDone.done
+					runDone = s.runDone
 				}
 			case s.waking:
 				ch = s.wakeDone
-			case s.workspaceCleaning && s.cleanDone != nil:
-				ch = s.cleanDone
+			case s.workspaceCleaning && s.cleanResult != nil:
+				waitingCleanup = true
+				cleanRes = s.cleanResult
+				ch = s.cleanResult.done
 			case s.exiting:
 				if s.runDone != nil {
 					ch = s.runDone.done
+					runDone = s.runDone
 				}
 			}
+		} else {
+			runDone = s.runDone
 		}
 		res.targets[i] = waitTarget{
-			id:          id,
-			running:     running,
-			runDone:     s.runDone,
-			initialSnap: s.snapshotLocked(),
+			id:             id,
+			running:        running,
+			waitingCleanup: waitingCleanup,
+			runDone:        runDone,
+			cleanResult:    cleanRes,
+			initialSnap:    s.snapshotLocked(),
 		}
 		if !running {
 			res.anyDone = true
@@ -2224,7 +2338,7 @@ func (m *Manager) scanWaitTargets(ids []string, prev []waitTarget) (waitScanResu
 	return res, nil
 }
 
-func (m *Manager) buildWaitResult(targets []waitTarget, mode string, timedOut bool) WaitResult {
+func (m *Manager) buildWaitResult(targets []waitTarget, mode string, timerExpired bool) WaitResult {
 	m.mu.Lock()
 	snapshots := make([]Snapshot, 0, len(targets))
 	completedIDs := make([]string, 0, len(targets))
@@ -2234,11 +2348,26 @@ func (m *Manager) buildWaitResult(targets []waitTarget, mode string, timedOut bo
 		stillBusy := false
 		s := m.subagents[target.id]
 		if target.running && s != nil && (s.active || s.exiting || s.waking || s.workspaceCleaning) {
-			stillBusy = true
+			if target.waitingCleanup {
+				if target.cleanResult == nil || !isChannelClosed(target.cleanResult.done) {
+					stillBusy = true
+				}
+			} else if target.runDone == nil || !isChannelClosed(target.runDone.done) {
+				stillBusy = true
+			}
 		}
 		switch {
 		case !target.running:
 			snap = target.initialSnap
+		case target.waitingCleanup:
+			switch {
+			case s != nil:
+				snap = s.snapshotLocked()
+			case target.cleanResult != nil && isChannelClosed(target.cleanResult.done):
+				snap = target.cleanResult.snapshot
+			default:
+				snap = target.initialSnap
+			}
 		case stillBusy:
 			snap = s.snapshotLocked()
 		case target.runDone != nil && isChannelClosed(target.runDone.done):
@@ -2256,6 +2385,14 @@ func (m *Manager) buildWaitResult(targets []waitTarget, mode string, timedOut bo
 		}
 	}
 	m.mu.Unlock()
+
+	var conditionSatisfied bool
+	if mode == "any" {
+		conditionSatisfied = len(completedIDs) > 0
+	} else {
+		conditionSatisfied = len(completedIDs) == len(targets)
+	}
+	timedOut := timerExpired && !conditionSatisfied
 
 	res := WaitResult{
 		Mode:         mode,

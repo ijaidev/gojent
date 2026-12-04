@@ -299,6 +299,9 @@ func (p *GitWorktreeProvider) Cleanup(ctx context.Context, handle WorkspaceHandl
 	if wtDir != "" {
 		if _, statErr := os.Stat(wtDir); statErr == nil {
 			if _, err := gitOutput(ctx, topLevel, "worktree", "remove", "--force", wtDir); err != nil {
+				if _, missingErr := os.Stat(wtDir); errors.Is(missingErr, os.ErrNotExist) {
+					return fmt.Errorf("subagent: remove git worktree (%w): %w", errPartialWorkspaceCleanup, err)
+				}
 				return fmt.Errorf("subagent: remove git worktree: %w", err)
 			}
 			wtRemovedOrMissing = true

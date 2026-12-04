@@ -71,6 +71,7 @@ type Service struct {
 	// holding either lock.
 	subagentsMu          sync.Mutex
 	subagents            map[string]*SessionSubagents
+	drainingSubagents    map[string][]*SessionSubagents
 	closingSubagents     map[*SessionSubagents]struct{}
 	subagentCloseTimeout time.Duration
 
@@ -184,9 +185,10 @@ func New(cfg Config) (*Service, error) {
 		workspaces: map[workspaceKey]*workspaceTools{
 			{cwd: workspace}: {tools: tools, execTools: execTools},
 		},
-		subagents:        make(map[string]*SessionSubagents),
-		closingSubagents: make(map[*SessionSubagents]struct{}),
-		processes:        processes,
+		subagents:         make(map[string]*SessionSubagents),
+		drainingSubagents: make(map[string][]*SessionSubagents),
+		closingSubagents:  make(map[*SessionSubagents]struct{}),
+		processes:         processes,
 	}, nil
 }
 
@@ -374,11 +376,11 @@ func (s *Service) UpdateThread(ctx context.Context, id string, input UpdateThrea
 		s.mu.Unlock()
 		return nil, err
 	}
-	var staleSubagents *SessionSubagents
+	var staleSubagents []*SessionSubagents
 	if workspaceChanged {
 		staleSubagents = s.detachThreadSubagentsForCloseLocked(id)
 	}
-	if staleSubagents == nil {
+	if len(staleSubagents) == 0 {
 		err = s.store.UpdateThread(ctx, thread)
 		s.mu.Unlock()
 		if err != nil {
@@ -397,11 +399,18 @@ func (s *Service) UpdateThread(ctx context.Context, id string, input UpdateThrea
 	}()
 
 	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.closeTimeout())
-	closeErr := staleSubagents.Close(closeCtx)
+	closeErrs := make([]error, len(staleSubagents))
+	var closeErr error
+	for i, sub := range staleSubagents {
+		closeErrs[i] = sub.Close(closeCtx)
+		closeErr = errors.Join(closeErr, closeErrs[i])
+	}
 	cancel()
 
 	s.mu.Lock()
-	s.finishClosingThreadSubagentsLocked(id, staleSubagents, closeErr)
+	for i, sub := range staleSubagents {
+		s.finishClosingThreadSubagentsLocked(id, sub, closeErrs[i])
+	}
 	if closeErr != nil {
 		s.mu.Unlock()
 		return nil, fmt.Errorf("app: close thread subagents: %w", closeErr)
@@ -585,10 +594,10 @@ func (s *Service) DeleteThread(ctx context.Context, id string) error {
 		return ErrThreadBusy
 	}
 	s.deleting[id] = true
-	sub := s.detachThreadSubagentsForCloseLocked(id)
+	subs := s.detachThreadSubagentsForCloseLocked(id)
 	s.mu.Unlock()
 
-	if sub != nil {
+	if len(subs) > 0 {
 		defer s.wg.Done()
 	}
 	defer func() {
@@ -597,12 +606,19 @@ func (s *Service) DeleteThread(ctx context.Context, id string) error {
 		s.mu.Unlock()
 	}()
 
-	if sub != nil {
+	if len(subs) > 0 {
 		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.closeTimeout())
-		closeErr := sub.Close(closeCtx)
+		closeErrs := make([]error, len(subs))
+		var closeErr error
+		for i, sub := range subs {
+			closeErrs[i] = sub.Close(closeCtx)
+			closeErr = errors.Join(closeErr, closeErrs[i])
+		}
 		cancel()
 		s.mu.Lock()
-		s.finishClosingThreadSubagentsLocked(id, sub, closeErr)
+		for i, sub := range subs {
+			s.finishClosingThreadSubagentsLocked(id, sub, closeErrs[i])
+		}
 		if closeErr != nil {
 			s.mu.Unlock()
 			return fmt.Errorf("app: close thread subagents: %w", closeErr)
