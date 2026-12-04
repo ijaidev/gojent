@@ -7,6 +7,7 @@ import (
 	"github.com/ijaidev/gojent/core/tool"
 	"github.com/ijaidev/gojent/tools/exec"
 	"github.com/ijaidev/gojent/tools/fs"
+	"github.com/ijaidev/gojent/tools/subagent"
 	"github.com/ijaidev/gojent/tools/task"
 	"github.com/ijaidev/gojent/tools/web"
 )
@@ -63,6 +64,21 @@ func NewExecTools(cfg exec.ManagerConfig) (*exec.Tools, error) {
 		return nil, err
 	}
 	return tools, nil
+}
+
+// NewSubagentTools returns the managed subagent lifecycle tools. The caller owns
+// the returned set and must close it to stop active subagents.
+func NewSubagentTools(cfg subagent.ManagerConfig) (*subagent.Tools, error) {
+	manager, err := subagent.NewManager(cfg)
+	if err != nil {
+		return nil, err
+	}
+	subagentTools, err := subagent.NewTools(manager)
+	if err != nil {
+		_ = manager.Close(context.Background())
+		return nil, err
+	}
+	return subagentTools, nil
 }
 
 // StandardTaskTools returns an in-memory task tracker and its associated tools.

@@ -1,0 +1,342 @@
+package subagent
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	osExec "os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+const defaultWorktreeBranchPrefix = "gojent-subagent/"
+
+// GitWorktreeConfig configures GitWorktreeProvider.
+type GitWorktreeConfig struct {
+	// RepoDir is the path to the base git repository. Required.
+	RepoDir string
+	// WorktreeRoot is the parent directory where isolated worktrees are created.
+	// Defaults to filepath.Join(os.TempDir(), "gojent-worktrees").
+	WorktreeRoot string
+	// BranchPrefix is prepended to the subagent ID to form temporary branch names.
+	// Defaults to "gojent-subagent/".
+	BranchPrefix string
+}
+
+// GitWorktreeProvider implements WorkspaceProvider using real git worktrees.
+type GitWorktreeProvider struct {
+	repoDir      string
+	worktreeRoot string
+	branchPrefix string
+}
+
+var _ WorkspaceProvider = (*GitWorktreeProvider)(nil)
+
+// NewGitWorktreeProvider validates cfg and returns a GitWorktreeProvider.
+func NewGitWorktreeProvider(cfg GitWorktreeConfig) (*GitWorktreeProvider, error) {
+	repo := strings.TrimSpace(cfg.RepoDir)
+	if repo == "" {
+		return nil, fmt.Errorf("%w: repo directory is required", ErrInvalidInput)
+	}
+	absRepo, err := filepath.Abs(filepath.Clean(repo))
+	if err != nil {
+		return nil, fmt.Errorf("subagent: resolve repo directory: %w", err)
+	}
+
+	root := strings.TrimSpace(cfg.WorktreeRoot)
+	if root == "" {
+		root = filepath.Join(os.TempDir(), "gojent-worktrees")
+	}
+	absRoot, err := filepath.Abs(filepath.Clean(root))
+	if err != nil {
+		return nil, fmt.Errorf("subagent: resolve worktree root: %w", err)
+	}
+
+	prefix := strings.TrimSpace(cfg.BranchPrefix)
+	if prefix == "" {
+		prefix = defaultWorktreeBranchPrefix
+	}
+	if strings.HasPrefix(prefix, "-") || strings.HasPrefix(prefix, "/") || strings.Contains(prefix, "..") || strings.ContainsAny(prefix, " \t\r\n") {
+		return nil, fmt.Errorf("%w: invalid branch prefix %q", ErrInvalidInput, prefix)
+	}
+
+	return &GitWorktreeProvider{
+		repoDir:      absRepo,
+		worktreeRoot: absRoot,
+		branchPrefix: prefix,
+	}, nil
+}
+
+// Prepare provisions an inherited directory or an isolated git worktree.
+func (p *GitWorktreeProvider) Prepare(ctx context.Context, req WorkspaceRequest) (WorkspaceHandle, error) {
+	mode := req.Mode
+	if mode == "" {
+		mode = WorkspaceInherit
+	}
+	switch mode {
+	case WorkspaceInherit:
+		resolved, err := filepath.EvalSymlinks(p.repoDir)
+		if err != nil {
+			return WorkspaceHandle{}, fmt.Errorf("subagent: resolve repo directory: %w", err)
+		}
+		info, err := os.Stat(resolved)
+		if err != nil {
+			return WorkspaceHandle{}, fmt.Errorf("subagent: stat repo directory: %w", err)
+		}
+		if !info.IsDir() {
+			return WorkspaceHandle{}, fmt.Errorf("%w: repo path %q is not a directory", ErrInvalidInput, p.repoDir)
+		}
+		return WorkspaceHandle{
+			Mode:         WorkspaceInherit,
+			Path:         resolved,
+			ResolvedPath: resolved,
+			Isolated:     false,
+		}, nil
+
+	case WorkspaceWorktree:
+		id, err := validateProfileName(req.SubagentID)
+		if err != nil {
+			return WorkspaceHandle{}, fmt.Errorf("%w: invalid subagent id %q", ErrInvalidInput, req.SubagentID)
+		}
+		topLevel, err := gitOutput(ctx, p.repoDir, "rev-parse", "--show-toplevel")
+		if err != nil {
+			return WorkspaceHandle{}, fmt.Errorf("%w: not a git repository: %w", ErrWorktreeUnsupported, err)
+		}
+		baseCommit, err := gitOutput(ctx, topLevel, "rev-parse", "HEAD")
+		if err != nil {
+			return WorkspaceHandle{}, fmt.Errorf("%w: resolve HEAD: %w", ErrWorktreeUnsupported, err)
+		}
+
+		if err := os.MkdirAll(p.worktreeRoot, 0o755); err != nil {
+			return WorkspaceHandle{}, fmt.Errorf("subagent: create worktree root: %w", err)
+		}
+		resolvedRoot, err := filepath.EvalSymlinks(p.worktreeRoot)
+		if err != nil {
+			return WorkspaceHandle{}, fmt.Errorf("subagent: resolve worktree root: %w", err)
+		}
+
+		wtPath := filepath.Join(resolvedRoot, id)
+		branch := p.branchPrefix + id
+		if _, err := gitOutput(ctx, topLevel, "worktree", "add", "-b", branch, wtPath, baseCommit); err != nil {
+			return WorkspaceHandle{}, fmt.Errorf("subagent: create git worktree: %w", err)
+		}
+
+		resolvedWT, err := filepath.EvalSymlinks(wtPath)
+		if err != nil {
+			// Best-effort rollback if symlink resolution fails.
+			_, _ = gitOutput(context.Background(), topLevel, "worktree", "remove", "--force", wtPath)
+			_, _ = gitOutput(context.Background(), topLevel, "branch", "-D", "--", branch)
+			return WorkspaceHandle{}, fmt.Errorf("subagent: resolve worktree path: %w", err)
+		}
+
+		return WorkspaceHandle{
+			Mode:         WorkspaceWorktree,
+			Path:         resolvedWT,
+			ResolvedPath: resolvedWT,
+			Branch:       branch,
+			BaseCommit:   baseCommit,
+			Isolated:     true,
+		}, nil
+
+	default:
+		return WorkspaceHandle{}, fmt.Errorf("%w: unsupported workspace mode %q", ErrWorktreeUnsupported, mode)
+	}
+}
+
+// Inspect checks a worktree for uncommitted changes and commits ahead of BaseCommit.
+func (p *GitWorktreeProvider) Inspect(ctx context.Context, handle WorkspaceHandle) (WorkspaceSummary, error) {
+	if !handle.Isolated {
+		return WorkspaceSummary{
+			Path:    handle.Path,
+			Summary: "inherited workspace",
+		}, nil
+	}
+
+	wtDir := handle.ResolvedPath
+	if wtDir == "" {
+		wtDir = handle.Path
+	}
+	if wtDir == "" {
+		return WorkspaceSummary{}, nil
+	}
+	if _, err := os.Stat(wtDir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return WorkspaceSummary{
+				Path:       wtDir,
+				Branch:     handle.Branch,
+				BaseCommit: handle.BaseCommit,
+				Summary:    "missing",
+			}, nil
+		}
+		return WorkspaceSummary{}, fmt.Errorf("subagent: stat worktree: %w", err)
+	}
+
+	statusRaw, err := gitOutputRaw(ctx, wtDir, "status", "--porcelain")
+	if err != nil {
+		return WorkspaceSummary{}, fmt.Errorf("subagent: inspect worktree status: %w", err)
+	}
+	dirtyFiles := parsePorcelainFiles(statusRaw)
+	dirty := len(dirtyFiles) > 0
+
+	commitsAhead := 0
+	var committedFiles []string
+	if handle.BaseCommit != "" {
+		revRange := handle.BaseCommit + "..HEAD"
+		countStr, err := gitOutput(ctx, wtDir, "rev-list", "--count", revRange, "--")
+		if err != nil {
+			return WorkspaceSummary{}, fmt.Errorf("subagent: inspect worktree commits: %w", err)
+		}
+		n, err := strconv.Atoi(countStr)
+		if err != nil {
+			return WorkspaceSummary{}, fmt.Errorf("subagent: parse commit count %q: %w", countStr, err)
+		}
+		commitsAhead = n
+		if commitsAhead > 0 {
+			diffRaw, err := gitOutputRaw(ctx, wtDir, "diff", "--name-only", revRange, "--")
+			if err != nil {
+				return WorkspaceSummary{}, fmt.Errorf("subagent: inspect worktree diff: %w", err)
+			}
+			for _, line := range strings.Split(strings.TrimSpace(diffRaw), "\n") {
+				trimmed := strings.TrimSpace(line)
+				if trimmed != "" {
+					committedFiles = append(committedFiles, trimmed)
+				}
+			}
+		}
+	}
+
+	changed := mergeUniqueStrings(committedFiles, dirtyFiles)
+	summary := formatWorkspaceSummary(dirty, len(dirtyFiles), commitsAhead)
+	return WorkspaceSummary{
+		Path:         wtDir,
+		Branch:       handle.Branch,
+		BaseCommit:   handle.BaseCommit,
+		Dirty:        dirty,
+		CommitsAhead: commitsAhead,
+		ChangedFiles: changed,
+		Summary:      summary,
+	}, nil
+}
+
+// Cleanup removes an isolated worktree and its temporary branch.
+func (p *GitWorktreeProvider) Cleanup(ctx context.Context, handle WorkspaceHandle) error {
+	if !handle.Isolated {
+		return nil
+	}
+	topLevel, err := gitOutput(ctx, p.repoDir, "rev-parse", "--show-toplevel")
+	if err != nil {
+		topLevel = p.repoDir
+	}
+
+	wtDir := handle.ResolvedPath
+	if wtDir == "" {
+		wtDir = handle.Path
+	}
+	if wtDir != "" {
+		if _, statErr := os.Stat(wtDir); statErr == nil {
+			if _, err := gitOutput(ctx, topLevel, "worktree", "remove", "--force", wtDir); err != nil {
+				return fmt.Errorf("subagent: remove git worktree: %w", err)
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return fmt.Errorf("subagent: stat worktree for cleanup: %w", statErr)
+		}
+		_, _ = gitOutput(ctx, topLevel, "worktree", "prune")
+	}
+
+	if handle.Branch != "" {
+		if branchExists(ctx, topLevel, handle.Branch) {
+			if _, err := gitOutput(ctx, topLevel, "branch", "-D", "--", handle.Branch); err != nil {
+				return fmt.Errorf("subagent: delete worktree branch: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
+func branchExists(ctx context.Context, repoDir, branch string) bool {
+	cmd := osExec.CommandContext(ctx, "git", "-C", repoDir, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
+	return cmd.Run() == nil
+}
+
+func gitOutput(ctx context.Context, dir string, args ...string) (string, error) {
+	raw, err := gitOutputRaw(ctx, dir, args...)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(raw), nil
+}
+
+func gitOutputRaw(ctx context.Context, dir string, args ...string) (string, error) {
+	fullArgs := make([]string, 0, len(args)+2)
+	fullArgs = append(fullArgs, "-C", dir)
+	fullArgs = append(fullArgs, args...)
+	cmd := osExec.CommandContext(ctx, "git", fullArgs...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		errMsg := strings.TrimSpace(stderr.String())
+		if errMsg != "" {
+			return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, errMsg)
+		}
+		return "", fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+	}
+	return stdout.String(), nil
+}
+
+func parsePorcelainFiles(raw string) []string {
+	var files []string
+	for _, line := range strings.Split(raw, "\n") {
+		if len(line) < 4 {
+			continue
+		}
+		entry := line[3:]
+		if idx := strings.Index(entry, " -> "); idx >= 0 {
+			entry = entry[idx+4:]
+		}
+		entry = strings.Trim(entry, `"`)
+		if entry != "" {
+			files = append(files, entry)
+		}
+	}
+	return files
+}
+
+func mergeUniqueStrings(a, b []string) []string {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(a)+len(b))
+	out := make([]string, 0, len(a)+len(b))
+	for _, item := range a {
+		if _, ok := seen[item]; ok {
+			continue
+		}
+		seen[item] = struct{}{}
+		out = append(out, item)
+	}
+	for _, item := range b {
+		if _, ok := seen[item]; ok {
+			continue
+		}
+		seen[item] = struct{}{}
+		out = append(out, item)
+	}
+	return out
+}
+
+func formatWorkspaceSummary(dirty bool, dirtyCount, commitsAhead int) string {
+	switch {
+	case !dirty && commitsAhead == 0:
+		return "clean"
+	case dirty && commitsAhead > 0:
+		return fmt.Sprintf("%d commit(s) ahead, %d dirty file(s)", commitsAhead, dirtyCount)
+	case commitsAhead > 0:
+		return fmt.Sprintf("%d commit(s) ahead", commitsAhead)
+	default:
+		return fmt.Sprintf("%d dirty file(s)", dirtyCount)
+	}
+}

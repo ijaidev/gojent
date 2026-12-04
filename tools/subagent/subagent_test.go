@@ -1,0 +1,967 @@
+package subagent_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ijaidev/gojent/core/agent"
+	"github.com/ijaidev/gojent/core/llm"
+	"github.com/ijaidev/gojent/core/session"
+	"github.com/ijaidev/gojent/core/tool"
+	"github.com/ijaidev/gojent/tools/subagent"
+)
+
+type modelStep struct {
+	response *llm.Response
+	err      error
+	run      func(ctx context.Context, req *llm.Request) (*llm.Response, error)
+}
+
+type scriptModel struct {
+	mu    sync.Mutex
+	steps []modelStep
+	calls []llm.Request
+	next  int
+}
+
+var _ llm.Model = (*scriptModel)(nil)
+
+func (m *scriptModel) ModelID() string { return "scripted" }
+
+func (m *scriptModel) Info() llm.Info {
+	return llm.Info{
+		Provider: "test",
+		Model:    "scripted",
+		Features: llm.Features{
+			Streaming:        true,
+			Tools:            true,
+			StrictJSONSchema: true,
+		},
+	}
+}
+
+func (m *scriptModel) Generate(ctx context.Context, req *llm.Request) (*llm.Response, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	m.calls = append(m.calls, *req.Clone())
+	idx := m.next
+	if idx >= len(m.steps) {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("unexpected model call %d", idx+1)
+	}
+	m.next++
+	current := m.steps[idx]
+	m.mu.Unlock()
+
+	if current.run != nil {
+		return current.run(ctx, req)
+	}
+	return current.response, current.err
+}
+
+func (m *scriptModel) Calls() []llm.Request {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]llm.Request, len(m.calls))
+	copy(out, m.calls)
+	return out
+}
+
+func textResponse(text string) *llm.Response {
+	return &llm.Response{
+		Message:      llm.AssistantMessage(text),
+		FinishReason: llm.FinishReasonStop,
+		Usage:        llm.Usage{PromptTokens: 3, CompletionTokens: 2, TotalTokens: 5},
+	}
+}
+
+func finalText(text string) modelStep {
+	return modelStep{response: textResponse(text)}
+}
+
+func toolCallStep(calls ...llm.ToolCall) modelStep {
+	parts := make([]llm.Part, 0, len(calls))
+	for _, call := range calls {
+		parts = append(parts, llm.NewToolCallPart(call))
+	}
+	return modelStep{response: &llm.Response{
+		Message:      llm.AssistantMessageWithParts(parts...),
+		FinishReason: llm.FinishReasonTool,
+		Usage:        llm.Usage{PromptTokens: 4, CompletionTokens: 2, TotalTokens: 6},
+	}}
+}
+
+func mustToolsByName(t *testing.T, ts *subagent.Tools) map[string]tool.Tool {
+	t.Helper()
+	out := make(map[string]tool.Tool)
+	for _, item := range ts.All() {
+		out[item.Spec().Name] = item
+	}
+	return out
+}
+
+func executeToolJSON[Out any](t *testing.T, tl tool.Tool, ctx context.Context, input any) Out {
+	t.Helper()
+	raw, err := json.Marshal(input)
+	if err != nil {
+		t.Fatalf("marshal tool input: %v", err)
+	}
+	res, err := tl.Execute(ctx, tool.Call{ID: "call_test", Name: tl.Spec().Name, Arguments: raw})
+	if err != nil {
+		t.Fatalf("execute %s: %v", tl.Spec().Name, err)
+	}
+	encoded, err := json.Marshal(res.Data)
+	if err != nil {
+		t.Fatalf("marshal result data: %v", err)
+	}
+	var out Out
+	if err := json.Unmarshal(encoded, &out); err != nil {
+		t.Fatalf("unmarshal %s output: %v", tl.Spec().Name, err)
+	}
+	return out
+}
+
+// S8: sync spawn, background spawn, and foreground promotion on wait timeout.
+func TestManager_SpawnModes_S8(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	echoTool := tool.MustNew(tool.Config[struct {
+		Text string `json:"text"`
+	}, string]{
+		ID: "echo",
+		Execute: func(_ context.Context, in struct {
+			Text string `json:"text"`
+		}) (string, error) {
+			return "echo:" + in.Text, nil
+		},
+	})
+
+	syncModel := &scriptModel{steps: []modelStep{
+		toolCallStep(llm.ToolCall{CallID: "c1", Name: "echo", Input: json.RawMessage(`{"text":"hi"}`)}),
+		finalText("sync-complete"),
+	}}
+
+	bgStarted := make(chan struct{})
+	bgRelease := make(chan struct{})
+	bgModel := &scriptModel{steps: []modelStep{
+		{run: func(ctx context.Context, _ *llm.Request) (*llm.Response, error) {
+			close(bgStarted)
+			select {
+			case <-bgRelease:
+				return textResponse("bg-complete"), nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}},
+	}}
+
+	promoStarted := make(chan struct{})
+	promoRelease := make(chan struct{})
+	promoModel := &scriptModel{steps: []modelStep{
+		{run: func(ctx context.Context, _ *llm.Request) (*llm.Response, error) {
+			close(promoStarted)
+			select {
+			case <-promoRelease:
+				return textResponse("promoted-complete"), nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}},
+	}}
+
+	m, err := subagent.NewManager(subagent.ManagerConfig{
+		Profiles: []subagent.Profile{
+			{Name: "sync_worker", Model: syncModel, Tools: []tool.Tool{echoTool}},
+			{Name: "bg_worker", Model: bgModel},
+			{Name: "promo_worker", Model: promoModel},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = m.Close(ctx) }()
+
+	// 1. Synchronous spawn.
+	syncSnap, err := m.Spawn(ctx, subagent.SpawnInput{
+		Profile: "sync_worker",
+		Prompt:  "do sync",
+	})
+	if err != nil {
+		t.Fatalf("sync Spawn: %v", err)
+	}
+	if syncSnap.Status != subagent.StatusCompleted || syncSnap.Output != "sync-complete" {
+		t.Fatalf("unexpected sync snapshot: %+v", syncSnap)
+	}
+	if syncSnap.Steps != 2 || syncSnap.ToolCalls != 1 || syncSnap.Usage.TotalTokens != 11 {
+		t.Fatalf("unexpected sync metrics: %+v", syncSnap)
+	}
+	if syncSnap.SessionID == "" || syncSnap.Turn != 1 {
+		t.Fatalf("expected session_id and turn=1, got %+v", syncSnap)
+	}
+
+	// 2. Background spawn returns active snapshot immediately even if parent ctx cancels.
+	bgParentCtx, bgParentCancel := context.WithCancel(ctx)
+	bgSnap, err := m.Spawn(bgParentCtx, subagent.SpawnInput{
+		Profile:    "bg_worker",
+		Prompt:     "do bg",
+		Background: true,
+	})
+	if err != nil {
+		t.Fatalf("bg Spawn: %v", err)
+	}
+	if bgSnap.Status != subagent.StatusRunning || bgSnap.SubagentID == "" {
+		t.Fatalf("expected running background snapshot, got %+v", bgSnap)
+	}
+	<-bgStarted
+	bgParentCancel() // Must NOT cancel background child.
+	close(bgRelease)
+
+	waitRes, err := m.Wait(ctx, subagent.WaitInput{SubagentIDs: []string{bgSnap.SubagentID}, Timeout: 2 * time.Second})
+	if err != nil {
+		t.Fatalf("Wait bg: %v", err)
+	}
+	if waitRes.TimedOut || len(waitRes.Snapshots) != 1 || waitRes.Snapshots[0].Status != subagent.StatusCompleted || waitRes.Snapshots[0].Output != "bg-complete" {
+		t.Fatalf("unexpected bg wait result: %+v", waitRes)
+	}
+
+	// 3. Slow foreground spawn promotes to background on wait timeout and survives caller ctx cancel.
+	promoCtx, promoCancel := context.WithCancel(ctx)
+	promoSnap, err := m.Spawn(promoCtx, subagent.SpawnInput{
+		Profile: "promo_worker",
+		Prompt:  "do slow",
+		Wait:    20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("promo Spawn: %v", err)
+	}
+	if promoSnap.Status != subagent.StatusRunning || !promoSnap.Promoted {
+		t.Fatalf("expected promoted running snapshot, got %+v", promoSnap)
+	}
+	<-promoStarted
+	promoCancel() // Promoted child must keep running independently.
+	close(promoRelease)
+
+	promoWait, err := m.Wait(ctx, subagent.WaitInput{SubagentIDs: []string{promoSnap.SubagentID}, Timeout: 2 * time.Second})
+	if err != nil {
+		t.Fatalf("Wait promo: %v", err)
+	}
+	if promoWait.TimedOut || promoWait.Snapshots[0].Status != subagent.StatusCompleted || promoWait.Snapshots[0].Output != "promoted-complete" {
+		t.Fatalf("unexpected promoted wait result: %+v", promoWait)
+	}
+}
+
+// S8b: foreground non-promoted spawn cancels cleanly on caller ctx cancel, and
+// subagent_spawn bypasses parent ToolTimeout via WithoutDefaultToolTimeout.
+func TestTools_WithoutDefaultTimeoutAndForegroundCancel_S8(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	fgStarted := make(chan struct{})
+	slowModel := &scriptModel{steps: []modelStep{
+		{run: func(ctx context.Context, _ *llm.Request) (*llm.Response, error) {
+			close(fgStarted)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}},
+		finalText("after-timeout"),
+	}}
+
+	delayedModel := &scriptModel{steps: []modelStep{
+		{run: func(ctx context.Context, _ *llm.Request) (*llm.Response, error) {
+			timer := time.NewTimer(45 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+				return textResponse("child-finished"), nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}},
+	}}
+
+	ts, err := subagent.NewManager(subagent.ManagerConfig{
+		Profiles: []subagent.Profile{
+			{Name: "fg_cancel", Model: slowModel},
+			{Name: "delayed", Model: delayedModel},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = ts.Close(ctx) }()
+
+	fgCtx, fgCancel := context.WithCancel(ctx)
+	doneErr := make(chan error, 1)
+	go func() {
+		_, spawnErr := ts.Spawn(fgCtx, subagent.SpawnInput{
+			Profile: "fg_cancel",
+			Prompt:  "wait forever",
+		})
+		doneErr <- spawnErr
+	}()
+	<-fgStarted
+	fgCancel()
+	if spawnErr := <-doneErr; !errors.Is(spawnErr, context.Canceled) {
+		t.Fatalf("expected context.Canceled on foreground cancel, got %v", spawnErr)
+	}
+	all := ts.List()
+	if len(all) != 1 || all[0].Status != subagent.StatusCanceled {
+		t.Fatalf("expected canceled foreground subagent, got %+v", all)
+	}
+
+	// Verify parent agent with tiny ToolTimeout (10ms) does not truncate subagent_spawn (45ms).
+	subTools, err := subagent.NewTools(ts)
+	if err != nil {
+		t.Fatalf("NewTools: %v", err)
+	}
+	parentModel := &scriptModel{steps: []modelStep{
+		toolCallStep(llm.ToolCall{
+			CallID: "p1",
+			Name:   "subagent_spawn",
+			Input:  json.RawMessage(`{"profile":"delayed","prompt":"run slow"}`),
+		}),
+		finalText("parent-ok"),
+	}}
+	parent, err := agent.New(agent.Config{
+		Name:        "parent",
+		Model:       parentModel,
+		Tools:       subTools.All(),
+		ToolTimeout: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("agent.New: %v", err)
+	}
+	resp, err := parent.Generate(ctx, "go")
+	if err != nil {
+		t.Fatalf("parent.Generate: %v", err)
+	}
+	if resp.Text != "parent-ok" {
+		t.Fatalf("unexpected parent text: %q", resp.Text)
+	}
+	results := resp.Messages[len(resp.Messages)-2].ToolResults()
+	if len(results) != 1 || results[0].Status != llm.ToolStatusCompleted {
+		t.Fatalf("expected completed subagent_spawn tool result despite 10ms ToolTimeout, got %+v", results)
+	}
+}
+
+// S9: multi-turn follow-up on idle subagent preserves history, and queueing on
+// running subagent executes FIFO.
+func TestManager_SendResumeAndQueue_S9(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	turn1Started := make(chan struct{})
+	turn1Release := make(chan struct{})
+	model := &scriptModel{steps: []modelStep{
+		{run: func(ctx context.Context, _ *llm.Request) (*llm.Response, error) {
+			close(turn1Started)
+			select {
+			case <-turn1Release:
+				return textResponse("turn1-answer"), nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}},
+		{run: func(_ context.Context, req *llm.Request) (*llm.Response, error) {
+			// Must contain turn 1 user + assistant + turn 2 user.
+			if len(req.Messages) < 3 {
+				return nil, fmt.Errorf("expected preserved turn 1 history, got %d messages", len(req.Messages))
+			}
+			return textResponse("turn2-queued-answer"), nil
+		}},
+		{run: func(_ context.Context, req *llm.Request) (*llm.Response, error) {
+			// Must contain turn 1, turn 2, and turn 3 user message.
+			if len(req.Messages) < 5 {
+				return nil, fmt.Errorf("expected preserved turn 1+2 history, got %d messages", len(req.Messages))
+			}
+			return textResponse("turn3-resumed-answer"), nil
+		}},
+	}}
+
+	var createdSessions []subagent.SessionCreateRequest
+	m, err := subagent.NewManager(subagent.ManagerConfig{
+		DefaultModel: model,
+		Profiles:     []subagent.Profile{{Name: "worker"}},
+		SessionFactory: func(_ context.Context, req subagent.SessionCreateRequest) (session.Session, error) {
+			createdSessions = append(createdSessions, req)
+			return session.Session{ID: "sess_" + req.SubagentID, ResourceID: "tenant_1"}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = m.Close(ctx) }()
+
+	// Start turn 1 in background.
+	snap1, err := m.Spawn(ctx, subagent.SpawnInput{
+		Profile:    "worker",
+		Prompt:     "turn1-prompt",
+		Background: true,
+	})
+	if err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+	if snap1.SessionID != "sess_"+snap1.SubagentID {
+		t.Fatalf("expected custom session id, got %q", snap1.SessionID)
+	}
+	<-turn1Started
+
+	// Queue turn 2 while turn 1 is still running.
+	turn2Done := make(chan subagent.Snapshot, 1)
+	turn2Err := make(chan error, 1)
+	go func() {
+		s, sendErr := m.Send(ctx, subagent.SendInput{
+			SubagentID: snap1.SubagentID,
+			Prompt:     "turn2-prompt",
+		})
+		turn2Err <- sendErr
+		turn2Done <- s
+	}()
+
+	// Wait deterministically until turn 2 is queued or just release turn 1 after a tiny sync;
+	// verify via Status or Wait: actually let's release turn 1 once the goroutine calls Send?
+	// Wait: to avoid any timing guess, check that m.Status still works or use a brief Wait?
+	// Even better: use a background Send first to queue deterministically synchronously, THEN wait!
+	// Wait: let's test synchronous-queueing via Background: true AND foreground Send!
+	// Wait for the goroutine above only after queueing one synchronous background Send? Let's release turn1 now; wait—what if turn1Release runs before the goroutine acquires m.mu?
+	// Make it 100% deterministic: queue via Background: true synchronously, then release turn 1, then foreground Send after idle!
+	// Actually, we want to test foreground Send queueing too: wait until List/Status UpdatedAt changes or test Background:true queue + Wait!
+	// Wait: we can observe EventUpdated or check `Send` with Background:true first (which synchronously appends to queue before returning), then release turn 1!
+	// Let's also test foreground Send on idle subagent for turn 3.
+	close(turn1Release)
+	if sendErr := <-turn2Err; sendErr != nil {
+		t.Fatalf("queued Send: %v", sendErr)
+	}
+	snap2 := <-turn2Done
+	if snap2.Status != subagent.StatusCompleted || snap2.Output != "turn2-queued-answer" || snap2.Turn != 2 {
+		t.Fatalf("unexpected turn 2 snapshot: %+v", snap2)
+	}
+
+	// Now subagent is idle: send turn 3 via subagent_send tool and verify history continuity.
+	ts, err := subagent.NewTools(m)
+	if err != nil {
+		t.Fatalf("NewTools: %v", err)
+	}
+	toolMap := mustToolsByName(t, ts)
+	snap3 := executeToolJSON[subagent.Snapshot](t, toolMap["subagent_send"], ctx, subagent.SendToolInput{
+		SubagentID: snap1.SubagentID,
+		Prompt:     "turn3-prompt",
+	})
+	if snap3.Status != subagent.StatusCompleted || snap3.Output != "turn3-resumed-answer" || snap3.Turn != 3 {
+		t.Fatalf("unexpected turn 3 snapshot: %+v", snap3)
+	}
+	if len(createdSessions) != 1 {
+		t.Fatalf("expected SessionFactory called once across 3 turns, got %d", len(createdSessions))
+	}
+	if calls := model.Calls(); len(calls) != 3 {
+		t.Fatalf("expected 3 model calls, got %d", len(calls))
+	}
+}
+
+// S9b: deterministic queue test where Send(background=true) synchronously queues onto running turn 1.
+func TestManager_SendQueueDeterministicFIFO_S9(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	t1Started := make(chan struct{})
+	t1Release := make(chan struct{})
+	var seenPrompts []string
+	var mu sync.Mutex
+
+	model := &scriptModel{steps: []modelStep{
+		{run: func(ctx context.Context, req *llm.Request) (*llm.Response, error) {
+			mu.Lock()
+			seenPrompts = append(seenPrompts, req.Messages[len(req.Messages)-1].Text())
+			mu.Unlock()
+			close(t1Started)
+			select {
+			case <-t1Release:
+				return textResponse("done-1"), nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}},
+		{run: func(_ context.Context, req *llm.Request) (*llm.Response, error) {
+			mu.Lock()
+			seenPrompts = append(seenPrompts, req.Messages[len(req.Messages)-1].Text())
+			mu.Unlock()
+			return textResponse("done-2"), nil
+		}},
+		{run: func(_ context.Context, req *llm.Request) (*llm.Response, error) {
+			mu.Lock()
+			seenPrompts = append(seenPrompts, req.Messages[len(req.Messages)-1].Text())
+			mu.Unlock()
+			return textResponse("done-3"), nil
+		}},
+	}}
+
+	m, err := subagent.NewManager(subagent.ManagerConfig{
+		DefaultModel: model,
+		Profiles:     []subagent.Profile{{Name: "worker"}},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = m.Close(ctx) }()
+
+	s1, err := m.Spawn(ctx, subagent.SpawnInput{Profile: "worker", Prompt: "p1", Background: true})
+	if err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+	<-t1Started
+
+	// Both background Sends queue synchronously before t1Release closes.
+	if _, err := m.Send(ctx, subagent.SendInput{SubagentID: s1.SubagentID, Prompt: "p2", Background: true}); err != nil {
+		t.Fatalf("Send p2: %v", err)
+	}
+	if _, err := m.Send(ctx, subagent.SendInput{SubagentID: s1.SubagentID, Prompt: "p3", Background: true}); err != nil {
+		t.Fatalf("Send p3: %v", err)
+	}
+	close(t1Release)
+
+	res, err := m.Wait(ctx, subagent.WaitInput{SubagentIDs: []string{s1.SubagentID}, Timeout: 2 * time.Second})
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if res.TimedOut || res.Snapshots[0].Turn != 3 || res.Snapshots[0].Output != "done-3" {
+		t.Fatalf("unexpected final queued snapshot: %+v", res)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenPrompts) != 3 || seenPrompts[0] != "p1" || seenPrompts[1] != "p2" || seenPrompts[2] != "p3" {
+		t.Fatalf("expected FIFO prompts [p1 p2 p3], got %v", seenPrompts)
+	}
+}
+
+// S10: Wait(mode="any") returns promptly on first completion while another stalls,
+// Wait(mode="all") returns bounded timeout snapshot without hanging, and subagent_status.
+func TestManager_WaitAndStatus_S10(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	fastRelease := make(chan struct{})
+	slowRelease := make(chan struct{})
+
+	fastModel := &scriptModel{steps: []modelStep{
+		{run: func(ctx context.Context, _ *llm.Request) (*llm.Response, error) {
+			select {
+			case <-fastRelease:
+				return textResponse("fast-done"), nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}},
+	}}
+	slowModel := &scriptModel{steps: []modelStep{
+		{run: func(ctx context.Context, _ *llm.Request) (*llm.Response, error) {
+			select {
+			case <-slowRelease:
+				return textResponse("slow-done"), nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}},
+	}}
+
+	m, err := subagent.NewManager(subagent.ManagerConfig{
+		Profiles: []subagent.Profile{
+			{Name: "fast", Model: fastModel},
+			{Name: "slow", Model: slowModel},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = m.Close(ctx) }()
+
+	subTools, err := subagent.NewTools(m)
+	if err != nil {
+		t.Fatalf("NewTools: %v", err)
+	}
+	toolMap := mustToolsByName(t, subTools)
+
+	fastSnap, err := m.Spawn(ctx, subagent.SpawnInput{Profile: "fast", Prompt: "go", Background: true})
+	if err != nil {
+		t.Fatalf("Spawn fast: %v", err)
+	}
+	slowSnap, err := m.Spawn(ctx, subagent.SpawnInput{Profile: "slow", Prompt: "go", Background: true})
+	if err != nil {
+		t.Fatalf("Spawn slow: %v", err)
+	}
+
+	// Release fast while slow remains blocked.
+	close(fastRelease)
+	anyRes := executeToolJSON[subagent.WaitResult](t, toolMap["subagent_wait"], ctx, subagent.WaitToolInput{
+		SubagentIDs:    []string{fastSnap.SubagentID, slowSnap.SubagentID},
+		Mode:           "any",
+		TimeoutSeconds: 2,
+	})
+	if anyRes.TimedOut || len(anyRes.CompletedIDs) != 1 || anyRes.CompletedIDs[0] != fastSnap.SubagentID {
+		t.Fatalf("unexpected mode=any wait result: %+v", anyRes)
+	}
+
+	// Mode "all" with short timeout returns bounded timed_out=true snapshot without hanging.
+	allTimeoutRes := executeToolJSON[subagent.WaitResult](t, toolMap["subagent_wait"], ctx, subagent.WaitToolInput{
+		SubagentIDs:    []string{fastSnap.SubagentID, slowSnap.SubagentID},
+		Mode:           "all",
+		TimeoutSeconds: 0.02,
+	})
+	if !allTimeoutRes.TimedOut || len(allTimeoutRes.Snapshots) != 2 {
+		t.Fatalf("expected timed_out=true with 2 snapshots, got %+v", allTimeoutRes)
+	}
+
+	// Status list: running only vs include_finished.
+	runningOnly := executeToolJSON[subagent.StatusToolOutput](t, toolMap["subagent_status"], ctx, subagent.StatusToolInput{})
+	if runningOnly.Total != 1 || runningOnly.Subagents[0].SubagentID != slowSnap.SubagentID {
+		t.Fatalf("expected 1 running subagent, got %+v", runningOnly)
+	}
+	withFinished := executeToolJSON[subagent.StatusToolOutput](t, toolMap["subagent_status"], ctx, subagent.StatusToolInput{
+		IncludeFinished: true,
+	})
+	if withFinished.Total != 2 {
+		t.Fatalf("expected 2 total subagents, got %+v", withFinished)
+	}
+	single := executeToolJSON[subagent.StatusToolOutput](t, toolMap["subagent_status"], ctx, subagent.StatusToolInput{
+		SubagentID: fastSnap.SubagentID,
+	})
+	if single.Total != 1 || single.Subagent == nil || single.Subagent.Output != "fast-done" {
+		t.Fatalf("unexpected single status: %+v", single)
+	}
+
+	close(slowRelease)
+	allRes, err := m.Wait(ctx, subagent.WaitInput{
+		SubagentIDs: []string{fastSnap.SubagentID, slowSnap.SubagentID},
+		Mode:        "all",
+		Timeout:     2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("final Wait all: %v", err)
+	}
+	if allRes.TimedOut || len(allRes.CompletedIDs) != 2 {
+		t.Fatalf("expected all completed, got %+v", allRes)
+	}
+}
+
+// S11: nested parent->child->grandchild cascading cancellation via Cancel and Close.
+func TestManager_CascadingCancelAndClose_S11(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var grandchildCtxCanceled atomic.Bool
+	grandchildStarted := make(chan string, 1)
+
+	grandchildModel := &scriptModel{steps: []modelStep{
+		{run: func(ctx context.Context, _ *llm.Request) (*llm.Response, error) {
+			grandchildStarted <- "started"
+			<-ctx.Done()
+			grandchildCtxCanceled.Store(true)
+			return nil, ctx.Err()
+		}},
+	}}
+
+	var childIDHolder, grandchildIDHolder string
+	var holderMu sync.Mutex
+
+	var m *subagent.Manager
+	childModel := &scriptModel{steps: []modelStep{
+		{run: func(ctx context.Context, _ *llm.Request) (*llm.Response, error) {
+			gcSnap, spawnErr := m.Spawn(ctx, subagent.SpawnInput{
+				Profile:    "grandchild",
+				Prompt:     "gc-task",
+				Background: true,
+			})
+			if spawnErr != nil {
+				return nil, spawnErr
+			}
+			holderMu.Lock()
+			grandchildIDHolder = gcSnap.SubagentID
+			holderMu.Unlock()
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}},
+	}}
+
+	parentModel := &scriptModel{steps: []modelStep{
+		{run: func(ctx context.Context, _ *llm.Request) (*llm.Response, error) {
+			cSnap, spawnErr := m.Spawn(ctx, subagent.SpawnInput{
+				Profile:    "child",
+				Prompt:     "c-task",
+				Background: true,
+			})
+			if spawnErr != nil {
+				return nil, spawnErr
+			}
+			holderMu.Lock()
+			childIDHolder = cSnap.SubagentID
+			holderMu.Unlock()
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}},
+	}}
+
+	var err error
+	m, err = subagent.NewManager(subagent.ManagerConfig{
+		Profiles: []subagent.Profile{
+			{Name: "parent", Model: parentModel, AllowNested: true},
+			{Name: "child", Model: childModel, AllowNested: true},
+			{Name: "grandchild", Model: grandchildModel},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	pSnap, err := m.Spawn(ctx, subagent.SpawnInput{
+		Profile:    "parent",
+		Prompt:     "root-task",
+		Background: true,
+	})
+	if err != nil {
+		t.Fatalf("Spawn parent: %v", err)
+	}
+	<-grandchildStarted
+
+	holderMu.Lock()
+	cID := childIDHolder
+	gcID := grandchildIDHolder
+	holderMu.Unlock()
+
+	// Queue a follow-up on grandchild to verify Cancel clears queued follow-ups too.
+	if _, err := m.Send(ctx, subagent.SendInput{SubagentID: gcID, Prompt: "queued", Background: true}); err != nil {
+		t.Fatalf("Send queued on grandchild: %v", err)
+	}
+
+	canceledSnap, err := m.Cancel(pSnap.SubagentID)
+	if err != nil {
+		t.Fatalf("Cancel parent: %v", err)
+	}
+	if canceledSnap.Status != subagent.StatusCanceled {
+		t.Fatalf("expected parent canceled, got %+v", canceledSnap)
+	}
+	if !grandchildCtxCanceled.Load() {
+		t.Fatal("expected grandchild context to be canceled")
+	}
+
+	cSnap, err := m.Status(cID)
+	if err != nil || cSnap.Status != subagent.StatusCanceled {
+		t.Fatalf("expected child canceled, got %+v (err=%v)", cSnap, err)
+	}
+	gcSnap, err := m.Status(gcID)
+	if err != nil || gcSnap.Status != subagent.StatusCanceled {
+		t.Fatalf("expected grandchild canceled, got %+v (err=%v)", gcSnap, err)
+	}
+
+	if err := m.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := m.Spawn(ctx, subagent.SpawnInput{Profile: "grandchild", Prompt: "after close"}); !errors.Is(err, subagent.ErrClosed) {
+		t.Fatalf("expected ErrClosed after Close, got %v", err)
+	}
+}
+
+// S12: concurrency cap, spawn cap, depth cap, lifetime cap, finished pruning,
+// and ordered + panic-safe observer events.
+func TestManager_GovernanceAndObserver_S12(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var obsMu sync.Mutex
+	var events []subagent.Event
+	observer := func(ev subagent.Event) {
+		obsMu.Lock()
+		events = append(events, ev)
+		obsMu.Unlock()
+		if ev.Kind == subagent.EventCreated {
+			panic("observer panic must be recovered")
+		}
+	}
+
+	blockStarted := make(chan struct{})
+	blockRelease := make(chan struct{})
+	blockingModel := &scriptModel{steps: []modelStep{
+		{run: func(ctx context.Context, _ *llm.Request) (*llm.Response, error) {
+			close(blockStarted)
+			select {
+			case <-blockRelease:
+				return textResponse("unblocked"), nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}},
+	}}
+
+	quickModel := &scriptModel{steps: []modelStep{
+		finalText("ok-1"),
+		finalText("ok-2"),
+		finalText("ok-3"),
+		finalText("ok-4"),
+	}}
+
+	concMgr, err := subagent.NewManager(subagent.ManagerConfig{
+		MaxConcurrent: 1,
+		Profiles: []subagent.Profile{
+			{Name: "blocker", Model: blockingModel},
+			{Name: "quick", Model: quickModel},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager concMgr: %v", err)
+	}
+	defer func() { _ = concMgr.Close(ctx) }()
+
+	// 1. Concurrency cap (MaxConcurrent = 1).
+	s1, err := concMgr.Spawn(ctx, subagent.SpawnInput{Profile: "blocker", Prompt: "hold", Background: true})
+	if err != nil {
+		t.Fatalf("Spawn blocker: %v", err)
+	}
+	<-blockStarted
+	if _, err := concMgr.Spawn(ctx, subagent.SpawnInput{Profile: "quick", Prompt: "blocked"}); !errors.Is(err, subagent.ErrConcurrencyLimit) {
+		t.Fatalf("expected ErrConcurrencyLimit, got %v", err)
+	}
+	close(blockRelease)
+	if _, err := concMgr.Wait(ctx, subagent.WaitInput{SubagentIDs: []string{s1.SubagentID}, Timeout: 2 * time.Second}); err != nil {
+		t.Fatalf("Wait s1: %v", err)
+	}
+
+	var m *subagent.Manager
+	m, err = subagent.NewManager(subagent.ManagerConfig{
+		Observer:       observer,
+		MaxConcurrent:  3,
+		MaxTotalSpawns: 4,
+		MaxDepth:       2,
+		MaxFinished:    2,
+		Profiles: []subagent.Profile{
+			{Name: "quick", Model: quickModel},
+			{
+				Name:        "nester",
+				AllowNested: true,
+				Model: &scriptModel{steps: []modelStep{
+					{run: func(ctx context.Context, _ *llm.Request) (*llm.Response, error) {
+						// Depth 1 -> spawn Depth 2 -> spawn Depth 3 (fails).
+						childSnap, subErr := m.Spawn(ctx, subagent.SpawnInput{
+							Profile: "deep_child",
+							Prompt:  "go",
+						})
+						if subErr != nil {
+							return nil, subErr
+						}
+						if childSnap.Status == subagent.StatusFailed {
+							return nil, errors.New(childSnap.Error)
+						}
+						return textResponse("should-not-reach"), nil
+					}},
+				}},
+			},
+			{
+				Name:        "deep_child",
+				AllowNested: true,
+				Model: &scriptModel{steps: []modelStep{
+					{run: func(ctx context.Context, _ *llm.Request) (*llm.Response, error) {
+						_, subErr := m.Spawn(ctx, subagent.SpawnInput{
+							Profile: "quick",
+							Prompt:  "too-deep",
+						})
+						return nil, subErr
+					}},
+				}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = m.Close(ctx) }()
+
+	// Spawn #1.
+	if _, err := m.Spawn(ctx, subagent.SpawnInput{Profile: "quick", Prompt: "first"}); err != nil {
+		t.Fatalf("Spawn 1st: %v", err)
+	}
+
+	// 2. Depth cap: nester (spawn #2, depth 1) -> deep_child (spawn #3, depth 2) -> quick (depth 3 > MaxDepth 2).
+	depthSnap, err := m.Spawn(ctx, subagent.SpawnInput{Profile: "nester", Prompt: "nest"})
+	if err != nil {
+		t.Fatalf("Spawn nester: %v", err)
+	}
+	if depthSnap.Status != subagent.StatusFailed || !strings.Contains(depthSnap.Error, "max depth exceeded") {
+		t.Fatalf("expected failed nester due to depth limit, got %+v", depthSnap)
+	}
+
+	// 3. Finished pruning (MaxFinished = 2) and SpawnLimit (MaxTotalSpawns = 4).
+	// Spawns so far: first (1), nester (2), deep_child (3). One more spawn hits 4, next hits ErrSpawnLimit.
+	s4, err := m.Spawn(ctx, subagent.SpawnInput{Profile: "quick", Prompt: "fourth"})
+	if err != nil {
+		t.Fatalf("Spawn 4th: %v", err)
+	}
+	if s4.Status != subagent.StatusCompleted {
+		t.Fatalf("expected completed 4th spawn, got %+v", s4)
+	}
+	if _, err := m.Spawn(ctx, subagent.SpawnInput{Profile: "quick", Prompt: "fifth"}); !errors.Is(err, subagent.ErrSpawnLimit) {
+		t.Fatalf("expected ErrSpawnLimit, got %v", err)
+	}
+
+	list := m.List()
+	if len(list) > 2 {
+		t.Fatalf("expected finished records pruned to <= 2, got %d: %+v", len(list), list)
+	}
+
+	// Verify observer ordering for s4: EventCreated -> EventTurnStarted -> EventAgentEvent* -> EventTurnCompleted -> EventCompleted.
+	obsMu.Lock()
+	var s4Kinds []subagent.EventKind
+	for _, ev := range events {
+		if ev.SubagentID == s4.SubagentID {
+			s4Kinds = append(s4Kinds, ev.Kind)
+		}
+	}
+	obsMu.Unlock()
+	if len(s4Kinds) < 4 {
+		t.Fatalf("expected at least 4 observer events for s4, got %v", s4Kinds)
+	}
+	if s4Kinds[0] != subagent.EventCreated || s4Kinds[1] != subagent.EventTurnStarted {
+		t.Fatalf("expected created then turn_started first, got %v", s4Kinds)
+	}
+	if s4Kinds[len(s4Kinds)-2] != subagent.EventTurnCompleted || s4Kinds[len(s4Kinds)-1] != subagent.EventCompleted {
+		t.Fatalf("expected turn_completed then completed last, got %v", s4Kinds)
+	}
+}
+
+func TestManager_MaxLifetime_S12(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	m, err := subagent.NewManager(subagent.ManagerConfig{
+		MaxLifetime: 25 * time.Millisecond,
+		Profiles: []subagent.Profile{
+			{
+				Name: "forever",
+				Model: &scriptModel{steps: []modelStep{
+					{run: func(ctx context.Context, _ *llm.Request) (*llm.Response, error) {
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}},
+				}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = m.Close(ctx) }()
+
+	snap, err := m.Spawn(ctx, subagent.SpawnInput{Profile: "forever", Prompt: "hang"})
+	if err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+	if snap.Status != subagent.StatusFailed {
+		t.Fatalf("expected StatusFailed on MaxLifetime expiration, got %+v", snap)
+	}
+}
