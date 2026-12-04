@@ -6,6 +6,7 @@ Read scoped rules before editing those areas: `core/AGENTS.md` for `core/`, `cod
 
 ## Judgment rules
 
+- **Enforce in code, not prose:** Only add a rule to `AGENTS.md` if it cannot be enforced in types, tests, `scripts/archcheck`, `scripts/doccheck`, `.golangci.yml`, or `site/scripts/audit-dist.mjs`.
 - **Keep the public surface small:** Add interfaces only where implementations vary; wrap existing seams instead of adding speculative hooks.
 - **Deterministic offline tests:** Use `mockllm`, `httptest`, `t.TempDir`, and injected errors—never network calls, real API keys, or `time.Sleep` timing guesses.
 - **Sync docs & changelogs:** Update matching `docs/` guides and the touched module's `CHANGELOG.md` (`Unreleased`) when public APIs or behavior change; keep `README.md` concise with the key-free `mockllm` quickstart.
