@@ -108,12 +108,13 @@ if (existsSync(pkgJsonPath)) {
   }
 }
 
-const bannedStyleRe = /\b(?:from|via|to)-(?:purple|violet|fuchsia|indigo)-\d+|\bbg-clip-text\b/i;
+const bannedStyleRe =
+  /\b(?:from|via|to)-(?:purple|violet|fuchsia|indigo)-\d+|\bbg-clip-text\b|\b(?:shadow-(?:sm|md|lg|xl|2xl)|drop-shadow-[^\s"'`]+|bg-gradient-[^\s"'`]+|bg-linear-[^\s"'`]+)/i;
 for (const srcFile of walkFiles(SRC_DIR, (f) => /\.(astro|css|ts|tsx|js|jsx|html)$/i.test(f))) {
   const srcText = readFileSync(srcFile, 'utf8');
   const m = srcText.match(bannedStyleRe);
   if (m) {
-    fail(`${relative(SITE_DIR, srcFile)}: forbidden decorative style "${m[0]}" (no purple gradients or gradient text)`);
+    fail(`${relative(SITE_DIR, srcFile)}: forbidden decorative style "${m[0]}" (flat 1px hairlines only; no drop shadows, gradients, or purple accents)`);
   }
 }
 
