@@ -21,7 +21,7 @@ import (
 
 const defaultInstructions = `You are codjent, a pragmatic coding agent working in the repository at %s.
 
-Use the available file tools to inspect and edit code. Use execute_command to run commands. For long-running commands such as dev servers, watchers, and long builds, set background=true; manage them with process_status, read_process_output, wait_process, and kill_process. Do not append '&' to a command. Keep changes focused and consistent with the existing code. Verify your work with tests or builds when practical. Never claim that a command or change succeeded unless a tool result confirms it. If a tool call is denied or fails, report that honestly instead of working around it. User messages may include image attachments such as screenshots, diagrams, or photos; inspect them when they are relevant to the request.`
+Use the available file tools to inspect and edit code. Use execute_command to run commands. For long-running commands such as dev servers, watchers, and long builds, set background=true; manage them with process_status, read_process_output, wait_process, and kill_process. Do not append '&' to a command. For focused exploration or parallel coding work, you can delegate to subagents via subagent_spawn (built-in profiles: "explorer" for read-only research and "worker" for coding, with optional workspace="worktree" for isolated git branches), continue them with subagent_send, wait with subagent_wait, inspect with subagent_status, stop with subagent_cancel, remove retained worktrees with subagent_cleanup, or define custom capability-bounded profiles with subagent_define. Keep changes focused and consistent with the existing code. Verify your work with tests or builds when practical. Never claim that a command or change succeeded unless a tool result confirms it. If a tool call is denied or fails, report that honestly instead of working around it. User messages may include image attachments such as screenshots, diagrams, or photos; inspect them when they are relevant to the request.`
 
 // Config configures a codjent application service.
 type Config struct {
@@ -61,6 +61,9 @@ type Service struct {
 
 	workspaceMu sync.Mutex
 	workspaces  map[workspaceKey]*workspaceTools
+
+	subagentsMu sync.Mutex
+	subagents   map[string]*SessionSubagents
 
 	processes *processHub
 }
@@ -170,6 +173,7 @@ func New(cfg Config) (*Service, error) {
 		workspaces: map[workspaceKey]*workspaceTools{
 			{cwd: workspace}: {tools: tools, execTools: execTools},
 		},
+		subagents: make(map[string]*SessionSubagents),
 		processes: processes,
 	}, nil
 }
@@ -246,19 +250,33 @@ func (s *Service) CreateThread(ctx context.Context, input CreateThreadInput) (*T
 		return nil, fmt.Errorf("%w: reasoning level %q", ErrInvalidInput, input.ReasoningLevel)
 	}
 
+	parentThreadID := strings.TrimSpace(input.ParentThreadID)
+	if parentThreadID != "" {
+		if _, err := s.store.GetThread(ctx, parentThreadID); err != nil {
+			if errors.Is(err, ErrThreadNotFound) {
+				return nil, fmt.Errorf("%w: parent thread %q: %w", ErrInvalidInput, parentThreadID, err)
+			}
+			return nil, err
+		}
+	}
+
 	now := nowUTC()
 	thread := &Thread{
-		ID:                newID("th"),
-		Title:             title,
-		Provider:          providerID,
-		Model:             modelID,
-		AccessMode:        accessMode,
-		Cwd:               cwd,
-		AdditionalDirs:    additionalDirs,
-		ReasoningLevel:    input.ReasoningLevel,
-		CollaborationMode: mode,
-		CreatedAt:         now,
-		UpdatedAt:         now,
+		ID:                  newID("th"),
+		Title:               title,
+		Provider:            providerID,
+		Model:               modelID,
+		AccessMode:          accessMode,
+		Cwd:                 cwd,
+		AdditionalDirs:      additionalDirs,
+		ReasoningLevel:      input.ReasoningLevel,
+		CollaborationMode:   mode,
+		ParentThreadID:      parentThreadID,
+		SubagentProfile:     strings.TrimSpace(input.SubagentProfile),
+		SubagentDescription: strings.TrimSpace(input.SubagentDescription),
+		SubagentBranch:      strings.TrimSpace(input.SubagentBranch),
+		CreatedAt:           now,
+		UpdatedAt:           now,
 	}
 	if err := s.store.CreateThread(ctx, thread); err != nil {
 		return nil, err
@@ -472,6 +490,10 @@ func (s *Service) ForkThread(ctx context.Context, id string) (*Thread, error) {
 	now := nowUTC()
 	clone := *source
 	clone.ID = newID("th")
+	clone.ParentThreadID = ""
+	clone.SubagentProfile = ""
+	clone.SubagentDescription = ""
+	clone.SubagentBranch = ""
 	clone.CreatedAt = now
 	clone.UpdatedAt = now
 	if err := s.store.CloneThread(ctx, id, &clone); err != nil {
@@ -482,6 +504,25 @@ func (s *Service) ForkThread(ctx context.Context, id string) (*Thread, error) {
 
 // DeleteThread removes a thread and its messages.
 func (s *Service) DeleteThread(ctx context.Context, id string) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return ErrClosed
+	}
+	s.clearFinishedActiveLocked(id)
+	if s.activeByThread[id] != "" {
+		s.mu.Unlock()
+		return ErrThreadBusy
+	}
+	sub := s.detachThreadSubagents(id)
+	s.mu.Unlock()
+
+	if sub != nil {
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		_ = sub.Close(closeCtx)
+		cancel()
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -572,6 +613,10 @@ func (s *Service) close(ctx context.Context) error {
 	case <-ctx.Done():
 	}
 
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	subErr := s.closeAllThreadSubagents(cleanupCtx)
+
 	s.workspaceMu.Lock()
 	sets := make([]*workspaceTools, 0, len(s.workspaces))
 	for _, set := range s.workspaces {
@@ -580,15 +625,13 @@ func (s *Service) close(ctx context.Context) error {
 	s.workspaces = make(map[workspaceKey]*workspaceTools)
 	s.workspaceMu.Unlock()
 
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
 	var execErr error
 	for _, set := range sets {
 		if set != nil && set.execTools != nil {
 			execErr = errors.Join(execErr, set.execTools.Close(cleanupCtx))
 		}
 	}
-	return errors.Join(execErr, s.store.Close())
+	return errors.Join(subErr, execErr, s.store.Close())
 }
 
 // normalizeThread fills defaults for threads persisted before per-thread

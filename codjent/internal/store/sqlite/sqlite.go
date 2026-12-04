@@ -36,6 +36,10 @@ CREATE TABLE IF NOT EXISTS threads (
     additional_dirs TEXT NOT NULL DEFAULT '',
     reasoning_level TEXT NOT NULL DEFAULT '',
     collaboration_mode TEXT NOT NULL DEFAULT 'default',
+    parent_thread_id TEXT NOT NULL DEFAULT '',
+    subagent_profile TEXT NOT NULL DEFAULT '',
+    subagent_description TEXT NOT NULL DEFAULT '',
+    subagent_branch TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -146,6 +150,10 @@ func New(ctx context.Context, path string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_threads_parent ON threads(parent_thread_id)`); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("sqlite: create threads parent index: %w", err)
+	}
 	if err := migrateColumns(ctx, db, "providers", providerColumnMigrations); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -169,12 +177,16 @@ type columnMigration struct {
 }
 
 // threadColumnMigrations are additive upgrades for databases created before
-// per-thread ACP metadata.
+// per-thread ACP metadata and subagent lineage.
 var threadColumnMigrations = []columnMigration{
 	{name: "cwd", statement: `ALTER TABLE threads ADD COLUMN cwd TEXT NOT NULL DEFAULT ''`},
 	{name: "additional_dirs", statement: `ALTER TABLE threads ADD COLUMN additional_dirs TEXT NOT NULL DEFAULT ''`},
 	{name: "reasoning_level", statement: `ALTER TABLE threads ADD COLUMN reasoning_level TEXT NOT NULL DEFAULT ''`},
 	{name: "collaboration_mode", statement: `ALTER TABLE threads ADD COLUMN collaboration_mode TEXT NOT NULL DEFAULT 'default'`},
+	{name: "parent_thread_id", statement: `ALTER TABLE threads ADD COLUMN parent_thread_id TEXT NOT NULL DEFAULT ''`},
+	{name: "subagent_profile", statement: `ALTER TABLE threads ADD COLUMN subagent_profile TEXT NOT NULL DEFAULT ''`},
+	{name: "subagent_description", statement: `ALTER TABLE threads ADD COLUMN subagent_description TEXT NOT NULL DEFAULT ''`},
+	{name: "subagent_branch", statement: `ALTER TABLE threads ADD COLUMN subagent_branch TEXT NOT NULL DEFAULT ''`},
 }
 
 // providerColumnMigrations are additive upgrades for databases created before
@@ -299,16 +311,19 @@ func dataSourceName(path string, inMemory bool) string {
 	return u.String()
 }
 
+const threadSelectColumns = `id, title, provider, model, access_mode, cwd, additional_dirs, reasoning_level, collaboration_mode, parent_thread_id, subagent_profile, subagent_description, subagent_branch, created_at, updated_at`
+
 // CreateThread implements app.Store.
 func (s *Store) CreateThread(ctx context.Context, thread *app.Thread) error {
 	if thread == nil {
 		return fmt.Errorf("%w: thread is nil", app.ErrInvalidInput)
 	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO threads (id, title, provider, model, access_mode, cwd, additional_dirs, reasoning_level, collaboration_mode, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		INSERT INTO threads (id, title, provider, model, access_mode, cwd, additional_dirs, reasoning_level, collaboration_mode, parent_thread_id, subagent_profile, subagent_description, subagent_branch, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		thread.ID, thread.Title, thread.Provider, thread.Model, string(thread.AccessMode),
 		thread.Cwd, encodeStringList(thread.AdditionalDirs), string(thread.ReasoningLevel), string(thread.CollaborationMode),
+		thread.ParentThreadID, thread.SubagentProfile, thread.SubagentDescription, thread.SubagentBranch,
 		formatTime(thread.CreatedAt), formatTime(thread.UpdatedAt),
 	)
 	if err != nil {
@@ -320,7 +335,7 @@ func (s *Store) CreateThread(ctx context.Context, thread *app.Thread) error {
 // GetThread implements app.Store.
 func (s *Store) GetThread(ctx context.Context, id string) (*app.Thread, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, title, provider, model, access_mode, cwd, additional_dirs, reasoning_level, collaboration_mode, created_at, updated_at
+		SELECT `+threadSelectColumns+`
 		FROM threads WHERE id = ?`, id)
 	thread, err := scanThread(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -335,8 +350,8 @@ func (s *Store) GetThread(ctx context.Context, id string) (*app.Thread, error) {
 // ListThreads implements app.Store.
 func (s *Store) ListThreads(ctx context.Context) ([]*app.Thread, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, title, provider, model, access_mode, cwd, additional_dirs, reasoning_level, collaboration_mode, created_at, updated_at
-		FROM threads ORDER BY updated_at DESC, created_at DESC`)
+		SELECT `+threadSelectColumns+`
+		FROM threads WHERE parent_thread_id = '' ORDER BY updated_at DESC, created_at DESC`)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: list threads: %w", err)
 	}
@@ -368,7 +383,13 @@ func (s *Store) ListThreadsFiltered(ctx context.Context, filter app.ThreadFilter
 	}
 
 	conditions := []string{"1 = 1"}
-	args := make([]any, 0, 5)
+	args := make([]any, 0, 6)
+	if parentID := strings.TrimSpace(filter.ParentThreadID); parentID != "" {
+		conditions = append(conditions, "parent_thread_id = ?")
+		args = append(args, parentID)
+	} else if !filter.IncludeChildren {
+		conditions = append(conditions, "parent_thread_id = ''")
+	}
 	if cwd := strings.TrimSpace(filter.Cwd); cwd != "" {
 		if filter.IncludeUnassigned {
 			conditions = append(conditions, "(cwd = ? OR cwd = '')")
@@ -388,7 +409,7 @@ func (s *Store) ListThreadsFiltered(ctx context.Context, filter app.ThreadFilter
 	args = append(args, limit+1)
 
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, title, provider, model, access_mode, cwd, additional_dirs, reasoning_level, collaboration_mode, created_at, updated_at
+		SELECT `+threadSelectColumns+`
 		FROM threads WHERE `+strings.Join(conditions, " AND ")+`
 		ORDER BY updated_at DESC, id DESC LIMIT ?`, args...)
 	if err != nil {
@@ -422,10 +443,11 @@ func (s *Store) UpdateThread(ctx context.Context, thread *app.Thread) error {
 	}
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE threads
-		SET title = ?, provider = ?, model = ?, access_mode = ?, cwd = ?, additional_dirs = ?, reasoning_level = ?, collaboration_mode = ?, updated_at = ?
+		SET title = ?, provider = ?, model = ?, access_mode = ?, cwd = ?, additional_dirs = ?, reasoning_level = ?, collaboration_mode = ?, parent_thread_id = ?, subagent_profile = ?, subagent_description = ?, subagent_branch = ?, updated_at = ?
 		WHERE id = ?`,
 		thread.Title, thread.Provider, thread.Model, string(thread.AccessMode),
 		thread.Cwd, encodeStringList(thread.AdditionalDirs), string(thread.ReasoningLevel), string(thread.CollaborationMode),
+		thread.ParentThreadID, thread.SubagentProfile, thread.SubagentDescription, thread.SubagentBranch,
 		formatTime(thread.UpdatedAt), thread.ID,
 	)
 	if err != nil {
@@ -465,10 +487,11 @@ func (s *Store) CloneThread(ctx context.Context, sourceID string, clone *app.Thr
 	}
 
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO threads (id, title, provider, model, access_mode, cwd, additional_dirs, reasoning_level, collaboration_mode, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		INSERT INTO threads (id, title, provider, model, access_mode, cwd, additional_dirs, reasoning_level, collaboration_mode, parent_thread_id, subagent_profile, subagent_description, subagent_branch, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		clone.ID, clone.Title, clone.Provider, clone.Model, string(clone.AccessMode),
 		clone.Cwd, encodeStringList(clone.AdditionalDirs), string(clone.ReasoningLevel), string(clone.CollaborationMode),
+		clone.ParentThreadID, clone.SubagentProfile, clone.SubagentDescription, clone.SubagentBranch,
 		formatTime(clone.CreatedAt), formatTime(clone.UpdatedAt),
 	); err != nil {
 		return fmt.Errorf("sqlite: clone thread: %w", err)
@@ -492,16 +515,33 @@ func (s *Store) CloneThread(ctx context.Context, sourceID string, clone *app.Thr
 
 // DeleteThread implements app.Store.
 func (s *Store) DeleteThread(ctx context.Context, id string) error {
-	result, err := s.db.ExecContext(ctx, `DELETE FROM threads WHERE id = ?`, id)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
+		return fmt.Errorf("sqlite: begin delete thread: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var exists int
+	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM threads WHERE id = ?`, id).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return app.ErrThreadNotFound
+		}
+		return fmt.Errorf("sqlite: find thread: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		WITH RECURSIVE descendants(id) AS (
+			SELECT id FROM threads WHERE id = ?
+			UNION ALL
+			SELECT t.id FROM threads t JOIN descendants d ON t.parent_thread_id = d.id
+		)
+		DELETE FROM threads WHERE id IN (SELECT id FROM descendants)`, id,
+	); err != nil {
 		return fmt.Errorf("sqlite: delete thread: %w", err)
 	}
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("sqlite: delete thread: %w", err)
-	}
-	if affected == 0 {
-		return app.ErrThreadNotFound
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("sqlite: commit delete thread: %w", err)
 	}
 	return nil
 }
@@ -685,7 +725,9 @@ func scanThread(row scanner) (*app.Thread, error) {
 	)
 	if err := row.Scan(
 		&thread.ID, &thread.Title, &thread.Provider, &thread.Model, &accessMode,
-		&thread.Cwd, &additionalDirs, &reasoningLevel, &collaborationMode, &createdAt, &updatedAt,
+		&thread.Cwd, &additionalDirs, &reasoningLevel, &collaborationMode,
+		&thread.ParentThreadID, &thread.SubagentProfile, &thread.SubagentDescription, &thread.SubagentBranch,
+		&createdAt, &updatedAt,
 	); err != nil {
 		return nil, err
 	}

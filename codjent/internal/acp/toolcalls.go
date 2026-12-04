@@ -60,6 +60,8 @@ func toolKind(name string) string {
 		return "edit"
 	case "execute_command", "kill_process", "process_status", "read_process_output", "wait_process":
 		return "execute"
+	case "subagent_spawn", "subagent_send", "subagent_wait", "subagent_status", "subagent_cancel", "subagent_cleanup", "subagent_define":
+		return "other"
 	default:
 		return "other"
 	}
@@ -69,11 +71,13 @@ func toolKind(name string) string {
 // state. Unknown and external tools default to gated; read/search tools do not.
 func toolNeedsPermission(name string) bool {
 	switch name {
-	case "write_file", "edit_file", "execute_command", "kill_process":
+	case "write_file", "edit_file", "execute_command", "kill_process", "subagent_cleanup":
 		return true
 	case "read_file", "list_files", "glob_files", "grep_files",
 		"process_status", "read_process_output", "wait_process",
-		"task_create", "task_list", "task_update", "ask_user":
+		"task_create", "task_list", "task_update", "ask_user",
+		"subagent_spawn", "subagent_send", "subagent_wait",
+		"subagent_status", "subagent_cancel", "subagent_define":
 		return false
 	}
 	switch toolKind(name) {
@@ -149,6 +153,41 @@ func toolTitle(name, rawArguments string) string {
 		return "Update task"
 	case "ask_user":
 		return "Ask the user"
+	case "subagent_spawn":
+		if title := argumentString(arguments, "title"); title != "" {
+			return "Spawn " + truncateTitle(title)
+		}
+		if profile := argumentString(arguments, "profile"); profile != "" {
+			return "Spawn " + profile + " subagent"
+		}
+		return "Spawn subagent"
+	case "subagent_send":
+		if id := argumentString(arguments, "subagent_id"); id != "" {
+			return "Message subagent " + id
+		}
+		return "Message subagent"
+	case "subagent_wait":
+		return "Wait for subagents"
+	case "subagent_status":
+		if id := argumentString(arguments, "subagent_id"); id != "" {
+			return "Inspect subagent " + id
+		}
+		return "List subagents"
+	case "subagent_cancel":
+		if id := argumentString(arguments, "subagent_id"); id != "" {
+			return "Cancel subagent " + id
+		}
+		return "Cancel subagent"
+	case "subagent_cleanup":
+		if id := argumentString(arguments, "subagent_id"); id != "" {
+			return "Clean up subagent " + id
+		}
+		return "Clean up subagent"
+	case "subagent_define":
+		if defined := argumentString(arguments, "name"); defined != "" {
+			return "Define subagent " + defined
+		}
+		return "Define subagent"
 	default:
 		if name == "" {
 			return "Tool call"

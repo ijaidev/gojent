@@ -65,6 +65,9 @@ func (s *Server) resumeSession(ctx context.Context, raw json.RawMessage) (any, *
 	if strings.TrimSpace(params.SessionID) == "" {
 		return nil, invalidParams("sessionId is required")
 	}
+	if rpcErr := s.rejectIfChildSession(ctx, params.SessionID); rpcErr != nil {
+		return nil, rpcErr
+	}
 	replay := false
 	if params.ReplayFrom != nil {
 		if params.ReplayFrom.Type != replayFromStart {
@@ -152,7 +155,7 @@ func (s *Server) resumeSession(ctx context.Context, raw json.RawMessage) (any, *
 	}
 
 	if replay {
-		s.replayTranscript(sess, detail.Messages)
+		s.replayTranscript(ctx, sess, detail.Messages)
 	}
 	s.notifyIdleSnapshot(sess.id)
 	s.emitMCPNotices(sess.id, statuses)
@@ -171,6 +174,9 @@ func (s *Server) forkSession(ctx context.Context, raw json.RawMessage) (any, *rp
 	}
 	if strings.TrimSpace(params.SessionID) == "" {
 		return nil, invalidParams("sessionId is required")
+	}
+	if rpcErr := s.rejectIfChildSession(ctx, params.SessionID); rpcErr != nil {
+		return nil, rpcErr
 	}
 
 	if err := s.service.ReloadProviders(ctx); err != nil {
@@ -268,6 +274,9 @@ func (s *Server) deleteSession(ctx context.Context, raw json.RawMessage) (any, *
 	if strings.TrimSpace(params.SessionID) == "" {
 		return nil, invalidParams("sessionId is required")
 	}
+	if rpcErr := s.rejectIfChildSession(ctx, params.SessionID); rpcErr != nil {
+		return nil, rpcErr
+	}
 
 	if sess, ok := s.detachSession(params.SessionID); ok {
 		s.stopSession(ctx, sess)
@@ -287,6 +296,9 @@ func (s *Server) closeSession(ctx context.Context, raw json.RawMessage) (any, *r
 	}
 	if strings.TrimSpace(params.SessionID) == "" {
 		return nil, invalidParams("sessionId is required")
+	}
+	if rpcErr := s.rejectIfChildSession(ctx, params.SessionID); rpcErr != nil {
+		return nil, rpcErr
 	}
 
 	if sess, ok := s.detachSession(params.SessionID); ok {
@@ -323,6 +335,7 @@ func (s *Server) stopSession(ctx context.Context, sess *session) {
 	if err := sess.closeMCP(); err != nil {
 		s.logger.Printf("session %s: close MCP: %v", sess.id, err)
 	}
+	sess.closeSubagents(ctx, s)
 
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()

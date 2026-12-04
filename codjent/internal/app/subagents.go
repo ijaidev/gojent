@@ -1,0 +1,678 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ijaidev/gojent/core/agent"
+	"github.com/ijaidev/gojent/core/llm"
+	"github.com/ijaidev/gojent/core/session"
+	"github.com/ijaidev/gojent/core/tool"
+	"github.com/ijaidev/gojent/tools/exec"
+	"github.com/ijaidev/gojent/tools/fs"
+	"github.com/ijaidev/gojent/tools/subagent"
+)
+
+const (
+	subagentProfileExplorer = "explorer"
+	subagentProfileWorker   = "worker"
+	maxDynamicProfiles      = 16
+)
+
+var explorerToolNames = []string{
+	"read_file",
+	"list_files",
+	"glob_files",
+	"grep_files",
+}
+
+var workerToolNames = []string{
+	"read_file",
+	"write_file",
+	"edit_file",
+	"list_files",
+	"glob_files",
+	"grep_files",
+	"execute_command",
+	"process_status",
+	"read_process_output",
+	"wait_process",
+	"kill_process",
+}
+
+// ChildToolApprovalRequest describes a tool call inside a child subagent run
+// that must be checked by a transport approval policy.
+type ChildToolApprovalRequest struct {
+	SessionID       string   `json:"session_id"`
+	ParentSessionID string   `json:"parent_session_id"`
+	SubagentID      string   `json:"subagent_id"`
+	Cwd             string   `json:"cwd"`
+	AdditionalDirs  []string `json:"additional_dirs,omitempty"`
+	ToolCallID      string   `json:"tool_call_id"`
+	Name            string   `json:"name"`
+	Arguments       string   `json:"arguments"`
+}
+
+// ChildToolApprovalFunc gates tool calls inside child subagent runs.
+type ChildToolApprovalFunc func(ctx context.Context, req ChildToolApprovalRequest) (ToolApprovalDecision, error)
+
+// SessionSubagentConfig configures a session-scoped subagent host.
+type SessionSubagentConfig struct {
+	ParentThreadID string
+	Cwd            string
+	AdditionalDirs []string
+	Observer       subagent.Observer
+	Approval       ChildToolApprovalFunc
+}
+
+// SessionSubagents owns the session-scoped subagent manager, lifecycle tools,
+// and per-worktree exec tool sets for one parent session or thread.
+type SessionSubagents struct {
+	manager *subagent.Manager
+	tools   *subagent.Tools
+
+	mu             sync.Mutex
+	closed         bool
+	execTools      []*exec.Tools
+	contextWindows map[string]int
+}
+
+// NewSessionSubagents constructs a session-scoped subagent host using built-in
+// code-defined profiles and capability-attenuated dynamic definitions.
+func (s *Service) NewSessionSubagents(cfg SessionSubagentConfig) (*SessionSubagents, error) {
+	if s.isClosed() {
+		return nil, ErrClosed
+	}
+	parentCwd, err := s.resolveCwd(cfg.Cwd)
+	if err != nil {
+		return nil, err
+	}
+	additionalDirs, err := s.resolveAdditionalDirs(cfg.AdditionalDirs, parentCwd)
+	if err != nil {
+		return nil, err
+	}
+	parentThreadID := strings.TrimSpace(cfg.ParentThreadID)
+
+	worktreeProvider, err := subagent.NewGitWorktreeProvider(subagent.GitWorktreeConfig{
+		RepoDir: parentCwd,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("app: create worktree provider: %w", err)
+	}
+	scopedWorkspace := &scopedWorkspaceProvider{
+		base:  worktreeProvider,
+		store: s.store,
+	}
+
+	host := &SessionSubagents{
+		contextWindows: make(map[string]int),
+	}
+
+	profiles := []subagent.Profile{
+		{
+			Name:         subagentProfileExplorer,
+			Description:  "Read-only codebase researcher for inspecting files, searching symbols, and gathering context.",
+			Instructions: "You are a read-only explorer subagent. Inspect the codebase using read_file, list_files, glob_files, and grep_files, and report accurate findings concisely.",
+			ToolNames:    slices.Clone(explorerToolNames),
+			Workspace:    subagent.WorkspaceInherit,
+			AllowNested:  false,
+		},
+		{
+			Name:         subagentProfileWorker,
+			Description:  "General coding subagent capable of reading, editing, running commands, and delegating subtasks.",
+			Instructions: "You are a coding worker subagent. Implement the assigned task carefully using the available tools, verify your changes when practical, and report exact results concisely.",
+			ToolNames:    slices.Clone(workerToolNames),
+			Workspace:    subagent.WorkspaceInherit,
+			AllowNested:  true,
+		},
+	}
+
+	manager, err := subagent.NewManager(subagent.ManagerConfig{
+		Profiles: profiles,
+		Store:    &threadSessionStore{store: s.store},
+		SessionFactory: func(ctx context.Context, req subagent.SessionCreateRequest) (session.Session, error) {
+			return s.createSubagentSession(ctx, parentThreadID, req)
+		},
+		Workspace: scopedWorkspace,
+		ToolBuilder: func(_ context.Context, req subagent.ToolBuildRequest) ([]tool.Tool, error) {
+			return host.buildTools(parentCwd, additionalDirs, req)
+		},
+		RunHooks: func(ctx context.Context, meta subagent.RunMeta) subagent.RunHooksResult {
+			return s.subagentRunHooks(ctx, host, parentThreadID, cfg.Approval, meta)
+		},
+		Observer: cfg.Observer,
+		Dynamic: &subagent.DynamicConfig{
+			AllowedToolNames: slices.Clone(workerToolNames),
+			AllowWorktree:    true,
+			AllowNested:      true,
+			MaxProfiles:      maxDynamicProfiles,
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("app: create subagent manager: %w", err)
+	}
+
+	tools, err := subagent.NewTools(manager)
+	if err != nil {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = manager.Close(closeCtx)
+		cancel()
+		return nil, fmt.Errorf("app: create subagent tools: %w", err)
+	}
+
+	host.manager = manager
+	host.tools = tools
+	return host, nil
+}
+
+// Tools returns the subagent lifecycle tools bound to this session host.
+func (h *SessionSubagents) Tools() []tool.Tool {
+	if h == nil || h.tools == nil {
+		return nil
+	}
+	return h.tools.All()
+}
+
+// Manager returns the underlying subagent Manager.
+func (h *SessionSubagents) Manager() *subagent.Manager {
+	if h == nil {
+		return nil
+	}
+	return h.manager
+}
+
+// ContextWindow returns the last observed model context window for a child
+// session ID, or zero if unknown.
+func (h *SessionSubagents) ContextWindow(sessionID string) int {
+	if h == nil {
+		return 0
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.contextWindows[sessionID]
+}
+
+// Close cancels all active subagents, waits for worker goroutines to exit, and
+// closes all per-child exec managers.
+func (h *SessionSubagents) Close(ctx context.Context) error {
+	if h == nil {
+		return nil
+	}
+	var closeErr error
+	if h.tools != nil {
+		closeErr = h.tools.Close(ctx)
+	} else if h.manager != nil {
+		closeErr = h.manager.Close(ctx)
+	}
+
+	h.mu.Lock()
+	h.closed = true
+	execSets := h.execTools
+	h.execTools = nil
+	h.mu.Unlock()
+
+	for _, set := range execSets {
+		if set != nil {
+			closeErr = errors.Join(closeErr, set.Close(ctx))
+		}
+	}
+	return closeErr
+}
+
+func (h *SessionSubagents) setContextWindow(sessionID string, window int) {
+	if h == nil || sessionID == "" || window <= 0 {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.contextWindows == nil {
+		h.contextWindows = make(map[string]int)
+	}
+	h.contextWindows[sessionID] = window
+}
+
+func (h *SessionSubagents) buildTools(parentCwd string, parentAdditionalDirs []string, req subagent.ToolBuildRequest) ([]tool.Tool, error) {
+	if len(req.RequestedTools) == 0 {
+		return nil, nil
+	}
+
+	cwd := strings.TrimSpace(req.Workspace.ResolvedPath)
+	if cwd == "" {
+		cwd = strings.TrimSpace(req.Workspace.Path)
+	}
+	if cwd == "" {
+		cwd = parentCwd
+	}
+
+	var additionalDirs []string
+	if !req.Workspace.Isolated {
+		additionalDirs = slices.Clone(parentAdditionalDirs)
+	}
+
+	tools, execTools, err := newToolsForNames(cwd, additionalDirs, req.RequestedTools)
+	if err != nil {
+		return nil, err
+	}
+	if execTools != nil {
+		h.mu.Lock()
+		closed := h.closed
+		if !closed {
+			h.execTools = append(h.execTools, execTools)
+		}
+		h.mu.Unlock()
+		if closed {
+			_ = execTools.Close(context.Background())
+			return nil, ErrClosed
+		}
+	}
+	return tools, nil
+}
+
+func newToolsForNames(workspace string, additionalDirs, requested []string) ([]tool.Tool, *exec.Tools, error) {
+	fsConfig := fs.Config{BaseDir: workspace, AdditionalDirs: additionalDirs}
+
+	var (
+		execTools *exec.Tools
+		needExec  bool
+	)
+	for _, name := range requested {
+		switch name {
+		case "execute_command", "process_status", "read_process_output", "wait_process", "kill_process":
+			needExec = true
+		}
+	}
+
+	execByName := make(map[string]tool.Tool)
+	if needExec {
+		manager, err := exec.NewManager(exec.ManagerConfig{
+			BaseDir:        workspace,
+			AdditionalDirs: additionalDirs,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		created, err := exec.NewTools(manager)
+		if err != nil {
+			_ = manager.Close(context.Background())
+			return nil, nil, err
+		}
+		execTools = created
+		for _, candidate := range created.All() {
+			execByName[candidate.Spec().Name] = candidate
+		}
+	}
+
+	closeExecOnErr := func() {
+		if execTools != nil {
+			_ = execTools.Close(context.Background())
+		}
+	}
+
+	built := make([]tool.Tool, 0, len(requested))
+	for _, name := range requested {
+		var (
+			builtTool tool.Tool
+			err       error
+		)
+		switch name {
+		case "read_file":
+			builtTool, err = fs.NewReadFileTool(fsConfig)
+		case "write_file":
+			builtTool, err = fs.NewWriteFileTool(fsConfig)
+		case "edit_file":
+			builtTool, err = fs.NewEditFileTool(fsConfig)
+		case "list_files":
+			builtTool, err = fs.NewListFilesTool(fsConfig)
+		case "glob_files":
+			builtTool, err = fs.NewGlobFilesTool(fsConfig)
+		case "grep_files":
+			builtTool, err = fs.NewGrepFilesTool(fsConfig)
+		case "execute_command", "process_status", "read_process_output", "wait_process", "kill_process":
+			var ok bool
+			builtTool, ok = execByName[name]
+			if !ok {
+				err = fmt.Errorf("app: unknown exec tool %q", name)
+			}
+		default:
+			err = fmt.Errorf("app: disallowed subagent tool %q", name)
+		}
+		if err != nil {
+			closeExecOnErr()
+			return nil, nil, err
+		}
+		built = append(built, builtTool)
+	}
+	return built, execTools, nil
+}
+
+func (s *Service) createSubagentSession(ctx context.Context, fallbackParentID string, req subagent.SessionCreateRequest) (session.Session, error) {
+	parentID := strings.TrimSpace(req.ParentSessionID)
+	if parentID == "" {
+		parentID = fallbackParentID
+	}
+	if parentID == "" {
+		return session.Session{}, fmt.Errorf("%w: parent thread ID is required for subagent session", ErrInvalidInput)
+	}
+
+	parentThread, err := s.store.GetThread(ctx, parentID)
+	if err != nil {
+		return session.Session{}, err
+	}
+	s.normalizeThread(parentThread)
+
+	cwd := strings.TrimSpace(req.Workspace.ResolvedPath)
+	if cwd == "" {
+		cwd = strings.TrimSpace(req.Workspace.Path)
+	}
+	if cwd == "" {
+		cwd = parentThread.Cwd
+	}
+
+	var additionalDirs []string
+	if !req.Workspace.Isolated {
+		additionalDirs = slices.Clone(parentThread.AdditionalDirs)
+	}
+
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		title = strings.TrimSpace(req.Profile)
+	}
+
+	childThread, err := s.CreateThread(ctx, CreateThreadInput{
+		Title:               title,
+		Provider:            parentThread.Provider,
+		Model:               parentThread.Model,
+		AccessMode:          parentThread.AccessMode,
+		Cwd:                 cwd,
+		AdditionalDirs:      additionalDirs,
+		ReasoningLevel:      parentThread.ReasoningLevel,
+		CollaborationMode:   parentThread.CollaborationMode,
+		ParentThreadID:      parentThread.ID,
+		SubagentProfile:     req.Profile,
+		SubagentDescription: req.Description,
+		SubagentBranch:      req.Workspace.Branch,
+	})
+	if err != nil {
+		return session.Session{}, err
+	}
+	return session.Session{ID: childThread.ID}, nil
+}
+
+func (s *Service) subagentRunHooks(
+	ctx context.Context,
+	host *SessionSubagents,
+	fallbackParentID string,
+	approval ChildToolApprovalFunc,
+	meta subagent.RunMeta,
+) subagent.RunHooksResult {
+	childThread, err := s.store.GetThread(ctx, meta.Session.ID)
+	if err != nil {
+		return subagent.RunHooksResult{
+			Policy: agent.Hooks{
+				OnBeforeTool: func(context.Context, *agent.ToolRequest) (agent.Decision, error) {
+					return agent.Deny, nil
+				},
+			},
+		}
+	}
+	s.normalizeThread(childThread)
+
+	planMode := childThread.CollaborationMode == CollaborationPlan
+	parentID := strings.TrimSpace(meta.ParentSessionID)
+	if parentID == "" {
+		parentID = fallbackParentID
+	}
+	if !planMode && parentID != "" {
+		if parentThread, parentErr := s.store.GetThread(ctx, parentID); parentErr == nil && parentThread != nil {
+			s.normalizeThread(parentThread)
+			planMode = parentThread.CollaborationMode == CollaborationPlan
+		}
+	}
+
+	model, modelErr := s.models.NewModel(ctx, childThread.Provider, childThread.Model)
+	if modelErr == nil && model != nil {
+		host.setContextWindow(meta.Session.ID, model.Info().Limits.ContextWindow)
+	}
+
+	cwd := strings.TrimSpace(meta.Workspace.ResolvedPath)
+	if cwd == "" {
+		cwd = childThread.Cwd
+	}
+	var childDirs []string
+	if !meta.Workspace.Isolated {
+		childDirs = slices.Clone(childThread.AdditionalDirs)
+	}
+
+	instructions := strings.TrimSpace(meta.Profile.Instructions)
+	if cwd != "" {
+		if instructions != "" {
+			instructions += "\n\n"
+		}
+		instructions += "Working directory: " + cwd
+		if meta.Workspace.Branch != "" {
+			instructions += "\nGit branch: " + meta.Workspace.Branch
+		}
+	}
+
+	return subagent.RunHooksResult{
+		Model:        model,
+		Instructions: instructions,
+		Policy: agent.Hooks{
+			OnBeforeTool: func(toolCtx context.Context, req *agent.ToolRequest) (agent.Decision, error) {
+				// Grandchild runs inherit this policy via agent ancestry; let the
+				// grandchild's own RunHooks policy handle its tool gating with
+				// its own session ID while still enforcing plan mode here.
+				if activeSess, ok := session.FromContext(toolCtx); ok && activeSess.ID != "" && activeSess.ID != meta.Session.ID {
+					if planMode && isMutatingTool(req.Call.Name) {
+						return agent.Deny, nil
+					}
+					return agent.Allow, nil
+				}
+
+				if planMode && isMutatingTool(req.Call.Name) {
+					return agent.Deny, nil
+				}
+				args := string(req.Call.Arguments)
+				if args == "" {
+					args = "{}"
+				}
+				if approval != nil {
+					decision, approveErr := approval(toolCtx, ChildToolApprovalRequest{
+						SessionID:       meta.Session.ID,
+						ParentSessionID: parentID,
+						SubagentID:      meta.SubagentID,
+						Cwd:             cwd,
+						AdditionalDirs:  slices.Clone(childDirs),
+						ToolCallID:      req.Call.ID,
+						Name:            req.Call.Name,
+						Arguments:       args,
+					})
+					if approveErr != nil {
+						return agent.Deny, fmt.Errorf("tool approval: %w", approveErr)
+					}
+					if !decision.Allow {
+						return agent.Deny, nil
+					}
+					return agent.Allow, nil
+				}
+				if childThread.AccessMode == AccessAsk && isMutatingTool(req.Call.Name) {
+					return agent.Deny, nil
+				}
+				return agent.Allow, nil
+			},
+		},
+	}
+}
+
+func isMutatingTool(name string) bool {
+	switch name {
+	case "write_file", "edit_file", "execute_command", "kill_process", "subagent_cleanup":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasToolNamed(tools []tool.Tool, name string) bool {
+	for _, candidate := range tools {
+		if !tool.IsNilTool(candidate) && candidate.Spec().Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) subagentsForThread(thread *Thread) (*SessionSubagents, error) {
+	s.subagentsMu.Lock()
+	existing := s.subagents[thread.ID]
+	s.subagentsMu.Unlock()
+	if existing != nil {
+		return existing, nil
+	}
+
+	created, err := s.NewSessionSubagents(SessionSubagentConfig{
+		ParentThreadID: thread.ID,
+		Cwd:            thread.Cwd,
+		AdditionalDirs: thread.AdditionalDirs,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	s.subagentsMu.Lock()
+	defer s.subagentsMu.Unlock()
+	if s.isClosed() {
+		go func() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = created.Close(closeCtx)
+			cancel()
+		}()
+		return nil, ErrClosed
+	}
+	if existing = s.subagents[thread.ID]; existing != nil {
+		go func() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = created.Close(closeCtx)
+			cancel()
+		}()
+		return existing, nil
+	}
+	s.subagents[thread.ID] = created
+	return created, nil
+}
+
+func (s *Service) detachThreadSubagents(threadID string) *SessionSubagents {
+	s.subagentsMu.Lock()
+	defer s.subagentsMu.Unlock()
+	sub := s.subagents[threadID]
+	delete(s.subagents, threadID)
+	return sub
+}
+
+func (s *Service) closeAllThreadSubagents(ctx context.Context) error {
+	s.subagentsMu.Lock()
+	hosts := make([]*SessionSubagents, 0, len(s.subagents))
+	for _, host := range s.subagents {
+		hosts = append(hosts, host)
+	}
+	s.subagents = make(map[string]*SessionSubagents)
+	s.subagentsMu.Unlock()
+
+	var closeErr error
+	for _, host := range hosts {
+		if host != nil {
+			closeErr = errors.Join(closeErr, host.Close(ctx))
+		}
+	}
+	return closeErr
+}
+
+// threadSessionStore adapts app.Store onto core/session.Store so subagent runs
+// persist directly into child threads and messages.
+type threadSessionStore struct {
+	store Store
+}
+
+var _ session.Store = (*threadSessionStore)(nil)
+
+func (s *threadSessionStore) Load(ctx context.Context, sess session.Session) ([]llm.Message, error) {
+	if err := sess.Validate(); err != nil {
+		return nil, err
+	}
+	stored, err := s.store.ListMessages(ctx, sess.ID)
+	if err != nil {
+		return nil, err
+	}
+	messages := make([]llm.Message, 0, len(stored))
+	for _, message := range stored {
+		if message != nil {
+			messages = append(messages, message.ToLLM())
+		}
+	}
+	return messages, nil
+}
+
+func (s *threadSessionStore) Append(ctx context.Context, sess session.Session, messages ...llm.Message) error {
+	if err := sess.Validate(); err != nil {
+		return err
+	}
+	if len(messages) == 0 {
+		return session.ErrMessagesRequired
+	}
+	now := nowUTC()
+	converted := make([]*Message, 0, len(messages))
+	for i := range messages {
+		if msg := messageFromLLM(sess.ID, &messages[i], now); msg != nil {
+			converted = append(converted, msg)
+		}
+	}
+	if len(converted) == 0 {
+		return nil
+	}
+	return s.store.AppendMessages(ctx, converted...)
+}
+
+// scopedWorkspaceProvider ensures nested WorkspaceInherit subagents inherit
+// their immediate parent thread's Cwd (for example, a parent worker's isolated
+// worktree) instead of falling back to the root repository directory.
+type scopedWorkspaceProvider struct {
+	base  subagent.WorkspaceProvider
+	store Store
+}
+
+func (p *scopedWorkspaceProvider) Prepare(ctx context.Context, req subagent.WorkspaceRequest) (subagent.WorkspaceHandle, error) {
+	mode := req.Mode
+	if mode == "" {
+		mode = subagent.WorkspaceInherit
+	}
+	if mode == subagent.WorkspaceInherit {
+		if sess, ok := session.FromContext(ctx); ok && sess.ID != "" {
+			if parentThread, err := p.store.GetThread(ctx, sess.ID); err == nil && parentThread != nil && strings.TrimSpace(parentThread.Cwd) != "" {
+				resolved, err := filepath.EvalSymlinks(parentThread.Cwd)
+				if err == nil {
+					return subagent.WorkspaceHandle{
+						Mode:         subagent.WorkspaceInherit,
+						Path:         resolved,
+						ResolvedPath: resolved,
+						Isolated:     false,
+					}, nil
+				}
+			}
+		}
+	}
+	return p.base.Prepare(ctx, req)
+}
+
+func (p *scopedWorkspaceProvider) Inspect(ctx context.Context, handle subagent.WorkspaceHandle) (subagent.WorkspaceSummary, error) {
+	return p.base.Inspect(ctx, handle)
+}
+
+func (p *scopedWorkspaceProvider) Cleanup(ctx context.Context, handle subagent.WorkspaceHandle) error {
+	return p.base.Cleanup(ctx, handle)
+}

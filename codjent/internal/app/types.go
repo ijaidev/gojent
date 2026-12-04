@@ -92,17 +92,21 @@ const MaxThreadPageLimit = 200
 
 // Thread is a persisted conversation and its model settings.
 type Thread struct {
-	ID                string             `json:"id"`
-	Title             string             `json:"title"`
-	Provider          string             `json:"provider"`
-	Model             string             `json:"model"`
-	AccessMode        AccessMode         `json:"access_mode"`
-	Cwd               string             `json:"cwd"`
-	AdditionalDirs    []string           `json:"additional_dirs,omitempty"`
-	ReasoningLevel    llm.ReasoningLevel `json:"reasoning_level,omitempty"`
-	CollaborationMode CollaborationMode  `json:"collaboration_mode"`
-	CreatedAt         time.Time          `json:"created_at"`
-	UpdatedAt         time.Time          `json:"updated_at"`
+	ID                  string             `json:"id"`
+	Title               string             `json:"title"`
+	Provider            string             `json:"provider"`
+	Model               string             `json:"model"`
+	AccessMode          AccessMode         `json:"access_mode"`
+	Cwd                 string             `json:"cwd"`
+	AdditionalDirs      []string           `json:"additional_dirs,omitempty"`
+	ReasoningLevel      llm.ReasoningLevel `json:"reasoning_level,omitempty"`
+	CollaborationMode   CollaborationMode  `json:"collaboration_mode"`
+	ParentThreadID      string             `json:"parent_thread_id,omitempty"`
+	SubagentProfile     string             `json:"subagent_profile,omitempty"`
+	SubagentDescription string             `json:"subagent_description,omitempty"`
+	SubagentBranch      string             `json:"subagent_branch,omitempty"`
+	CreatedAt           time.Time          `json:"created_at"`
+	UpdatedAt           time.Time          `json:"updated_at"`
 }
 
 // ThreadCursor marks a page boundary in a thread listing.
@@ -114,11 +118,15 @@ type ThreadCursor struct {
 // ThreadFilter selects a page of threads. An empty Cwd matches every workspace.
 // IncludeUnassigned also matches threads whose cwd is empty because they
 // predate per-thread workspaces; the service resolves those to its workspace.
+// By default child threads (ParentThreadID != "") are omitted unless
+// IncludeChildren is true or ParentThreadID is specified.
 type ThreadFilter struct {
 	Cwd               string
 	After             *ThreadCursor
 	Limit             int
 	IncludeUnassigned bool
+	IncludeChildren   bool
+	ParentThreadID    string
 }
 
 // ThreadPage is one page of threads. Next is set only when another page exists.
@@ -419,14 +427,18 @@ func reasoningText(parts []llm.Part) string {
 
 // CreateThreadInput is the request body for creating a thread.
 type CreateThreadInput struct {
-	Title             string             `json:"title"`
-	Provider          string             `json:"provider"`
-	Model             string             `json:"model"`
-	AccessMode        AccessMode         `json:"access_mode"`
-	Cwd               string             `json:"cwd,omitempty"`
-	AdditionalDirs    []string           `json:"additional_dirs,omitempty"`
-	ReasoningLevel    llm.ReasoningLevel `json:"reasoning_level,omitempty"`
-	CollaborationMode CollaborationMode  `json:"collaboration_mode,omitempty"`
+	Title               string             `json:"title"`
+	Provider            string             `json:"provider"`
+	Model               string             `json:"model"`
+	AccessMode          AccessMode         `json:"access_mode"`
+	Cwd                 string             `json:"cwd,omitempty"`
+	AdditionalDirs      []string           `json:"additional_dirs,omitempty"`
+	ReasoningLevel      llm.ReasoningLevel `json:"reasoning_level,omitempty"`
+	CollaborationMode   CollaborationMode  `json:"collaboration_mode,omitempty"`
+	ParentThreadID      string             `json:"parent_thread_id,omitempty"`
+	SubagentProfile     string             `json:"subagent_profile,omitempty"`
+	SubagentDescription string             `json:"subagent_description,omitempty"`
+	SubagentBranch      string             `json:"subagent_branch,omitempty"`
 	// AllowUnconfiguredProvider lets an ACP client open a session before any
 	// LLM provider is configured (for example during a startup probe so the
 	// client can expose provider setup UI). HTTP callers leave this false.

@@ -685,6 +685,18 @@ func (s *Service) execute(r *run) {
 		combined = append(combined, r.extraTools...)
 		tools = combined
 	}
+	if r.thread.ParentThreadID == "" && !hasToolNamed(tools, "subagent_spawn") {
+		subagents, subErr := s.subagentsForThread(r.thread)
+		if subErr != nil {
+			s.failRun(r, fmt.Errorf("create subagent tools: %w", subErr))
+			return
+		}
+		subTools := subagents.Tools()
+		combined := make([]tool.Tool, 0, len(tools)+len(subTools))
+		combined = append(combined, tools...)
+		combined = append(combined, subTools...)
+		tools = combined
+	}
 	tools = s.processes.wrap(tools, r.observer)
 	contextWindow := model.Info().Limits.ContextWindow
 
@@ -804,6 +816,13 @@ func (s *Service) execute(r *run) {
 }
 
 func (s *Service) beforeTool(r *run, ctx context.Context, req *agent.ToolRequest) (agent.Decision, error) {
+	if sess, ok := session.FromContext(ctx); ok && sess.ID != "" && sess.ID != r.thread.ID {
+		if r.thread.CollaborationMode == CollaborationPlan && isMutatingTool(req.Call.Name) {
+			return agent.Deny, nil
+		}
+		return agent.Allow, nil
+	}
+
 	call := req.Call
 	arguments := string(call.Arguments)
 	if arguments == "" {

@@ -926,3 +926,194 @@ func TestConcurrentOpenMigratesLegacySchema(t *testing.T) {
 		t.Fatalf("legacy thread after concurrent migration = %+v", thread)
 	}
 }
+
+func TestSubagentLineageMigrationListingAndCascadingDelete(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "codjent.db")
+	// Legacy pre-subagent database that already has ACP columns but lacks
+	// parent_thread_id / subagent_* columns.
+	legacySchema := `
+CREATE TABLE threads (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    access_mode TEXT NOT NULL,
+    cwd TEXT NOT NULL DEFAULT '',
+    additional_dirs TEXT NOT NULL DEFAULT '',
+    reasoning_level TEXT NOT NULL DEFAULT '',
+    collaboration_mode TEXT NOT NULL DEFAULT 'default',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE messages (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    format_version INTEGER NOT NULL,
+    message TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);`
+
+	db, err := sql.Open("sqlite", dataSourceName(path, false))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := db.Exec(legacySchema); err != nil {
+		t.Fatalf("create legacy schema: %v", err)
+	}
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	if _, err := db.Exec(`
+		INSERT INTO threads (id, title, provider, model, access_mode, cwd, created_at, updated_at)
+		VALUES ('th_root', 'Root Thread', 'mock', 'mock-1', 'ask', '/work/root', ?, ?)`,
+		formatTime(base), formatTime(base),
+	); err != nil {
+		t.Fatalf("insert root thread: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close raw db: %v", err)
+	}
+
+	ctx := context.Background()
+	store, err := New(ctx, path)
+	if err != nil {
+		t.Fatalf("New first open: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close first open: %v", err)
+	}
+
+	// Idempotent reopen must succeed without migration/index errors.
+	store, err = New(ctx, path)
+	if err != nil {
+		t.Fatalf("New second open: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	root, err := store.GetThread(ctx, "th_root")
+	if err != nil {
+		t.Fatalf("GetThread root: %v", err)
+	}
+	if root.Title != "Root Thread" || root.ParentThreadID != "" || root.SubagentProfile != "" {
+		t.Fatalf("migrated root = %+v", root)
+	}
+
+	child := &app.Thread{
+		ID:                  "th_child",
+		Title:               "Child Worker",
+		Provider:            "mock",
+		Model:               "mock-1",
+		AccessMode:          app.AccessAsk,
+		Cwd:                 "/work/root",
+		CollaborationMode:   app.CollaborationDefault,
+		ParentThreadID:      "th_root",
+		SubagentProfile:     "worker",
+		SubagentDescription: "Implement feature",
+		SubagentBranch:      "gojent-subagent/sub_1",
+		CreatedAt:           base.Add(time.Minute),
+		UpdatedAt:           base.Add(time.Minute),
+	}
+	if err := store.CreateThread(ctx, child); err != nil {
+		t.Fatalf("CreateThread child: %v", err)
+	}
+
+	grandchild := &app.Thread{
+		ID:                  "th_grandchild",
+		Title:               "Grandchild Explorer",
+		Provider:            "mock",
+		Model:               "mock-1",
+		AccessMode:          app.AccessAsk,
+		Cwd:                 "/work/root",
+		CollaborationMode:   app.CollaborationDefault,
+		ParentThreadID:      "th_child",
+		SubagentProfile:     "explorer",
+		SubagentDescription: "Inspect helpers",
+		CreatedAt:           base.Add(2 * time.Minute),
+		UpdatedAt:           base.Add(2 * time.Minute),
+	}
+	if err := store.CreateThread(ctx, grandchild); err != nil {
+		t.Fatalf("CreateThread grandchild: %v", err)
+	}
+
+	for _, pair := range []struct {
+		msgID    string
+		threadID string
+		text     string
+	}{
+		{"msg_root", "th_root", "root msg"},
+		{"msg_child", "th_child", "child msg"},
+		{"msg_grandchild", "th_grandchild", "grandchild msg"},
+	} {
+		if err := store.AppendMessages(ctx, &app.Message{
+			ID:        pair.msgID,
+			ThreadID:  pair.threadID,
+			Payload:   llm.UserMessage(pair.text),
+			CreatedAt: base,
+		}); err != nil {
+			t.Fatalf("AppendMessages %s: %v", pair.msgID, err)
+		}
+	}
+
+	gotChild, err := store.GetThread(ctx, "th_child")
+	if err != nil {
+		t.Fatalf("GetThread child: %v", err)
+	}
+	if gotChild.ParentThreadID != "th_root" || gotChild.SubagentProfile != "worker" ||
+		gotChild.SubagentDescription != "Implement feature" || gotChild.SubagentBranch != "gojent-subagent/sub_1" {
+		t.Fatalf("gotChild lineage = %+v", gotChild)
+	}
+
+	// Default ListThreads and ListThreadsFiltered omit child threads.
+	listed, err := store.ListThreads(ctx)
+	if err != nil {
+		t.Fatalf("ListThreads: %v", err)
+	}
+	if len(listed) != 1 || listed[0].ID != "th_root" {
+		t.Fatalf("ListThreads = %+v, want only th_root", listed)
+	}
+
+	filteredDefault, err := store.ListThreadsFiltered(ctx, app.ThreadFilter{})
+	if err != nil {
+		t.Fatalf("ListThreadsFiltered default: %v", err)
+	}
+	if len(filteredDefault.Threads) != 1 || filteredDefault.Threads[0].ID != "th_root" {
+		t.Fatalf("ListThreadsFiltered default = %+v, want only th_root", filteredDefault.Threads)
+	}
+
+	// IncludeChildren finds root, child, and grandchild.
+	allPage, err := store.ListThreadsFiltered(ctx, app.ThreadFilter{IncludeChildren: true})
+	if err != nil {
+		t.Fatalf("ListThreadsFiltered IncludeChildren: %v", err)
+	}
+	if len(allPage.Threads) != 3 {
+		t.Fatalf("IncludeChildren len = %d, want 3", len(allPage.Threads))
+	}
+
+	// ParentThreadID returns direct children only.
+	childrenOfRoot, err := store.ListThreadsFiltered(ctx, app.ThreadFilter{ParentThreadID: "th_root"})
+	if err != nil {
+		t.Fatalf("ListThreadsFiltered ParentThreadID: %v", err)
+	}
+	if len(childrenOfRoot.Threads) != 1 || childrenOfRoot.Threads[0].ID != "th_child" {
+		t.Fatalf("ParentThreadID=th_root = %+v, want [th_child]", childrenOfRoot.Threads)
+	}
+
+	// Cascade delete on root removes root, child, grandchild, and all messages.
+	if err := store.DeleteThread(ctx, "th_root"); err != nil {
+		t.Fatalf("DeleteThread root: %v", err)
+	}
+	for _, id := range []string{"th_root", "th_child", "th_grandchild"} {
+		if _, err := store.GetThread(ctx, id); !errors.Is(err, app.ErrThreadNotFound) {
+			t.Fatalf("GetThread(%q) after cascade delete = %v, want ErrThreadNotFound", id, err)
+		}
+		msgs, err := store.ListMessages(ctx, id)
+		if err != nil {
+			t.Fatalf("ListMessages(%q) after delete: %v", id, err)
+		}
+		if len(msgs) != 0 {
+			t.Fatalf("ListMessages(%q) after delete = %d, want 0", id, len(msgs))
+		}
+	}
+	if err := store.DeleteThread(ctx, "th_root"); !errors.Is(err, app.ErrThreadNotFound) {
+		t.Fatalf("DeleteThread missing = %v, want ErrThreadNotFound", err)
+	}
+}

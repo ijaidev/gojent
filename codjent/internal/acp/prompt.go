@@ -18,6 +18,9 @@ func (s *Server) prompt(ctx context.Context, raw json.RawMessage) (any, *rpcErro
 	if err := decodeParams(raw, &params); err != nil {
 		return nil, err
 	}
+	if rpcErr := s.rejectIfChildSession(ctx, params.SessionID); rpcErr != nil {
+		return nil, rpcErr
+	}
 	sess, rpcErr := s.session(params.SessionID)
 	if rpcErr != nil {
 		return nil, rpcErr
@@ -77,6 +80,7 @@ func (s *Server) prompt(ctx context.Context, raw json.RawMessage) (any, *rpcErro
 		return nil, mapAppError(err, sess.id)
 	}
 	planMode := thread.Thread.CollaborationMode == app.CollaborationPlan
+	sess.planMode.Store(planMode)
 	instructions := sess.mcpInstructions()
 	if planMode {
 		instructions = append(instructions, planModeInstructions)
@@ -256,10 +260,11 @@ func imageExtension(mimeType string) string {
 }
 
 // runTools is the complete transport-provided tool set for one ACP run: the
-// session's task tracker, its MCP servers, and ask_user when the client
-// supports form elicitation.
+// session's task tracker, its subagent tools, its MCP servers, and ask_user
+// when the client supports form elicitation.
 func (sess *session) runTools() []tool.Tool {
-	count := len(sess.mcpTools())
+	subagentTools := sess.subagents.Tools()
+	count := len(sess.mcpTools()) + len(subagentTools)
 	if sess.tasks != nil {
 		count += len(sess.tasks.tools)
 	}
@@ -270,6 +275,7 @@ func (sess *session) runTools() []tool.Tool {
 	if sess.tasks != nil {
 		tools = append(tools, sess.tasks.tools...)
 	}
+	tools = append(tools, subagentTools...)
 	tools = append(tools, sess.mcpTools()...)
 	if sess.askUser != nil {
 		tools = append(tools, sess.askUser)
@@ -558,12 +564,20 @@ func (s *runStreamState) toolResult(result app.ToolResultEvent) {
 		}
 	}
 
-	content := make([]map[string]any, 0, 2)
+	content := make([]map[string]any, 0, 3)
 	if record != nil && result.Error == "" && !result.Skipped {
 		content = append(content, s.sess.completedDiff(record)...)
 	}
 	if terminal := s.terminalContent(result.ID); terminal != nil {
 		content = append(content, terminal)
+	}
+	if s.sess.subagentBridge != nil {
+		for _, linkedSessionID := range s.sess.subagentBridge.sessionLinksForTool(s.sessionID, result.ID, result.Name, result.Output) {
+			content = append(content, map[string]any{
+				"type":      "session",
+				"sessionId": linkedSessionID,
+			})
+		}
 	}
 	if text != "" {
 		content = append(content, map[string]any{

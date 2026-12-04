@@ -31,6 +31,12 @@ type planNotifyingTool struct {
 	notify   func()
 }
 
+func (t *planNotifyingTool) Spec() tool.Spec {
+	spec := t.Tool.Spec()
+	spec.ExecutionMode = tool.ExecutionSequential
+	return spec
+}
+
 func (t *planNotifyingTool) Execute(ctx context.Context, call tool.Call) (tool.Result, error) {
 	if t.validate != nil {
 		if err := t.validate(call); err != nil {
@@ -84,6 +90,7 @@ func newSessionTasks(s *Server, sess *session) (*sessionTasks, error) {
 		switch candidate.Spec().Name {
 		case "task_list":
 			tasks.list = candidate
+			tools[index] = &planNotifyingTool{Tool: candidate}
 		case "task_create", "task_update":
 			wrapped := &planNotifyingTool{
 				Tool: candidate,
@@ -162,7 +169,7 @@ func (sess *session) toolMutates(name string) bool {
 		return !sess.mcpToolReadOnly(name)
 	}
 	switch name {
-	case "write_file", "edit_file", "execute_command", "kill_process":
+	case "write_file", "edit_file", "execute_command", "kill_process", "subagent_cleanup":
 		return true
 	default:
 		return false
