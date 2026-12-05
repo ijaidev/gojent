@@ -7,6 +7,7 @@ import (
 
 	"github.com/ijaidev/gojent/tools"
 	"github.com/ijaidev/gojent/tools/exec"
+	"github.com/ijaidev/gojent/tools/subagent"
 )
 
 func TestStandardToolsBundles(t *testing.T) {
@@ -60,5 +61,40 @@ func TestNewExecTools(t *testing.T) {
 	}
 	if execTools.Manager() == nil {
 		t.Error("expected a non-nil manager")
+	}
+}
+
+func TestNewSubagentTools(t *testing.T) {
+	subTools, err := tools.NewSubagentTools(subagent.ManagerConfig{})
+	if err != nil {
+		t.Fatalf("failed to create managed subagent tools: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	defer func() {
+		if err := subTools.Close(ctx); err != nil {
+			t.Errorf("close subagent tools: %v", err)
+		}
+	}()
+	if len(subTools.All()) != 6 {
+		t.Errorf("expected 6 managed subagent tools without dynamic config, got %d", len(subTools.All()))
+	}
+	if subTools.Manager() == nil {
+		t.Error("expected a non-nil subagent manager")
+	}
+
+	dynTools, err := tools.NewSubagentTools(subagent.ManagerConfig{
+		Dynamic: &subagent.DynamicConfig{},
+	})
+	if err != nil {
+		t.Fatalf("failed to create dynamic subagent tools: %v", err)
+	}
+	defer func() {
+		if err := dynTools.Close(ctx); err != nil {
+			t.Errorf("close dynamic subagent tools: %v", err)
+		}
+	}()
+	if len(dynTools.All()) != 7 {
+		t.Errorf("expected 7 managed subagent tools with dynamic config, got %d", len(dynTools.All()))
 	}
 }

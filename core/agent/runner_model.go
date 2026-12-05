@@ -103,8 +103,8 @@ func (r *runner) callModelOnce(ctx context.Context, request *llm.Request, step i
 			return nil, err
 		}
 		response.Message = message
-		emitMessageDeltasFromMessage(r.opts.Sink, step, message)
-		safeEmit(r.opts.Sink, MessageEnd{Step: step, Message: &message})
+		emitMessageDeltasFromMessage(r.emit, step, message)
+		r.emit(MessageEnd{Step: step, Message: &message})
 		return response, nil
 	}
 
@@ -116,7 +116,7 @@ func (r *runner) callModelOnce(ctx context.Context, request *llm.Request, step i
 		_ = stream.Close()
 	}()
 
-	safeEmit(r.opts.Sink, MessageStart{Step: step})
+	r.emit(MessageStart{Step: step})
 	assembler := llm.NewAssembler(llm.RoleAssistant)
 	for {
 		event, recvErr := recvStream(stream)
@@ -132,7 +132,7 @@ func (r *runner) callModelOnce(ctx context.Context, request *llm.Request, step i
 		if err := assembler.Apply(event); err != nil {
 			return nil, err
 		}
-		emitStreamEvent(r.opts.Sink, step, event)
+		emitStreamEvent(r.emit, step, event)
 	}
 
 	response, err := assembler.Finish()
@@ -151,7 +151,7 @@ func (r *runner) callModelOnce(ctx context.Context, request *llm.Request, step i
 			response.FinishReason = llm.FinishReasonStop
 		}
 	}
-	safeEmit(r.opts.Sink, MessageEnd{Step: step, Message: &message})
+	r.emit(MessageEnd{Step: step, Message: &message})
 	return response, nil
 }
 
@@ -182,19 +182,19 @@ func (r *runner) finalizeAssistant(message llm.Message, step int) (llm.Message, 
 	return message, nil
 }
 
-func emitStreamEvent(sink Sink, step int, event llm.StreamEvent) {
+func emitStreamEvent(emit func(Event), step int, event llm.StreamEvent) {
 	switch e := event.(type) {
 	case llm.PartStart:
-		emitPartSnapshot(sink, step, e.Index, e.Part)
+		emitPartSnapshot(emit, step, e.Index, e.Part)
 	case llm.PartDelta:
 		switch e.Kind {
 		case llm.PartTypeText:
 			if e.Text != "" {
-				safeEmit(sink, TextDelta{Step: step, Index: e.Index, Text: e.Text, Replace: e.Replace})
+				emit(TextDelta{Step: step, Index: e.Index, Text: e.Text, Replace: e.Replace})
 			}
 		case llm.PartTypeReasoning:
 			if e.Text != "" {
-				safeEmit(sink, ThinkingDelta{Step: step, Index: e.Index, Text: e.Text, Replace: e.Replace})
+				emit(ThinkingDelta{Step: step, Index: e.Index, Text: e.Text, Replace: e.Replace})
 			}
 		case llm.PartTypeToolCall:
 			if e.Call != nil {
@@ -202,7 +202,7 @@ func emitStreamEvent(sink Sink, step int, event llm.StreamEvent) {
 				if e.Call.InputSnapshot != nil {
 					arguments = string(e.Call.InputSnapshot)
 				}
-				safeEmit(sink, ToolCallDelta{
+				emit(ToolCallDelta{
 					Step:      step,
 					Index:     e.Index,
 					ID:        e.Call.CallID,
@@ -216,18 +216,18 @@ func emitStreamEvent(sink Sink, step int, event llm.StreamEvent) {
 	}
 }
 
-func emitPartSnapshot(sink Sink, step, index int, part llm.Part) {
+func emitPartSnapshot(emit func(Event), step, index int, part llm.Part) {
 	switch p := part.(type) {
 	case *llm.TextPart:
 		if p.Text != "" {
-			safeEmit(sink, TextDelta{Step: step, Index: index, Text: p.Text})
+			emit(TextDelta{Step: step, Index: index, Text: p.Text})
 		}
 	case *llm.ReasoningPart:
 		if p.Text != "" {
-			safeEmit(sink, ThinkingDelta{Step: step, Index: index, Text: p.Text})
+			emit(ThinkingDelta{Step: step, Index: index, Text: p.Text})
 		}
 	case *llm.ToolCallPart:
-		safeEmit(sink, ToolCallDelta{
+		emit(ToolCallDelta{
 			Step:      step,
 			Index:     index,
 			ID:        p.CallID,
@@ -237,9 +237,9 @@ func emitPartSnapshot(sink Sink, step, index int, part llm.Part) {
 	}
 }
 
-func emitMessageDeltasFromMessage(sink Sink, step int, message llm.Message) {
-	safeEmit(sink, MessageStart{Step: step})
+func emitMessageDeltasFromMessage(emit func(Event), step int, message llm.Message) {
+	emit(MessageStart{Step: step})
 	for i, part := range message.Content {
-		emitPartSnapshot(sink, step, i, part)
+		emitPartSnapshot(emit, step, i, part)
 	}
 }

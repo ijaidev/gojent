@@ -43,6 +43,9 @@ type Server struct {
 	mu       sync.Mutex
 	sessions map[string]*session
 
+	childMu       sync.Mutex
+	childSessions map[string]*acpSubagent
+
 	requestMu     sync.Mutex
 	nextRequestID int64
 	requests      map[string]chan rpcResponse
@@ -56,13 +59,16 @@ type Server struct {
 }
 
 type session struct {
-	id            string
-	cwd           string
-	roots         []string
-	resolvedRoots []string
-	mcp           *sessionMCP
-	tasks         *sessionTasks
-	askUser       tool.Tool
+	id             string
+	cwd            string
+	roots          []string
+	resolvedRoots  []string
+	mcp            *sessionMCP
+	tasks          *sessionTasks
+	askUser        tool.Tool
+	subagents      *app.SessionSubagents
+	subagentBridge *subagentBridge
+	planMode       atomic.Bool
 
 	mu               sync.Mutex
 	activeRun        string
@@ -79,7 +85,7 @@ func newSession(thread *app.Thread, mcpSession *sessionMCP) *session {
 	roots := sessionRoots(thread.Cwd, thread.AdditionalDirs)
 	idle := make(chan struct{})
 	close(idle)
-	return &session{
+	sess := &session{
 		id:            thread.ID,
 		cwd:           thread.Cwd,
 		roots:         roots,
@@ -89,9 +95,11 @@ func newSession(thread *app.Thread, mcpSession *sessionMCP) *session {
 		idempotent:    make(map[string]string),
 		permissions:   make(map[string]string),
 	}
+	sess.planMode.Store(thread.CollaborationMode == app.CollaborationPlan)
+	return sess
 }
 
-// prepareSession attaches the per-session task tracker and the
+// prepareSession attaches the per-session task tracker, subagent host, and
 // capability-gated question tool to a runtime session.
 func (s *Server) prepareSession(sess *session) error {
 	tasks, err := newSessionTasks(s, sess)
@@ -106,6 +114,25 @@ func (s *Server) prepareSession(sess *session) error {
 		}
 		sess.askUser = askUser
 	}
+	bridge := newSubagentBridge(s, sess)
+	var additionalDirs []string
+	if len(sess.roots) > 1 {
+		additionalDirs = append(additionalDirs, sess.roots[1:]...)
+	}
+	subagents, err := s.service.NewSessionSubagents(app.SessionSubagentConfig{
+		ParentThreadID: sess.id,
+		Cwd:            sess.cwd,
+		AdditionalDirs: additionalDirs,
+		Observer:       bridge.observe,
+		Approval: func(ctx context.Context, req app.ChildToolApprovalRequest) (app.ToolApprovalDecision, error) {
+			return s.approveChildTool(ctx, sess, req)
+		},
+	})
+	if err != nil {
+		return err
+	}
+	sess.subagentBridge = bridge
+	sess.subagents = subagents
 	return nil
 }
 
@@ -137,6 +164,7 @@ func New(service *app.Service, in io.Reader, out io.Writer, options ...Option) (
 		logger:          log.New(io.Discard, "", 0),
 		maxMessageBytes: defaultMaxMessageBytes,
 		sessions:        make(map[string]*session),
+		childSessions:   make(map[string]*acpSubagent),
 		requests:        make(map[string]chan rpcResponse),
 	}
 	for _, option := range options {
@@ -161,6 +189,7 @@ func (s *Server) Serve(ctx context.Context) error {
 		s.handle(ctx, append([]byte(nil), line...))
 	}
 	s.cancelAll()
+	s.closeSubagents()
 	s.closeMCPClients()
 
 	err := scanner.Err()
@@ -428,10 +457,26 @@ func (s *Server) closeMCPClients() {
 	}
 }
 
+// closeSubagents stops every session subagent host when the connection ends.
+func (s *Server) closeSubagents() {
+	s.mu.Lock()
+	sessions := make([]*session, 0, len(s.sessions))
+	for _, sess := range s.sessions {
+		sessions = append(sessions, sess)
+	}
+	s.mu.Unlock()
+	for _, sess := range sessions {
+		sess.closeSubagents(context.Background(), s)
+	}
+}
+
 func (s *Server) setConfigOption(ctx context.Context, raw json.RawMessage) (any, *rpcError) {
 	var params setConfigOptionParams
 	if err := decodeParams(raw, &params); err != nil {
 		return nil, err
+	}
+	if rpcErr := s.rejectIfChildSession(ctx, params.SessionID); rpcErr != nil {
+		return nil, rpcErr
 	}
 	sess, rpcErr := s.session(params.SessionID)
 	if rpcErr != nil {
@@ -484,6 +529,7 @@ func (s *Server) setConfigOption(ctx context.Context, raw json.RawMessage) (any,
 	if err != nil {
 		return nil, mapAppError(err, sess.id)
 	}
+	sess.planMode.Store(updated.CollaborationMode == app.CollaborationPlan)
 	options := s.configOptions(updated)
 	s.notify("session/update", map[string]any{
 		"sessionId": sess.id,
@@ -499,6 +545,15 @@ func (s *Server) cancelSession(raw json.RawMessage) (any, *rpcError) {
 	var params cancelParams
 	if err := decodeParams(raw, &params); err != nil {
 		return nil, err
+	}
+	if child := s.lookupChildSession(params.SessionID); child != nil {
+		if child.bridge != nil && child.bridge.rootSess != nil && child.bridge.rootSess.subagents != nil {
+			if _, err := child.bridge.rootSess.subagents.Manager().Cancel(child.subagentID); err != nil &&
+				!errors.Is(err, app.ErrClosed) {
+				s.logger.Printf("child session %s: cancel subagent %s: %v", child.sessionID, child.subagentID, err)
+			}
+		}
+		return map[string]any{}, nil
 	}
 	sess, rpcErr := s.session(params.SessionID)
 	if rpcErr != nil {

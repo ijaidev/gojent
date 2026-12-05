@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ijaidev/gojent/codjent/internal/provider"
@@ -21,7 +22,7 @@ import (
 
 const defaultInstructions = `You are codjent, a pragmatic coding agent working in the repository at %s.
 
-Use the available file tools to inspect and edit code. Use execute_command to run commands. For long-running commands such as dev servers, watchers, and long builds, set background=true; manage them with process_status, read_process_output, wait_process, and kill_process. Do not append '&' to a command. Keep changes focused and consistent with the existing code. Verify your work with tests or builds when practical. Never claim that a command or change succeeded unless a tool result confirms it. If a tool call is denied or fails, report that honestly instead of working around it. User messages may include image attachments such as screenshots, diagrams, or photos; inspect them when they are relevant to the request.`
+Use the available file tools to inspect and edit code. Use execute_command to run commands. For long-running commands such as dev servers, watchers, and long builds, set background=true; manage them with process_status, read_process_output, wait_process, and kill_process. Do not append '&' to a command. For focused exploration or parallel coding work, you can delegate to subagents via subagent_spawn (built-in profiles: "explorer" for read-only research and "worker" for coding, with optional workspace="worktree" for isolated git branches), continue them with subagent_send, wait with subagent_wait, inspect with subagent_status, stop with subagent_cancel, remove retained worktrees with subagent_cleanup, or define custom capability-bounded profiles with subagent_define. Keep changes focused and consistent with the existing code. Verify your work with tests or builds when practical. Never claim that a command or change succeeded unless a tool result confirms it. If a tool call is denied or fails, report that honestly instead of working around it. User messages may include image attachments such as screenshots, diagrams, or photos; inspect them when they are relevant to the request.`
 
 // Config configures a codjent application service.
 type Config struct {
@@ -53,14 +54,26 @@ type Service struct {
 
 	mu             sync.RWMutex
 	closed         bool
+	closedFlag     atomic.Bool
 	runs           map[string]*run
 	activeByThread map[string]string
+	deleting       map[string]bool
+	updating       map[string]bool
 	wg             sync.WaitGroup
 	closeOnce      sync.Once
 	closeErr       error
 
 	workspaceMu sync.Mutex
 	workspaces  map[workspaceKey]*workspaceTools
+
+	// Lock order: always acquire s.mu before s.subagentsMu; never acquire s.mu
+	// while holding s.subagentsMu, and never call SessionSubagents.Close while
+	// holding either lock.
+	subagentsMu          sync.Mutex
+	subagents            map[string]*SessionSubagents
+	drainingSubagents    map[string][]*SessionSubagents
+	closingSubagents     map[*SessionSubagents]struct{}
+	subagentCloseTimeout time.Duration
 
 	processes *processHub
 }
@@ -167,10 +180,15 @@ func New(cfg Config) (*Service, error) {
 		cancel:             cancel,
 		runs:               make(map[string]*run),
 		activeByThread:     make(map[string]string),
+		deleting:           make(map[string]bool),
+		updating:           make(map[string]bool),
 		workspaces: map[workspaceKey]*workspaceTools{
 			{cwd: workspace}: {tools: tools, execTools: execTools},
 		},
-		processes: processes,
+		subagents:         make(map[string]*SessionSubagents),
+		drainingSubagents: make(map[string][]*SessionSubagents),
+		closingSubagents:  make(map[*SessionSubagents]struct{}),
+		processes:         processes,
 	}, nil
 }
 
@@ -246,21 +264,38 @@ func (s *Service) CreateThread(ctx context.Context, input CreateThreadInput) (*T
 		return nil, fmt.Errorf("%w: reasoning level %q", ErrInvalidInput, input.ReasoningLevel)
 	}
 
+	parentThreadID := strings.TrimSpace(input.ParentThreadID)
+	if parentThreadID != "" {
+		if _, err := s.store.GetThread(ctx, parentThreadID); err != nil {
+			if errors.Is(err, ErrThreadNotFound) {
+				return nil, fmt.Errorf("%w: parent thread %q: %w", ErrInvalidInput, parentThreadID, err)
+			}
+			return nil, err
+		}
+	}
+
 	now := nowUTC()
 	thread := &Thread{
-		ID:                newID("th"),
-		Title:             title,
-		Provider:          providerID,
-		Model:             modelID,
-		AccessMode:        accessMode,
-		Cwd:               cwd,
-		AdditionalDirs:    additionalDirs,
-		ReasoningLevel:    input.ReasoningLevel,
-		CollaborationMode: mode,
-		CreatedAt:         now,
-		UpdatedAt:         now,
+		ID:                  newID("th"),
+		Title:               title,
+		Provider:            providerID,
+		Model:               modelID,
+		AccessMode:          accessMode,
+		Cwd:                 cwd,
+		AdditionalDirs:      additionalDirs,
+		ReasoningLevel:      input.ReasoningLevel,
+		CollaborationMode:   mode,
+		ParentThreadID:      parentThreadID,
+		SubagentProfile:     strings.TrimSpace(input.SubagentProfile),
+		SubagentDescription: strings.TrimSpace(input.SubagentDescription),
+		SubagentBranch:      strings.TrimSpace(input.SubagentBranch),
+		CreatedAt:           now,
+		UpdatedAt:           now,
 	}
 	if err := s.store.CreateThread(ctx, thread); err != nil {
+		if errors.Is(err, ErrThreadNotFound) && parentThreadID != "" {
+			return nil, fmt.Errorf("%w: parent thread %q: %w", ErrInvalidInput, parentThreadID, err)
+		}
 		return nil, err
 	}
 	return thread, nil
@@ -336,24 +371,84 @@ func (s *Service) GetThread(ctx context.Context, id string) (*ThreadDetail, erro
 // UpdateThread applies a partial update to a thread.
 func (s *Service) UpdateThread(ctx context.Context, id string, input UpdateThreadInput) (*Thread, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	thread, workspaceChanged, err := s.prepareThreadUpdateLocked(ctx, id, input)
+	if err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	var staleSubagents []*SessionSubagents
+	if workspaceChanged {
+		staleSubagents = s.detachThreadSubagentsForCloseLocked(id)
+	}
+	if len(staleSubagents) == 0 {
+		err = s.store.UpdateThread(ctx, thread)
+		s.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		return thread, nil
+	}
+	s.updating[id] = true
+	s.mu.Unlock()
+
+	defer s.wg.Done()
+	defer func() {
+		s.mu.Lock()
+		delete(s.updating, id)
+		s.mu.Unlock()
+	}()
+
+	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.closeTimeout())
+	closeErrs := closeSubagentHosts(closeCtx, staleSubagents)
+	closeErr := errors.Join(closeErrs...)
+	cancel()
+
+	s.mu.Lock()
+	for i, sub := range staleSubagents {
+		s.finishClosingThreadSubagentsLocked(id, sub, closeErrs[i])
+	}
+	if closeErr != nil {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("app: close thread subagents: %w", closeErr)
+	}
 	if s.closed {
+		s.mu.Unlock()
 		return nil, ErrClosed
 	}
 	s.clearFinishedActiveLocked(id)
-	if s.activeByThread[id] != "" {
+	if s.activeByThread[id] != "" || s.deleting[id] {
+		s.mu.Unlock()
 		return nil, ErrThreadBusy
+	}
+	err = s.store.UpdateThread(ctx, thread)
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return thread, nil
+}
+
+func (s *Service) prepareThreadUpdateLocked(ctx context.Context, id string, input UpdateThreadInput) (*Thread, bool, error) {
+	if s.closed {
+		return nil, false, ErrClosed
+	}
+	s.clearFinishedActiveLocked(id)
+	if s.activeByThread[id] != "" || s.deleting[id] || s.updating[id] {
+		return nil, false, ErrThreadBusy
 	}
 
 	thread, err := s.store.GetThread(ctx, id)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
+	s.normalizeThread(thread)
+	prevCwd := thread.Cwd
+	prevDirs := slices.Clone(thread.AdditionalDirs)
 
 	if input.Title != nil {
 		title := strings.TrimSpace(*input.Title)
 		if title == "" {
-			return nil, fmt.Errorf("%w: title cannot be empty", ErrInvalidInput)
+			return nil, false, fmt.Errorf("%w: title cannot be empty", ErrInvalidInput)
 		}
 		thread.Title = title
 	}
@@ -369,14 +464,14 @@ func (s *Service) UpdateThread(ctx context.Context, id string, input UpdateThrea
 	if input.Cwd != nil {
 		cwd, err := s.resolveCwd(*input.Cwd)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		thread.Cwd = cwd
 	}
 	if input.AdditionalDirs != nil {
 		dirs, err := s.resolveAdditionalDirs(*input.AdditionalDirs, thread.Cwd)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		thread.AdditionalDirs = dirs
 	}
@@ -389,7 +484,7 @@ func (s *Service) UpdateThread(ctx context.Context, id string, input UpdateThrea
 			mode = DefaultCollaborationMode
 		}
 		if !mode.Valid() {
-			return nil, fmt.Errorf("%w: collaboration mode %q", ErrInvalidInput, mode)
+			return nil, false, fmt.Errorf("%w: collaboration mode %q", ErrInvalidInput, mode)
 		}
 		thread.CollaborationMode = mode
 	}
@@ -401,21 +496,21 @@ func (s *Service) UpdateThread(ctx context.Context, id string, input UpdateThrea
 		thread.Model = s.defaultModel
 	}
 	if !thread.AccessMode.Valid() {
-		return nil, fmt.Errorf("%w: access mode %q", ErrInvalidInput, thread.AccessMode)
+		return nil, false, fmt.Errorf("%w: access mode %q", ErrInvalidInput, thread.AccessMode)
 	}
 	if input.Provider == nil && input.Model == nil && thread.Provider == "" && thread.Model == "" && len(s.models.List()) == 0 {
 		// Keep an unconfigured ACP session editable while no providers exist.
 	} else {
 		providerID, modelID, err := s.resolveSelection(thread.Provider, thread.Model)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		thread.Provider = providerID
 		thread.Model = modelID
 	}
 	if input.ReasoningLevel != nil {
 		if !s.validReasoningLevelForModel(thread.Provider, thread.Model, thread.ReasoningLevel) {
-			return nil, fmt.Errorf("%w: reasoning level %q", ErrInvalidInput, thread.ReasoningLevel)
+			return nil, false, fmt.Errorf("%w: reasoning level %q", ErrInvalidInput, thread.ReasoningLevel)
 		}
 	} else if (input.Provider != nil || input.Model != nil) && thread.ReasoningLevel != "" &&
 		!s.validReasoningLevelForModel(thread.Provider, thread.Model, thread.ReasoningLevel) {
@@ -425,10 +520,8 @@ func (s *Service) UpdateThread(ctx context.Context, id string, input UpdateThrea
 	}
 
 	thread.UpdatedAt = nowUTC()
-	if err := s.store.UpdateThread(ctx, thread); err != nil {
-		return nil, err
-	}
-	return thread, nil
+	workspaceChanged := thread.Cwd != prevCwd || !slices.Equal(thread.AdditionalDirs, prevDirs)
+	return thread, workspaceChanged, nil
 }
 
 func (s *Service) validReasoningLevelForModel(providerID, modelID string, level llm.ReasoningLevel) bool {
@@ -459,7 +552,7 @@ func (s *Service) ForkThread(ctx context.Context, id string) (*Thread, error) {
 		return nil, ErrClosed
 	}
 	s.clearFinishedActiveLocked(id)
-	if s.activeByThread[id] != "" {
+	if s.activeByThread[id] != "" || s.deleting[id] || s.updating[id] {
 		return nil, ErrThreadBusy
 	}
 
@@ -472,6 +565,10 @@ func (s *Service) ForkThread(ctx context.Context, id string) (*Thread, error) {
 	now := nowUTC()
 	clone := *source
 	clone.ID = newID("th")
+	clone.ParentThreadID = ""
+	clone.SubagentProfile = ""
+	clone.SubagentDescription = ""
+	clone.SubagentBranch = ""
 	clone.CreatedAt = now
 	clone.UpdatedAt = now
 	if err := s.store.CloneThread(ctx, id, &clone); err != nil {
@@ -483,15 +580,64 @@ func (s *Service) ForkThread(ctx context.Context, id string) (*Thread, error) {
 // DeleteThread removes a thread and its messages.
 func (s *Service) DeleteThread(ctx context.Context, id string) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
+		return ErrClosed
+	}
+	s.clearFinishedActiveLocked(id)
+	if s.activeByThread[id] != "" || s.deleting[id] || s.updating[id] {
+		s.mu.Unlock()
+		return ErrThreadBusy
+	}
+	s.deleting[id] = true
+	subs := s.detachThreadSubagentsForCloseLocked(id)
+	s.mu.Unlock()
+
+	if len(subs) > 0 {
+		defer s.wg.Done()
+	}
+	defer func() {
+		s.mu.Lock()
+		delete(s.deleting, id)
+		s.mu.Unlock()
+	}()
+
+	if len(subs) > 0 {
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.closeTimeout())
+		closeErrs := closeSubagentHosts(closeCtx, subs)
+		closeErr := errors.Join(closeErrs...)
+		cancel()
+		s.mu.Lock()
+		for i, sub := range subs {
+			s.finishClosingThreadSubagentsLocked(id, sub, closeErrs[i])
+		}
+		if closeErr != nil {
+			s.mu.Unlock()
+			return fmt.Errorf("app: close thread subagents: %w", closeErr)
+		}
+	} else {
+		s.mu.Lock()
+	}
+
+	if s.closed {
+		s.mu.Unlock()
 		return ErrClosed
 	}
 	s.clearFinishedActiveLocked(id)
 	if s.activeByThread[id] != "" {
+		s.mu.Unlock()
 		return ErrThreadBusy
 	}
-	return s.store.DeleteThread(ctx, id)
+	if leftover := s.detachThreadSubagents(id); leftover != nil {
+		if !s.closed {
+			s.reattachThreadSubagents(id, leftover)
+		}
+		s.mu.Unlock()
+		return ErrThreadBusy
+	}
+	err := s.store.DeleteThread(ctx, id)
+	s.mu.Unlock()
+	return err
 }
 
 // ReleaseWorkspace closes and forgets the cached tool set for one root set
@@ -550,6 +696,7 @@ func (s *Service) close(ctx context.Context) error {
 	s.mu.Lock()
 	if !s.closed {
 		s.closed = true
+		s.closedFlag.Store(true)
 		s.cancel()
 	}
 	runs := make([]*run, 0, len(s.runs))
@@ -572,6 +719,13 @@ func (s *Service) close(ctx context.Context) error {
 	case <-ctx.Done():
 	}
 
+	subCloseCtx, subCancel := context.WithTimeout(context.WithoutCancel(ctx), s.closeTimeout())
+	defer subCancel()
+	subErr := s.closeAllThreadSubagents(subCloseCtx)
+
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+
 	s.workspaceMu.Lock()
 	sets := make([]*workspaceTools, 0, len(s.workspaces))
 	for _, set := range s.workspaces {
@@ -580,15 +734,13 @@ func (s *Service) close(ctx context.Context) error {
 	s.workspaces = make(map[workspaceKey]*workspaceTools)
 	s.workspaceMu.Unlock()
 
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
 	var execErr error
 	for _, set := range sets {
 		if set != nil && set.execTools != nil {
 			execErr = errors.Join(execErr, set.execTools.Close(cleanupCtx))
 		}
 	}
-	return errors.Join(execErr, s.store.Close())
+	return errors.Join(subErr, execErr, s.store.Close())
 }
 
 // normalizeThread fills defaults for threads persisted before per-thread
@@ -707,9 +859,14 @@ func (s *Service) toolsFor(workspace string, additionalDirs []string) ([]tool.To
 }
 
 func (s *Service) isClosed() bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.closed
+	return s.closedFlag.Load()
+}
+
+func (s *Service) closeTimeout() time.Duration {
+	if s.subagentCloseTimeout > 0 {
+		return s.subagentCloseTimeout
+	}
+	return 10 * time.Second
 }
 
 // clearFinishedActiveLocked releases a thread whose active run has emitted its

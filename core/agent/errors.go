@@ -41,4 +41,7 @@ var (
 	// ErrRunCanceled is returned when a run is canceled without a more
 	// specific cause.
 	ErrRunCanceled = errors.New("agent: run canceled")
+	// ErrMaxDepthExceeded is returned when subagent nesting exceeds the
+	// effective maximum depth.
+	ErrMaxDepthExceeded = errors.New("agent: max subagent depth exceeded")
 )

@@ -24,18 +24,20 @@ type Agent struct {
 	model        llm.Model
 	tools        []tool.Tool
 
-	policy         Policy
-	approver       Approver
-	store          session.Store
-	budget         Budget
-	retry          RetryPolicy
-	toolTimeout    time.Duration
-	reasoning      *llm.ReasoningConfig
-	responseFormat *llm.ResponseFormat
-	temperature    *float64
-	maxTokens      *int
-	topP           *float64
-	toolChoice     llm.ToolChoice
+	policy           Policy
+	approver         Approver
+	store            session.Store
+	budget           Budget
+	retry            RetryPolicy
+	toolTimeout      time.Duration
+	maxParallelTools int
+	maxSubagentDepth int
+	reasoning        *llm.ReasoningConfig
+	responseFormat   *llm.ResponseFormat
+	temperature      *float64
+	maxTokens        *int
+	topP             *float64
+	toolChoice       llm.ToolChoice
 }
 
 // Config configures an Agent.
@@ -68,6 +70,14 @@ type Config struct {
 	// ToolTimeout bounds each tool execution. Zero uses DefaultToolTimeout; a
 	// negative value disables the timeout.
 	ToolTimeout time.Duration
+	// MaxParallelTools bounds concurrent local tool executions within a step.
+	// Zero uses DefaultMaxParallelTools; 1 executes all tools sequentially.
+	// Negative values fall back to DefaultMaxParallelTools.
+	MaxParallelTools int
+	// MaxSubagentDepth bounds nested subagent delegation depth. Zero uses
+	// DefaultMaxSubagentDepth (or the parent's ceiling when nested). Negative
+	// values fall back to the default.
+	MaxSubagentDepth int
 
 	// Reasoning configures reasoning.
 	Reasoning *llm.ReasoningConfig
@@ -101,23 +111,25 @@ func New(cfg Config) (*Agent, error) {
 	})
 
 	return &Agent{
-		name:           cfg.Name,
-		description:    cfg.Description,
-		instructions:   cfg.Instructions,
-		model:          cfg.Model,
-		tools:          tools,
-		policy:         cfg.Policy,
-		approver:       cfg.Approver,
-		store:          cfg.Store,
-		budget:         cfg.Budget,
-		retry:          cfg.Retry,
-		toolTimeout:    cfg.ToolTimeout,
-		reasoning:      cfg.Reasoning.Clone(),
-		responseFormat: cfg.ResponseFormat.Clone(),
-		temperature:    cloneFloat(cfg.Temperature),
-		maxTokens:      cloneInt(cfg.MaxTokens),
-		topP:           cloneFloat(cfg.TopP),
-		toolChoice:     cfg.ToolChoice,
+		name:             cfg.Name,
+		description:      cfg.Description,
+		instructions:     cfg.Instructions,
+		model:            cfg.Model,
+		tools:            tools,
+		policy:           cfg.Policy,
+		approver:         cfg.Approver,
+		store:            cfg.Store,
+		budget:           cfg.Budget,
+		retry:            cfg.Retry,
+		toolTimeout:      cfg.ToolTimeout,
+		maxParallelTools: cfg.MaxParallelTools,
+		maxSubagentDepth: cfg.MaxSubagentDepth,
+		reasoning:        cfg.Reasoning.Clone(),
+		responseFormat:   cfg.ResponseFormat.Clone(),
+		temperature:      cloneFloat(cfg.Temperature),
+		maxTokens:        cloneInt(cfg.MaxTokens),
+		topP:             cloneFloat(cfg.TopP),
+		toolChoice:       cfg.ToolChoice,
 	}, nil
 }
 

@@ -103,13 +103,13 @@ func (s *Server) approveTool(ctx context.Context, sess *session, permissions *ru
 	}
 	permissions.record(req.ToolCallID, record)
 
-	if permissions.planMode && sess.toolMutates(req.Name) {
+	if permissions.planMode && sess.toolMutates(req.Name, req.Arguments) {
 		return app.ToolApprovalDecision{
 			Allow: false,
 			Note:  "Plan mode is active; mutating tools are blocked until the user switches to Default mode",
 		}, nil
 	}
-	if !sess.toolNeedsPermission(req.Name) {
+	if !sess.toolNeedsPermission(req.Name, req.Arguments) {
 		return app.ToolApprovalDecision{Allow: true}, nil
 	}
 	switch sess.permissionFor(req.Name) {
@@ -136,9 +136,14 @@ func (s *Server) approveTool(ctx context.Context, sess *session, permissions *ru
 	case "selected":
 		switch response.Outcome.OptionID {
 		case permissionAllowOnce:
+			if sess.permissionFor(req.Name) == permissionMemoryReject {
+				return app.ToolApprovalDecision{Allow: false, Note: "rejected for this session"}, nil
+			}
 			return app.ToolApprovalDecision{Allow: true}, nil
 		case permissionAllowAlways:
-			sess.rememberPermission(req.Name, permissionMemoryAllow)
+			if !sess.tryRememberAllow(req.Name) {
+				return app.ToolApprovalDecision{Allow: false, Note: "rejected for this session"}, nil
+			}
 			return app.ToolApprovalDecision{Allow: true}, nil
 		case permissionRejectAlways:
 			sess.rememberPermission(req.Name, permissionMemoryReject)
@@ -158,11 +163,11 @@ func (s *Server) approveTool(ctx context.Context, sess *session, permissions *ru
 // toolNeedsPermission applies the built-in mutating-tool policy and uses MCP
 // annotations for external tools. Missing or unrecognized MCP metadata is
 // treated as non-read-only, matching gojent/mcp's conservative default.
-func (sess *session) toolNeedsPermission(name string) bool {
+func (sess *session) toolNeedsPermission(name, rawArguments string) bool {
 	if _, ok := sess.mcpIdentity(name); ok {
 		return !sess.mcpToolReadOnly(name)
 	}
-	return toolNeedsPermission(name)
+	return toolCallNeedsPermission(sess.subagents, name, rawArguments)
 }
 
 // permissionFor returns the remembered session decision for a tool, if any.
@@ -176,4 +181,16 @@ func (sess *session) rememberPermission(tool, decision string) {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
 	sess.permissions[tool] = decision
+}
+
+// tryRememberAllow records permissionMemoryAllow unless permissionMemoryReject
+// was already recorded for tool. It reports whether the tool remains allowed.
+func (sess *session) tryRememberAllow(tool string) bool {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if sess.permissions[tool] == permissionMemoryReject {
+		return false
+	}
+	sess.permissions[tool] = permissionMemoryAllow
+	return true
 }

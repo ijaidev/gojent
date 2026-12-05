@@ -183,3 +183,39 @@ func TestFSTools_ReadFileLongLines(t *testing.T) {
 		t.Errorf("unexpected content; got %d bytes", len(res.Content))
 	}
 }
+
+func TestFSTools_ExecutionModes(t *testing.T) {
+	cfg := fs.Config{BaseDir: t.TempDir()}
+
+	writeTool, err := fs.NewWriteFileTool(cfg)
+	if err != nil {
+		t.Fatalf("NewWriteFileTool: %v", err)
+	}
+	if mode := writeTool.Spec().ExecutionMode; mode != tool.ExecutionSequential {
+		t.Fatalf("write_file ExecutionMode = %q, want %q", mode, tool.ExecutionSequential)
+	}
+
+	editTool, err := fs.NewEditFileTool(cfg)
+	if err != nil {
+		t.Fatalf("NewEditFileTool: %v", err)
+	}
+	if mode := editTool.Spec().ExecutionMode; mode != tool.ExecutionSequential {
+		t.Fatalf("edit_file ExecutionMode = %q, want %q", mode, tool.ExecutionSequential)
+	}
+
+	readTool, err := fs.NewReadFileTool(cfg)
+	if err != nil {
+		t.Fatalf("NewReadFileTool: %v", err)
+	}
+	if mode := readTool.Spec().ExecutionMode; mode != tool.ExecutionParallel {
+		t.Fatalf("read_file ExecutionMode = %q, want %q", mode, tool.ExecutionParallel)
+	}
+
+	listTool, err := fs.NewListFilesTool(cfg)
+	if err != nil {
+		t.Fatalf("NewListFilesTool: %v", err)
+	}
+	if mode := listTool.Spec().ExecutionMode; mode != tool.ExecutionParallel {
+		t.Fatalf("list_files ExecutionMode = %q, want %q", mode, tool.ExecutionParallel)
+	}
+}

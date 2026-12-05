@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/ijaidev/gojent/codjent/internal/app"
 	"github.com/ijaidev/gojent/core/tool"
 	"github.com/ijaidev/gojent/tools/task"
 )
@@ -29,6 +30,12 @@ type planNotifyingTool struct {
 	tool.Tool
 	validate func(tool.Call) error
 	notify   func()
+}
+
+func (t *planNotifyingTool) Spec() tool.Spec {
+	spec := t.Tool.Spec()
+	spec.ExecutionMode = tool.ExecutionSequential
+	return spec
 }
 
 func (t *planNotifyingTool) Execute(ctx context.Context, call tool.Call) (tool.Result, error) {
@@ -84,6 +91,7 @@ func newSessionTasks(s *Server, sess *session) (*sessionTasks, error) {
 		switch candidate.Spec().Name {
 		case "task_list":
 			tasks.list = candidate
+			tools[index] = &planNotifyingTool{Tool: candidate}
 		case "task_create", "task_update":
 			wrapped := &planNotifyingTool{
 				Tool: candidate,
@@ -157,12 +165,15 @@ func planEntryStatus(status task.Status) string {
 // toolMutates reports whether a tool changes the workspace, process state, or
 // external systems. Unlike toolNeedsPermission, unknown built-in tools are not
 // treated as mutating, so planning helpers stay available in plan mode.
-func (sess *session) toolMutates(name string) bool {
+func (sess *session) toolMutates(name, rawArguments string) bool {
 	if _, ok := sess.mcpIdentity(name); ok {
 		return !sess.mcpToolReadOnly(name)
 	}
+	if name == "subagent_spawn" || name == "subagent_send" {
+		return app.SubagentToolMutates(sess.subagents, name, rawArguments)
+	}
 	switch name {
-	case "write_file", "edit_file", "execute_command", "kill_process":
+	case "write_file", "edit_file", "execute_command", "kill_process", "subagent_cleanup", "subagent_cancel":
 		return true
 	default:
 		return false

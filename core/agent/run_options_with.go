@@ -41,29 +41,37 @@ func WithResponseFormat(format *llm.ResponseFormat) Option {
 // WithOutputSchema constrains output to a strict schema generated from T.
 func WithOutputSchema[T any](opts ...tool.SchemaOption) Option {
 	return func(cfg *RunOptions) {
-		schemaOpts := append([]tool.SchemaOption(nil), opts...)
-		schemaOpts = append(schemaOpts, tool.WithStrictSchema(true))
-		schema, err := tool.GenerateSchema[T](schemaOpts...)
+		format, err := buildOutputResponseFormat[T](opts...)
 		if err != nil {
-			cfg.optionErr = fmt.Errorf("%w: %w", ErrOutputSchema, err)
+			cfg.optionErr = err
 			return
 		}
-
-		typ := reflect.TypeFor[T]()
-		for typ != nil && typ.Kind() == reflect.Pointer {
-			typ = typ.Elem()
-		}
-		name := "StructuredOutput"
-		if typ != nil && typ.Name() != "" {
-			name = typ.Name()
-		}
-		cfg.ResponseFormat = &llm.ResponseFormat{
-			Type:   llm.ResponseFormatJSONSchema,
-			Name:   name,
-			Schema: schema,
-			Strict: true,
-		}
+		cfg.ResponseFormat = format
 	}
+}
+
+func buildOutputResponseFormat[T any](opts ...tool.SchemaOption) (*llm.ResponseFormat, error) {
+	schemaOpts := append([]tool.SchemaOption(nil), opts...)
+	schemaOpts = append(schemaOpts, tool.WithStrictSchema(true))
+	schema, err := tool.GenerateSchema[T](schemaOpts...)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrOutputSchema, err)
+	}
+
+	typ := reflect.TypeFor[T]()
+	for typ != nil && typ.Kind() == reflect.Pointer {
+		typ = typ.Elem()
+	}
+	name := "StructuredOutput"
+	if typ != nil && typ.Name() != "" {
+		name = typ.Name()
+	}
+	return &llm.ResponseFormat{
+		Type:   llm.ResponseFormatJSONSchema,
+		Name:   name,
+		Schema: schema,
+		Strict: true,
+	}, nil
 }
 
 // WithTemperature overrides sampling temperature.
@@ -169,5 +177,47 @@ func WithRetry(retry RetryPolicy) Option {
 func WithToolTimeout(timeout time.Duration) Option {
 	return func(cfg *RunOptions) {
 		cfg.ToolTimeout = timeout
+	}
+}
+
+// WithMaxParallelTools sets the maximum number of local tools executed
+// concurrently within a step. Zero inherits the agent default (then
+// DefaultMaxParallelTools); 1 forces sequential execution; negative values fall
+// back to DefaultMaxParallelTools.
+func WithMaxParallelTools(n int) Option {
+	return func(cfg *RunOptions) {
+		cfg.MaxParallelTools = n
+	}
+}
+
+// WithMaxSubagentDepth sets the maximum subagent nesting depth for one run.
+// Zero inherits the agent or parent default (then DefaultMaxSubagentDepth).
+func WithMaxSubagentDepth(depth int) Option {
+	return func(cfg *RunOptions) {
+		cfg.MaxSubagentDepth = depth
+	}
+}
+
+// WithIsolateBudget controls whether a nested subagent run shares token and
+// tool-call budgets and usage roll-up with its parent run.
+func WithIsolateBudget(isolate bool) Option {
+	return func(cfg *RunOptions) {
+		cfg.IsolateBudget = isolate
+	}
+}
+
+// WithDisablePolicyInheritance controls whether a nested subagent run inherits
+// Policy and Approver from its parent run.
+func WithDisablePolicyInheritance(disable bool) Option {
+	return func(cfg *RunOptions) {
+		cfg.DisablePolicyInheritance = disable
+	}
+}
+
+// WithDisableEventForwarding controls whether a nested subagent run forwards
+// its events to its parent run's Sink.
+func WithDisableEventForwarding(disable bool) Option {
+	return func(cfg *RunOptions) {
+		cfg.DisableEventForwarding = disable
 	}
 }

@@ -61,7 +61,7 @@ type Config[In any, Out any] struct {
 	// Annotations describes side effects.
 	Annotations Annotations
 	// ExecutionMode declares the tool's scheduling preference. The zero value
-	// is parallel. The runner currently executes calls sequentially.
+	// is parallel.
 	ExecutionMode ExecutionMode
 	// Strict marks the schema as strict for providers that support it.
 	Strict bool

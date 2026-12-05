@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"reflect"
 
 	"github.com/ijaidev/gojent/core/llm"
 	"github.com/ijaidev/gojent/core/tool"
@@ -211,4 +212,121 @@ func (c PolicyChain) AfterTool(ctx context.Context, result *ToolResult) error {
 		}
 	}
 	return nil
+}
+
+// strictSeverity ranks decisions for fail-closed parent/child policy
+// inheritance: Terminate > Deny / DecisionUnknown > Ask > Allow.
+func (d Decision) strictSeverity() int {
+	switch d {
+	case Terminate:
+		return 4
+	case Ask:
+		return 2
+	case Allow:
+		return 1
+	default:
+		return 3
+	}
+}
+
+// inheritedPolicy combines a parent policy and a child policy so a child can
+// narrow permissions but never relax a parent's Deny or Terminate verdict.
+type inheritedPolicy struct {
+	parent Policy
+	child  Policy
+}
+
+func (p inheritedPolicy) BeforeModel(ctx context.Context, req *ModelRequest) error {
+	if p.parent != nil {
+		if err := p.parent.BeforeModel(ctx, req); err != nil {
+			return err
+		}
+	}
+	if p.child != nil {
+		if err := p.child.BeforeModel(ctx, req); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p inheritedPolicy) AfterModel(ctx context.Context, result *ModelResult) error {
+	if p.child != nil {
+		if err := p.child.AfterModel(ctx, result); err != nil {
+			return err
+		}
+	}
+	if p.parent != nil {
+		if err := p.parent.AfterModel(ctx, result); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p inheritedPolicy) BeforeTool(ctx context.Context, req *ToolRequest) (Decision, error) {
+	decision := Allow
+	for _, policy := range []Policy{p.parent, p.child} {
+		if policy == nil {
+			continue
+		}
+		next, err := policy.BeforeTool(ctx, req)
+		if err != nil {
+			return Deny, err
+		}
+		if next.strictSeverity() > decision.strictSeverity() {
+			decision = next
+		}
+	}
+	return decision, nil
+}
+
+func (p inheritedPolicy) AfterTool(ctx context.Context, result *ToolResult) error {
+	if p.child != nil {
+		if err := p.child.AfterTool(ctx, result); err != nil {
+			return err
+		}
+	}
+	if p.parent != nil {
+		if err := p.parent.AfterTool(ctx, result); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// approverEntry tracks a distinct Approver instance by pointer identity when
+// inherited across layers, avoiding runtime panics on uncomparable Approver
+// implementations such as ApproverFunc.
+type approverEntry struct {
+	approver Approver
+}
+
+func newApproverEntry(approver Approver) *approverEntry {
+	if approver == nil {
+		return nil
+	}
+	return &approverEntry{approver: approver}
+}
+
+func sameApprover(a, b *approverEntry) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	if a == b {
+		return true
+	}
+	va, vb := reflect.ValueOf(a.approver), reflect.ValueOf(b.approver)
+	if !va.IsValid() || !vb.IsValid() || va.Type() != vb.Type() {
+		return false
+	}
+	if va.Kind() == reflect.Pointer {
+		return va.Pointer() == vb.Pointer()
+	}
+	return false
+}
+
+type approvalLayer struct {
+	policy   Policy
+	approver *approverEntry
 }

@@ -33,6 +33,23 @@ type RunOptions struct {
 	// ToolTimeout bounds each tool execution. Zero inherits the agent default,
 	// then DefaultToolTimeout. A negative value disables the timeout.
 	ToolTimeout time.Duration
+	// MaxParallelTools bounds concurrent local tool executions within a step.
+	// Zero inherits the agent default, then DefaultMaxParallelTools. Values <= 0
+	// fall back to DefaultMaxParallelTools; 1 executes all tools sequentially.
+	MaxParallelTools int
+	// MaxSubagentDepth bounds nested subagent delegation depth. Zero inherits
+	// the agent/parent default, then DefaultMaxSubagentDepth. Negative values
+	// fall back to the inherited or package default.
+	MaxSubagentDepth int
+	// IsolateBudget disables sharing token and tool-call budgets and usage
+	// roll-up with any enclosing parent run.
+	IsolateBudget bool
+	// DisablePolicyInheritance disables inheriting Policy and Approver from any
+	// enclosing parent run.
+	DisablePolicyInheritance bool
+	// DisableEventForwarding disables forwarding events to any enclosing
+	// parent run's Sink.
+	DisableEventForwarding bool
 
 	// Model overrides the agent model.
 	Model llm.Model

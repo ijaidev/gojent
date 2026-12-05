@@ -18,6 +18,9 @@ func (s *Server) prompt(ctx context.Context, raw json.RawMessage) (any, *rpcErro
 	if err := decodeParams(raw, &params); err != nil {
 		return nil, err
 	}
+	if rpcErr := s.rejectIfChildSession(ctx, params.SessionID); rpcErr != nil {
+		return nil, rpcErr
+	}
 	sess, rpcErr := s.session(params.SessionID)
 	if rpcErr != nil {
 		return nil, rpcErr
@@ -77,6 +80,7 @@ func (s *Server) prompt(ctx context.Context, raw json.RawMessage) (any, *rpcErro
 		return nil, mapAppError(err, sess.id)
 	}
 	planMode := thread.Thread.CollaborationMode == app.CollaborationPlan
+	sess.planMode.Store(planMode)
 	instructions := sess.mcpInstructions()
 	if planMode {
 		instructions = append(instructions, planModeInstructions)
@@ -88,6 +92,7 @@ func (s *Server) prompt(ctx context.Context, raw json.RawMessage) (any, *rpcErro
 		Content:      content,
 		Attachments:  attachments,
 		Tools:        sess.runTools(),
+		Subagents:    sess.subagents,
 		Instructions: instructions,
 		Approval: func(ctx context.Context, req app.ToolApprovalRequest) (app.ToolApprovalDecision, error) {
 			return s.approveTool(ctx, sess, permissions, req)
@@ -256,10 +261,11 @@ func imageExtension(mimeType string) string {
 }
 
 // runTools is the complete transport-provided tool set for one ACP run: the
-// session's task tracker, its MCP servers, and ask_user when the client
-// supports form elicitation.
+// session's task tracker, its subagent tools, its MCP servers, and ask_user
+// when the client supports form elicitation.
 func (sess *session) runTools() []tool.Tool {
-	count := len(sess.mcpTools())
+	subagentTools := sess.subagents.Tools()
+	count := len(sess.mcpTools()) + len(subagentTools)
 	if sess.tasks != nil {
 		count += len(sess.tasks.tools)
 	}
@@ -270,6 +276,7 @@ func (sess *session) runTools() []tool.Tool {
 	if sess.tasks != nil {
 		tools = append(tools, sess.tasks.tools...)
 	}
+	tools = append(tools, subagentTools...)
 	tools = append(tools, sess.mcpTools()...)
 	if sess.askUser != nil {
 		tools = append(tools, sess.askUser)
@@ -293,6 +300,9 @@ type runStreamState struct {
 
 func (s *Server) streamRun(ctx context.Context, sess *session, runID string, permissions *runPermissions, terminals *runTerminals) {
 	defer sess.clearActive(runID)
+	if sess.subagentBridge != nil {
+		defer sess.subagentBridge.clearSessionCallRefs(sess.id)
+	}
 	defer terminals.close()
 
 	backlog, live, cancel, err := s.service.Subscribe(runID, 0)
@@ -477,12 +487,18 @@ func (s *runStreamState) handle(event app.Event) bool {
 			completed = app.RunCompletedEvent{}
 		}
 		s.lastUsage = completed.Usage
+		if s.sess.subagentBridge != nil {
+			s.sess.subagentBridge.clearSessionCallRefs(s.sessionID)
+		}
 		// Announce idle before releasing waiters so a close that is waiting for
 		// this run observes the final state update already written.
 		s.server.notifyIdle(s.sessionID, stopReason(completed.FinishReason), "", &completed.Usage)
 		s.sess.clearActive(s.runID)
 		return true
 	case app.EventRunCanceled:
+		if s.sess.subagentBridge != nil {
+			s.sess.subagentBridge.clearSessionCallRefs(s.sessionID)
+		}
 		s.server.notifyIdle(s.sessionID, "cancelled", "", s.usagePointer()) //nolint:misspell // ACP defines the British spelling.
 		s.sess.clearActive(s.runID)
 		return true
@@ -491,6 +507,9 @@ func (s *runStreamState) handle(event app.Event) bool {
 		message := "run failed"
 		if ok && failed.Error != "" {
 			message = failed.Error
+		}
+		if s.sess.subagentBridge != nil {
+			s.sess.subagentBridge.clearSessionCallRefs(s.sessionID)
 		}
 		s.server.notifyIdle(s.sessionID, "error", message, s.usagePointer())
 		s.sess.clearActive(s.runID)
@@ -558,12 +577,20 @@ func (s *runStreamState) toolResult(result app.ToolResultEvent) {
 		}
 	}
 
-	content := make([]map[string]any, 0, 2)
+	content := make([]map[string]any, 0, 3)
 	if record != nil && result.Error == "" && !result.Skipped {
 		content = append(content, s.sess.completedDiff(record)...)
 	}
 	if terminal := s.terminalContent(result.ID); terminal != nil {
 		content = append(content, terminal)
+	}
+	if s.sess.subagentBridge != nil {
+		for _, linkedSessionID := range s.sess.subagentBridge.takeSessionLinksForTool(s.sessionID, result.ID, result.Name, result.Output) {
+			content = append(content, map[string]any{
+				"type":      "session",
+				"sessionId": linkedSessionID,
+			})
+		}
 	}
 	if text != "" {
 		content = append(content, map[string]any{

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -41,11 +42,11 @@ func TestAgent_UniqueToolCallIDs(t *testing.T) {
 				toolCallStep(tc.calls...),
 				finalText("done"),
 			}}
-			executed := 0
+			var executed atomic.Int32
 			echo := tool.MustNew(tool.Config[echoInput, string]{
 				ID: "echo",
 				Execute: func(_ context.Context, _ echoInput) (string, error) {
-					executed++
+					executed.Add(1)
 					return "ok", nil
 				},
 			})
@@ -56,8 +57,8 @@ func TestAgent_UniqueToolCallIDs(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Run: %v", err)
 			}
-			if executed != 2 {
-				t.Fatalf("executed tools = %d, want 2", executed)
+			if got := executed.Load(); got != 2 {
+				t.Fatalf("executed tools = %d, want 2", got)
 			}
 			if len(resp.ToolCalls) != 2 {
 				t.Fatalf("response tool calls = %d, want 2", len(resp.ToolCalls))

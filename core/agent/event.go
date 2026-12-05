@@ -103,6 +103,19 @@ type RunEnd struct {
 	Err      error
 }
 
+// SubagentEvent wraps an event emitted by a child subagent run, correlating it
+// with the parent run and tool call that spawned the child.
+type SubagentEvent struct {
+	ParentRunID  string
+	ParentCallID string
+	RunID        string
+	Agent        string
+	AgentPath    []string
+	Depth        int
+	Session      *session.Session
+	Event        Event
+}
+
 func (RunStart) event()      {}
 func (StepStart) event()     {}
 func (MessageStart) event()  {}
@@ -115,6 +128,7 @@ func (ToolUpdate) event()    {}
 func (ToolEnd) event()       {}
 func (StepEnd) event()       {}
 func (RunEnd) event()        {}
+func (SubagentEvent) event() {}
 
 // Sink observes run events. Emit must not block indefinitely; use a buffered
 // channel or queue when forwarding events elsewhere.

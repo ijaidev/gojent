@@ -62,12 +62,13 @@ If your input type implements [`tool.Validator`](https://pkg.go.dev/github.com/i
 
 ## Runtime execution guarantees
 
-When an agent invokes a tool, the runtime enforces four isolation guarantees:
+When an agent invokes tools, the runtime enforces five isolation and scheduling guarantees:
 
 1. **Pre-handler validation:** Explicit JSON arguments (including `{}`) are validated against the generated JSON Schema before decoding; mismatches return `tool.ErrInvalidInput` to the model and your `Execute` handler never runs. Empty or `null` arguments mean "no arguments" and skip schema validation (passing the zero value of `In`), so implement [`tool.Validator`](https://pkg.go.dev/github.com/ijaidev/gojent/core/tool#Validator) when a field must be rejected even if the model sends `null` or empty arguments—`Validate()` always runs before `Execute`.
-2. **Panic and cancellation containment:** Panics inside a tool handler are recovered and surfaced as tool errors rather than crashing the process. Context cancellation and timeouts are reported cleanly.
-3. **Default tool timeout:** Each tool call is bounded by `agent.DefaultToolTimeout` (**2 minutes**) when `ToolTimeout` is zero. Override it on `agent.Config.ToolTimeout` or per run with `agent.WithToolTimeout`; set a negative duration to disable the timeout.
-4. **Atomic persistence:** Tool results are grouped into one user message (`llm.ToolResultsMessage`) and persisted together with the assistant tool-call message in a single `Store.Append` call.
+2. **Bounded parallel execution:** Tools default to `tool.ExecutionParallel`, allowing contiguous parallel-safe tool calls in the same assistant message to run concurrently up to `MaxParallelTools` (`agent.DefaultMaxParallelTools` is `8`; set `1` via `agent.Config.MaxParallelTools` or `agent.WithMaxParallelTools` to force sequential execution). Calls marked `tool.ExecutionSequential` act as ordering barriers, and every result is recorded in exact original call order.
+3. **Panic and cancellation containment:** Panics inside a tool handler are recovered and surfaced as tool errors rather than crashing the process. Context cancellation and timeouts are reported cleanly.
+4. **Default tool timeout:** Each tool call is bounded by `agent.DefaultToolTimeout` (**2 minutes**) when `ToolTimeout` is zero. Override it on `agent.Config.ToolTimeout` or per run with `agent.WithToolTimeout`; set a negative duration to disable the timeout. Wrap long-running orchestration or subagent tools with `agent.WithoutDefaultToolTimeout` to exempt them from the default tool timeout while preserving enclosing `Budget.MaxDuration` and context cancellation.
+5. **Atomic persistence:** Tool results are grouped into one user message (`llm.ToolResultsMessage`) and persisted together with the assistant tool-call message in a single `Store.Append` call.
 
 ## Side-effect annotations
 

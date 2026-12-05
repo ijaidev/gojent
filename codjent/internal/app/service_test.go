@@ -1410,6 +1410,9 @@ func (s *fakeStore) ListThreads(_ context.Context) ([]*Thread, error) {
 	defer s.mu.Unlock()
 	threads := make([]*Thread, 0, len(s.threads))
 	for _, thread := range s.threads {
+		if thread.ParentThreadID != "" {
+			continue
+		}
 		threads = append(threads, cloneThread(thread))
 	}
 	sort.Slice(threads, func(i, j int) bool {
@@ -1441,6 +1444,13 @@ func (s *fakeStore) ListThreadsFiltered(_ context.Context, filter ThreadFilter) 
 	}
 	page := &ThreadPage{Threads: make([]*Thread, 0, limit)}
 	for _, thread := range threads {
+		if filter.ParentThreadID != "" {
+			if thread.ParentThreadID != filter.ParentThreadID {
+				continue
+			}
+		} else if !filter.IncludeChildren && thread.ParentThreadID != "" {
+			continue
+		}
 		assigned := filter.Cwd == "" || thread.Cwd == filter.Cwd
 		unassigned := filter.IncludeUnassigned && thread.Cwd == ""
 		if !assigned && !unassigned {
@@ -1501,8 +1511,18 @@ func (s *fakeStore) DeleteThread(_ context.Context, id string) error {
 	if _, ok := s.threads[id]; !ok {
 		return ErrThreadNotFound
 	}
-	delete(s.threads, id)
-	delete(s.messages, id)
+	queue := []string{id}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for candidateID, candidate := range s.threads {
+			if candidate.ParentThreadID == cur {
+				queue = append(queue, candidateID)
+			}
+		}
+		delete(s.threads, cur)
+		delete(s.messages, cur)
+	}
 	return nil
 }
 

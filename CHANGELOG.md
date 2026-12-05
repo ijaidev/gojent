@@ -13,6 +13,60 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 Changes land here until a release. When cutting a version, move the entries
 under a new `## [x.y.z] - YYYY-MM-DD` heading.
 
+### Added
+
+- Bounded parallel tool execution in `core/agent`: contiguous
+  `tool.ExecutionParallel` calls in the same assistant step run concurrently
+  up to `Config.MaxParallelTools` / `RunOptions.MaxParallelTools`
+  (`WithMaxParallelTools`, `DefaultMaxParallelTools = 8`), while
+  `tool.ExecutionSequential` calls act as ordering barriers and all tool results
+  are recorded in exact original call order.
+- Structured subagent contracts and delegation hardening in `core/agent`:
+  - `AsTypedTool[In, Out]` with `TypedSubagentConfig` for schema-validated input
+    and `WithOutputSchema[Out]`-enforced structured child outputs.
+  - `RunAncestry`, `AncestryFromContext`, `CallIDFromContext`,
+    `DefaultMaxSubagentDepth` (`4`), `ErrMaxDepthExceeded`, and depth controls
+    (`Config.MaxSubagentDepth`, `RunOptions.MaxSubagentDepth`,
+    `WithMaxSubagentDepth`, and `AsToolConfig.MaxDepth`).
+  - Shared parent-child token and tool-call budget enforcement and usage
+    roll-up (with `IsolateBudget` / `WithIsolateBudget` to opt out).
+  - Fail-closed parent-child `Policy` and `Approver` inheritance (with
+    `DisablePolicyInheritance` / `WithDisablePolicyInheritance` to opt out).
+  - Live child event forwarding wrapped as `agent.SubagentEvent` (with
+    `DisableEventForwarding` / `WithDisableEventForwarding` to opt out).
+  - `WithoutDefaultToolTimeout` to exempt long-running orchestration and
+    subagent tools from `DefaultToolTimeout` while preserving enclosing
+    `Budget.MaxDuration` and context cancellation.
+  - `AsToolConfig.FormatResult` to customize output formatting from the full
+    `*agent.Response` and compact `SubagentResult`.
+- Managed subagent lifecycle package `tools/subagent` and bundle constructor
+  `tools.NewSubagentTools`:
+  - Registered `Profile` definitions, `ManagerConfig` limits/hooks, and six
+    lifecycle tools (`subagent_spawn`, `subagent_send`, `subagent_wait`,
+    `subagent_status`, `subagent_cancel`, and `subagent_cleanup`).
+  - Synchronous runs, immediate `background: true`, and `wait_seconds` /
+    `DefaultForegroundWait` foreground-to-background timeout promotion.
+  - Multi-turn conversation resume via `subagent_send`, bounded `any`/`all`
+    waits via `subagent_wait`, recursive cascading cancellation via
+    `subagent_cancel` and `Tools.Close`, and ordered `Observer` lifecycle events.
+  - Git worktree isolation via `GitWorktreeProvider` (`WorkspaceWorktree`,
+    dirty/ahead inspection, and `subagent_cleanup`).
+  - Opt-in capability-attenuated runtime definitions (`DynamicConfig`,
+    `Manager.Define`, and `subagent_define`) enforcing tool allowlists, profile
+    caps, worktree/nesting permissions, budget ceilings, and ceiling policies.
+
+### Changed
+
+- **Breaking (pre-1.0):** `Agent.AsTool` and `Agent.AsToolWith` now return a
+  compact `agent.SubagentResult` in `tool.Result.Data` (alongside the child's
+  final text) by default instead of returning `*agent.Response` with the full
+  child message transcript, avoiding quadratic context growth across
+  delegation chains. Use `AsToolConfig.FormatResult` when a caller needs to
+  inspect `*agent.Response` directly.
+- `Agent.AsTool`, `Agent.AsToolWith`, `agent.AsTypedTool`, `subagent_spawn`,
+  `subagent_send`, and `subagent_wait` are automatically wrapped with
+  `agent.WithoutDefaultToolTimeout`.
+
 ## [0.3.0] - 2026-12-02
 
 ### Added
