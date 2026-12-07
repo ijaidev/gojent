@@ -428,6 +428,10 @@ func TestChatCompletionRejectsUnsupportedFeatures(t *testing.T) {
 			request: &llm.Request{Reasoning: &llm.ReasoningConfig{Level: llm.ReasoningLevelNone}},
 		},
 		{
+			name:    "unrecognized reasoning level",
+			request: &llm.Request{Reasoning: &llm.ReasoningConfig{Level: llm.ReasoningLevel("extreme")}},
+		},
+		{
 			name:    "provider options",
 			request: &llm.Request{ProviderOptions: providerOptions},
 		},
@@ -675,6 +679,312 @@ func TestChatToolResultDeduplicatesStructuredPayload(t *testing.T) {
 			if got := msg.OfTool.Content.OfString.Value; got != tc.want {
 				t.Fatalf("content = %q, want %q", got, tc.want)
 			}
+		})
+	}
+}
+
+func TestChatCompletionConformanceReasoning(t *testing.T) {
+	usage := llm.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15, ReasoningTokens: 1, CachedTokens: 3}
+	response := chatCompletionFixture(map[string]any{
+		"role":              "assistant",
+		"reasoning_content": "step 1\nstep 2",
+		"content":           "checking the weather",
+		"refusal":           nil,
+		"tool_calls": []any{
+			map[string]any{
+				"id":   "call_1",
+				"type": "function",
+				"function": map[string]any{
+					"name":      "weather",
+					"arguments": `{"city":"Tokyo"}`,
+				},
+			},
+		},
+	}, "tool_calls")
+
+	llmtest.Run(t, func(t *testing.T) llm.Model {
+		return newTestChatModel(t, chatHandler(t, response,
+			chatChunk(map[string]any{"role": "assistant", "reasoning_content": "step 1\n"}, ""),
+			chatChunk(map[string]any{"reasoning_content": "step 2"}, ""),
+			chatChunk(map[string]any{"content": "checking the "}, ""),
+			chatChunk(map[string]any{"content": "weather"}, ""),
+			chatToolCallDelta(0, "call_1", "weather", `{"city":"Tokyo"}`),
+			chatChunk(map[string]any{}, "tool_calls"),
+			chatUsageChunk(),
+		))
+	},
+		llmtest.Case{
+			Name: "ReasoningTextAndTool",
+			Request: &llm.Request{
+				Messages: []llm.Message{llm.UserMessage("weather?")},
+				Tools: []llm.ToolDefinition{{
+					Name:       "weather",
+					Parameters: map[string]any{"type": "object"},
+				}},
+			},
+			Text:            "checking the weather",
+			Reasoning:       "step 1\nstep 2",
+			ToolCalls:       1,
+			Usage:           &usage,
+			FinishReason:    llm.FinishReasonTool,
+			RawFinishReason: "tool_calls",
+			Status:          llm.MessageStatusCompleted,
+		},
+	)
+}
+
+func TestChatCompletionReasoningFieldsAndPrecedence(t *testing.T) {
+	tests := []struct {
+		name      string
+		message   map[string]any
+		chunks    []map[string]any
+		wantText  string
+		wantTrace string
+	}{
+		{
+			name: "reasoning field",
+			message: map[string]any{
+				"role":      "assistant",
+				"reasoning": "deep thought",
+				"content":   "answer",
+			},
+			chunks: []map[string]any{
+				chatChunk(map[string]any{"role": "assistant", "reasoning": "deep "}, ""),
+				chatChunk(map[string]any{"reasoning": "thought"}, ""),
+				chatChunk(map[string]any{"content": "answer"}, "stop"),
+			},
+			wantText:  "answer",
+			wantTrace: "deep thought",
+		},
+		{
+			name: "reasoning_details array with text and summary",
+			message: map[string]any{
+				"role": "assistant",
+				"reasoning_details": []any{
+					map[string]any{"type": "reasoning.text", "text": "part A "},
+					map[string]any{"type": "reasoning.summary", "summary": "part B"},
+					map[string]any{"type": "reasoning.encrypted", "data": "opaque"},
+				},
+				"content": "answer",
+			},
+			chunks: []map[string]any{
+				chatChunk(map[string]any{
+					"role": "assistant",
+					"reasoning_details": []any{
+						map[string]any{"type": "reasoning.text", "text": "part A "},
+					},
+				}, ""),
+				chatChunk(map[string]any{
+					"reasoning_details": []any{
+						map[string]any{"type": "reasoning.summary", "summary": "part B"},
+						map[string]any{"type": "reasoning.encrypted", "data": "opaque"},
+					},
+				}, ""),
+				chatChunk(map[string]any{"content": "answer"}, "stop"),
+			},
+			wantText:  "answer",
+			wantTrace: "part A part B",
+		},
+		{
+			name: "reasoning_details string",
+			message: map[string]any{
+				"role":              "assistant",
+				"reasoning_details": "raw detail",
+				"content":           "answer",
+			},
+			chunks: []map[string]any{
+				chatChunk(map[string]any{"role": "assistant", "reasoning_details": "raw detail"}, ""),
+				chatChunk(map[string]any{"content": "answer"}, "stop"),
+			},
+			wantText:  "answer",
+			wantTrace: "raw detail",
+		},
+		{
+			name: "precedence reasoning_content over reasoning and reasoning_details",
+			message: map[string]any{
+				"role":              "assistant",
+				"reasoning_content": "primary",
+				"reasoning":         "secondary",
+				"reasoning_details": []any{map[string]any{"text": "tertiary"}},
+				"content":           "answer",
+			},
+			chunks: []map[string]any{
+				chatChunk(map[string]any{
+					"role":              "assistant",
+					"reasoning_content": "primary",
+					"reasoning":         "secondary",
+					"reasoning_details": []any{map[string]any{"text": "tertiary"}},
+				}, ""),
+				chatChunk(map[string]any{"content": "answer"}, "stop"),
+			},
+			wantText:  "answer",
+			wantTrace: "primary",
+		},
+		{
+			name: "precedence reasoning over reasoning_details when reasoning_content is null",
+			message: map[string]any{
+				"role":              "assistant",
+				"reasoning_content": nil,
+				"reasoning":         "secondary",
+				"reasoning_details": []any{map[string]any{"text": "tertiary"}},
+				"content":           "answer",
+			},
+			chunks: []map[string]any{
+				chatChunk(map[string]any{
+					"role":              "assistant",
+					"reasoning_content": nil,
+					"reasoning":         "secondary",
+					"reasoning_details": []any{map[string]any{"text": "tertiary"}},
+				}, ""),
+				chatChunk(map[string]any{"content": "answer"}, "stop"),
+			},
+			wantText:  "answer",
+			wantTrace: "secondary",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			chunks := make([]map[string]any, 0, len(tc.chunks)+1)
+			chunks = append(chunks, tc.chunks...)
+			chunks = append(chunks, chatUsageChunk())
+			response := chatCompletionFixture(tc.message, "stop")
+			model := newTestChatModel(t, chatHandler(t, response, chunks...))
+			llmtest.RunCase(t, model, llmtest.Case{
+				Name:            tc.name,
+				Request:         &llm.Request{Messages: []llm.Message{llm.UserMessage("hi")}},
+				Text:            tc.wantText,
+				Reasoning:       tc.wantTrace,
+				FinishReason:    llm.FinishReasonStop,
+				RawFinishReason: "stop",
+				Status:          llm.MessageStatusCompleted,
+			})
+		})
+	}
+}
+
+func TestChatCompletionReasoningOnlyLengthTruncation(t *testing.T) {
+	usage := llm.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15, ReasoningTokens: 1, CachedTokens: 3}
+	response := chatCompletionFixture(map[string]any{
+		"role":              "assistant",
+		"reasoning_content": "still thinking when budget ran out",
+		"content":           "",
+		"refusal":           nil,
+		"tool_calls":        nil,
+	}, "length")
+
+	llmtest.Run(t, func(t *testing.T) llm.Model {
+		return newTestChatModel(t, chatHandler(t, response,
+			chatChunk(map[string]any{"role": "assistant", "reasoning_content": "still thinking "}, ""),
+			chatChunk(map[string]any{"reasoning_content": "when budget ran out"}, ""),
+			chatChunk(map[string]any{}, "length"),
+			chatUsageChunk(),
+		))
+	},
+		llmtest.Case{
+			Name:            "ReasoningOnlyLength",
+			Request:         &llm.Request{Messages: []llm.Message{llm.UserMessage("think")}},
+			Reasoning:       "still thinking when budget ran out",
+			Usage:           &usage,
+			FinishReason:    llm.FinishReasonLength,
+			RawFinishReason: "length",
+			Status:          llm.MessageStatusIncomplete,
+		},
+	)
+}
+
+func TestChatCompletionReplaySkipsReasoningOnlyAssistantMessage(t *testing.T) {
+	t.Run("omits reasoning-only assistant message and preserves mixed message", func(t *testing.T) {
+		messages := []llm.Message{
+			llm.UserMessage("first prompt"),
+			{
+				Role:    llm.RoleAssistant,
+				Content: []llm.Part{llm.NewReasoningPart("truncated thought")},
+			},
+			llm.UserMessage("continue"),
+			{
+				Role: llm.RoleAssistant,
+				Content: []llm.Part{
+					llm.NewReasoningPart("second thought"),
+					llm.NewTextPart("partial answer"),
+				},
+			},
+			llm.UserMessage("finish"),
+		}
+
+		converted, err := convertChatMessages(messages)
+		if err != nil {
+			t.Fatalf("convertChatMessages: %v", err)
+		}
+		if len(converted) != 4 {
+			t.Fatalf("converted messages = %d, want 4 (reasoning-only assistant skipped)", len(converted))
+		}
+		if converted[0].OfUser == nil || converted[1].OfUser == nil {
+			t.Fatalf("expected user messages at indices 0 and 1, got %+v", converted[:2])
+		}
+		if converted[2].OfAssistant == nil || converted[2].OfAssistant.Content.OfString.Value != "partial answer" {
+			t.Fatalf("expected mixed assistant text at index 2, got %+v", converted[2])
+		}
+		if converted[3].OfUser == nil {
+			t.Fatalf("expected final user message at index 3, got %+v", converted[3])
+		}
+	})
+
+	t.Run("empty assistant message without reasoning still fails", func(t *testing.T) {
+		_, err := convertChatMessages([]llm.Message{
+			llm.UserMessage("hi"),
+			{Role: llm.RoleAssistant},
+		})
+		if !errors.Is(err, llm.ErrUnsupportedPart) {
+			t.Fatalf("err = %v, want ErrUnsupportedPart", err)
+		}
+	})
+}
+
+func TestChatCompletionIncludeThoughtsCompatibility(t *testing.T) {
+	response := chatCompletionFixture(map[string]any{
+		"role":       "assistant",
+		"content":    "ok",
+		"refusal":    nil,
+		"tool_calls": nil,
+	}, "stop")
+
+	tests := []struct {
+		name      string
+		reasoning *llm.ReasoningConfig
+	}{
+		{
+			name:      "include_thoughts true with level",
+			reasoning: &llm.ReasoningConfig{Level: llm.ReasoningLevelHigh, IncludeThoughts: boolPtr(true)},
+		},
+		{
+			name:      "include_thoughts true without level",
+			reasoning: &llm.ReasoningConfig{IncludeThoughts: boolPtr(true)},
+		},
+		{
+			name:      "include_thoughts false with level",
+			reasoning: &llm.ReasoningConfig{Level: llm.ReasoningLevelLow, IncludeThoughts: boolPtr(false)},
+		},
+		{
+			name:      "include_thoughts false without level",
+			reasoning: &llm.ReasoningConfig{IncludeThoughts: boolPtr(false)},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			model := newTestChatModel(t, chatHandler(t, response,
+				chatChunk(map[string]any{"role": "assistant", "content": "ok"}, "stop"),
+				chatUsageChunk(),
+			))
+			llmtest.RunCase(t, model, llmtest.Case{
+				Name:            tc.name,
+				Request:         &llm.Request{Messages: []llm.Message{llm.UserMessage("hi")}, Reasoning: tc.reasoning},
+				Text:            "ok",
+				FinishReason:    llm.FinishReasonStop,
+				RawFinishReason: "stop",
+				Status:          llm.MessageStatusCompleted,
+			})
 		})
 	}
 }

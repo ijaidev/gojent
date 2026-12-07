@@ -349,3 +349,57 @@ func TestRequestRejectsHostedToolDefinitions(t *testing.T) {
 		t.Fatalf("err = %v, want ErrUnsupported", err)
 	}
 }
+
+func TestReplayOmitsUnsignedThinkingOnIncompleteAssistantMessage(t *testing.T) {
+	incomplete := llm.Message{
+		Role:   llm.RoleAssistant,
+		Status: llm.MessageStatusIncomplete,
+		Content: []llm.Part{
+			llm.NewReasoningPart("truncated thought without signature"),
+			llm.NewTextPart("partial answer"),
+		},
+	}
+	messages, _, err := convertMessages([]llm.Message{
+		llm.UserMessage("question"),
+		incomplete,
+		llm.UserMessage("continue"),
+	})
+	if err != nil {
+		t.Fatalf("convertMessages incomplete unsigned thinking: %v", err)
+	}
+	if len(messages) != 3 {
+		t.Fatalf("converted messages = %d, want 3", len(messages))
+	}
+	assistantBlocks := messages[1].Content
+	if len(assistantBlocks) != 1 || assistantBlocks[0].OfText == nil || assistantBlocks[0].OfText.Text != "partial answer" {
+		t.Fatalf("assistant blocks = %+v, want only text block", assistantBlocks)
+	}
+
+	// Thinking-only incomplete turn is skipped cleanly without error.
+	thinkingOnly := llm.Message{
+		Role:    llm.RoleAssistant,
+		Status:  llm.MessageStatusIncomplete,
+		Content: []llm.Part{llm.NewReasoningPart("truncated thought only")},
+	}
+	if _, _, err := convertMessages([]llm.Message{
+		llm.UserMessage("question"),
+		thinkingOnly,
+		llm.UserMessage("continue"),
+	}); err != nil {
+		t.Fatalf("convertMessages thinking-only incomplete turn: %v", err)
+	}
+
+	// Completed messages with unsigned thinking still fail closed.
+	completed := llm.Message{
+		Role:    llm.RoleAssistant,
+		Status:  llm.MessageStatusCompleted,
+		Content: []llm.Part{llm.NewReasoningPart("unsigned on completed turn")},
+	}
+	if _, _, err := convertMessages([]llm.Message{
+		llm.UserMessage("question"),
+		completed,
+		llm.UserMessage("follow up"),
+	}); !errors.Is(err, llm.ErrUnsupportedPart) {
+		t.Fatalf("completed unsigned thinking err = %v, want ErrUnsupportedPart", err)
+	}
+}

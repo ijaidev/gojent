@@ -2031,11 +2031,184 @@ func TestThreadReasoningPassedToRun(t *testing.T) {
 	if len(requests) != 2 {
 		t.Fatalf("model requests = %d, want 2", len(requests))
 	}
-	if requests[0].Reasoning == nil || requests[0].Reasoning.Level != llm.ReasoningLevelHigh {
+	if requests[0].Reasoning == nil || requests[0].Reasoning.Level != llm.ReasoningLevelHigh ||
+		requests[0].Reasoning.IncludeThoughts == nil || !*requests[0].Reasoning.IncludeThoughts {
 		t.Fatalf("high reasoning = %+v", requests[0].Reasoning)
 	}
 	if requests[1].Reasoning != nil {
 		t.Fatalf("default reasoning = %+v, want nil", requests[1].Reasoning)
+	}
+}
+
+type providerReasoningSource struct {
+	infos  []provider.Info
+	models map[string]*scriptedModel
+	wire   map[string]string
+}
+
+func (s *providerReasoningSource) List() []provider.Info {
+	out := make([]provider.Info, len(s.infos))
+	for i, info := range s.infos {
+		info.Models = provider.CloneModelInfos(info.Models)
+		out[i] = info
+	}
+	return out
+}
+
+func (s *providerReasoningSource) NewModel(_ context.Context, providerID, modelID string) (llm.Model, error) {
+	key := providerID + "/" + modelID
+	m, ok := s.models[key]
+	if !ok {
+		return nil, provider.ErrUnknownModel
+	}
+	return &wireTaggedModel{
+		scriptedModel: m,
+		wireProvider:  s.wire[providerID],
+		modelID:       modelID,
+	}, nil
+}
+
+type wireTaggedModel struct {
+	*scriptedModel
+	wireProvider string
+	modelID      string
+}
+
+func (m *wireTaggedModel) ModelID() string { return m.modelID }
+func (m *wireTaggedModel) Info() llm.Info {
+	info := m.scriptedModel.Info()
+	info.Provider = m.wireProvider
+	info.Model = m.modelID
+	return info
+}
+
+func TestReasoningIncludeThoughtsAcrossProviders(t *testing.T) {
+	newModel := func() *scriptedModel {
+		return &scriptedModel{steps: []scriptedStep{{text: "ok"}}}
+	}
+	source := &providerReasoningSource{
+		infos: []provider.Info{
+			{
+				ID:           "openai-prov",
+				Name:         "OpenAI",
+				DefaultModel: "gpt-6.2-astra",
+				Models: []provider.ModelInfo{
+					{ID: "gpt-6.2-astra", Name: "GPT-6.2 Astra", ReasoningLevels: []string{"low", "high", "xhigh"}},
+					{ID: "custom-non-reasoning", Name: "Custom Plain"},
+				},
+			},
+			{
+				ID:           "google-prov",
+				Name:         "Google",
+				DefaultModel: "gemini-3.8-flash",
+				Models: []provider.ModelInfo{
+					// Omit ReasoningLevels to verify preset catalog fallback.
+					{ID: "gemini-3.8-flash", Name: "Gemini 3.8 Flash"},
+					{ID: "custom-non-reasoning", Name: "Custom Plain"},
+				},
+			},
+			{
+				ID:           "anthropic-prov",
+				Name:         "Anthropic",
+				DefaultModel: "claude-sonnet-5-5",
+				Models: []provider.ModelInfo{
+					{ID: "claude-sonnet-5-5", Name: "Claude Sonnet 5.5", ReasoningLevels: []string{"none", "low", "medium", "high"}},
+				},
+			},
+			{
+				ID:           "chat-prov",
+				Name:         "OpenAI Chat",
+				DefaultModel: "gpt-6.2-astra",
+				Models: []provider.ModelInfo{
+					{ID: "gpt-6.2-astra", Name: "GPT-6.2 Astra", ReasoningLevels: []string{"low", "high"}},
+				},
+			},
+		},
+		models: map[string]*scriptedModel{
+			"openai-prov/gpt-6.2-astra":        newModel(),
+			"openai-prov/custom-non-reasoning": newModel(),
+			"google-prov/gemini-3.8-flash":     newModel(),
+			"google-prov/custom-non-reasoning": newModel(),
+			"anthropic-prov/claude-sonnet-5-5": newModel(),
+			"chat-prov/gpt-6.2-astra":          newModel(),
+		},
+		wire: map[string]string{
+			"openai-prov":    "openai",
+			"google-prov":    "google",
+			"anthropic-prov": "anthropic",
+			"chat-prov":      "openai-completion",
+		},
+	}
+
+	// Extra scripted steps for openai-prov/gpt-6.2-astra (default, xhigh) and anthropic-prov (default, medium, none).
+	source.models["openai-prov/gpt-6.2-astra"].steps = []scriptedStep{{text: "1"}, {text: "2"}}
+	source.models["anthropic-prov/claude-sonnet-5-5"].steps = []scriptedStep{{text: "1"}, {text: "2"}, {text: "3"}}
+
+	svc, err := New(Config{
+		Workspace:         t.TempDir(),
+		Store:             newFakeStore(),
+		Models:            source,
+		DefaultAccessMode: AccessFull,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close(context.Background()) })
+
+	ctx := context.Background()
+	runTurn := func(providerID, modelID string, level llm.ReasoningLevel) *llm.ReasoningConfig {
+		t.Helper()
+		thread, err := svc.CreateThread(ctx, CreateThreadInput{
+			Provider:       providerID,
+			Model:          modelID,
+			ReasoningLevel: level,
+		})
+		if err != nil {
+			t.Fatalf("CreateThread(%s/%s, %q): %v", providerID, modelID, level, err)
+		}
+		run, err := svc.StartMessage(ctx, thread.ID, "hello")
+		if err != nil {
+			t.Fatalf("StartMessage: %v", err)
+		}
+		reader := subscribe(t, svc, run.ID)
+		reader.drain(t)
+		reader.cancel()
+		reqs := source.models[providerID+"/"+modelID].snapshotRequests()
+		return reqs[len(reqs)-1].Reasoning
+	}
+
+	// Default effort on reasoning-capable OpenAI Responses requests IncludeThoughts: true without forcing a level.
+	if got := runTurn("openai-prov", "gpt-6.2-astra", ""); got == nil || got.Level != "" || got.IncludeThoughts == nil || !*got.IncludeThoughts {
+		t.Fatalf("openai default = %+v, want {Level:\"\", IncludeThoughts:true}", got)
+	}
+	// Explicit non-none effort sets Level and IncludeThoughts: true.
+	if got := runTurn("openai-prov", "gpt-6.2-astra", llm.ReasoningLevel("xhigh")); got == nil || got.Level != "xhigh" || got.IncludeThoughts == nil || !*got.IncludeThoughts {
+		t.Fatalf("openai xhigh = %+v, want {Level:xhigh, IncludeThoughts:true}", got)
+	}
+	// Default effort on reasoning-capable Google preset model requests IncludeThoughts: true.
+	if got := runTurn("google-prov", "gemini-3.8-flash", ""); got == nil || got.Level != "" || got.IncludeThoughts == nil || !*got.IncludeThoughts {
+		t.Fatalf("google preset default = %+v, want {Level:\"\", IncludeThoughts:true}", got)
+	}
+	// Non-reasoning models on OpenAI Responses and Google stay nil at default effort.
+	if got := runTurn("openai-prov", "custom-non-reasoning", ""); got != nil {
+		t.Fatalf("openai non-reasoning default = %+v, want nil", got)
+	}
+	if got := runTurn("google-prov", "custom-non-reasoning", ""); got != nil {
+		t.Fatalf("google non-reasoning default = %+v, want nil", got)
+	}
+	// Anthropic stays nil at default effort (never forces thinking on), sets IncludeThoughts on explicit non-none, and omits it on none.
+	if got := runTurn("anthropic-prov", "claude-sonnet-5-5", ""); got != nil {
+		t.Fatalf("anthropic default = %+v, want nil", got)
+	}
+	if got := runTurn("anthropic-prov", "claude-sonnet-5-5", llm.ReasoningLevelMedium); got == nil || got.Level != llm.ReasoningLevelMedium || got.IncludeThoughts == nil || !*got.IncludeThoughts {
+		t.Fatalf("anthropic medium = %+v, want {Level:medium, IncludeThoughts:true}", got)
+	}
+	if got := runTurn("anthropic-prov", "claude-sonnet-5-5", llm.ReasoningLevelNone); got == nil || got.Level != llm.ReasoningLevelNone || got.IncludeThoughts != nil {
+		t.Fatalf("anthropic none = %+v, want {Level:none, IncludeThoughts:nil}", got)
+	}
+	// OpenAI Chat Completions stays nil at default effort.
+	if got := runTurn("chat-prov", "gpt-6.2-astra", ""); got != nil {
+		t.Fatalf("openai-completion default = %+v, want nil", got)
 	}
 }
 

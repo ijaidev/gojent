@@ -344,3 +344,237 @@ func reasoningTextOf(message llm.Message) string {
 	}
 	return out
 }
+
+func TestAgent_ReasoningSummaryEmitsThinkingDelta(t *testing.T) {
+	t.Run("streaming PartStart summary-only replaces prior deltas", func(t *testing.T) {
+		summaryPart := llm.NewReasoningPart("")
+		summaryPart.Summary = []string{"first", "", "second"}
+
+		model := &streamModel{steps: [][]llm.StreamEvent{{
+			llm.MessageStart{ID: "resp-1", Model: "stream-scripted"},
+			llm.PartDelta{Index: 0, Kind: llm.PartTypeReasoning, Text: "fir"},
+			llm.PartDelta{Index: 0, Kind: llm.PartTypeReasoning, Text: "st"},
+			llm.PartStart{Index: 0, Part: summaryPart},
+			llm.PartEnd{Index: 0},
+			llm.PartStart{Index: 1, Part: llm.NewTextPart("answer")},
+			llm.PartEnd{Index: 1},
+			llm.MessageEnd{Status: llm.MessageStatusCompleted, FinishReason: llm.FinishReasonStop},
+		}}}
+		a := mustAgent(t, agent.Config{Name: "summary-stream", Model: model})
+		sink := &eventRecorder{}
+
+		resp, err := a.GenerateWith(context.Background(), "go", agent.RunOptions{Sink: sink})
+		if err != nil {
+			t.Fatalf("GenerateWith: %v", err)
+		}
+		if resp.Text != "answer" {
+			t.Fatalf("Text = %q, want answer", resp.Text)
+		}
+
+		var thinking []agent.ThinkingDelta
+		for _, ev := range sink.Events() {
+			if td, ok := ev.(agent.ThinkingDelta); ok {
+				thinking = append(thinking, td)
+			}
+		}
+		if len(thinking) != 3 {
+			t.Fatalf("ThinkingDelta count = %d, want 3: %+v", len(thinking), thinking)
+		}
+		last := thinking[2]
+		if last.Text != "first\nsecond" || !last.Replace || last.Index != 0 {
+			t.Errorf("last ThinkingDelta = %+v, want Text=%q Replace=true Index=0", last, "first\nsecond")
+		}
+	})
+
+	t.Run("streaming PartStart with text and summary preserves both", func(t *testing.T) {
+		bothPart := llm.NewReasoningPart("raw thought")
+		bothPart.Summary = []string{"", "summary note"}
+
+		model := &streamModel{steps: [][]llm.StreamEvent{{
+			llm.MessageStart{ID: "resp-2", Model: "stream-scripted"},
+			llm.PartStart{Index: 0, Part: bothPart},
+			llm.PartEnd{Index: 0},
+			llm.MessageEnd{Status: llm.MessageStatusCompleted, FinishReason: llm.FinishReasonStop},
+		}}}
+		a := mustAgent(t, agent.Config{Name: "both-stream", Model: model})
+		sink := &eventRecorder{}
+
+		if _, err := a.GenerateWith(context.Background(), "go", agent.RunOptions{Sink: sink}); err != nil {
+			t.Fatalf("GenerateWith: %v", err)
+		}
+
+		var thinking []agent.ThinkingDelta
+		for _, ev := range sink.Events() {
+			if td, ok := ev.(agent.ThinkingDelta); ok {
+				thinking = append(thinking, td)
+			}
+		}
+		if len(thinking) != 1 {
+			t.Fatalf("ThinkingDelta count = %d, want 1: %+v", len(thinking), thinking)
+		}
+		if thinking[0].Text != "raw thought\nsummary note" || thinking[0].Replace {
+			t.Errorf("ThinkingDelta = %+v, want Text=%q Replace=false", thinking[0], "raw thought\nsummary note")
+		}
+	})
+
+	t.Run("streaming PartStart empty summary emits nothing", func(t *testing.T) {
+		emptyPart := llm.NewReasoningPart("")
+		emptyPart.Summary = []string{""}
+
+		model := &streamModel{steps: [][]llm.StreamEvent{{
+			llm.MessageStart{ID: "resp-3", Model: "stream-scripted"},
+			llm.PartStart{Index: 0, Part: emptyPart},
+			llm.PartEnd{Index: 0},
+			llm.PartStart{Index: 1, Part: llm.NewTextPart("ok")},
+			llm.PartEnd{Index: 1},
+			llm.MessageEnd{Status: llm.MessageStatusCompleted, FinishReason: llm.FinishReasonStop},
+		}}}
+		a := mustAgent(t, agent.Config{Name: "empty-summary", Model: model})
+		sink := &eventRecorder{}
+
+		if _, err := a.GenerateWith(context.Background(), "go", agent.RunOptions{Sink: sink}); err != nil {
+			t.Fatalf("GenerateWith: %v", err)
+		}
+		for _, ev := range sink.Events() {
+			if td, ok := ev.(agent.ThinkingDelta); ok {
+				t.Fatalf("unexpected ThinkingDelta: %+v", td)
+			}
+		}
+	})
+
+	t.Run("non-streaming Generate emits ThinkingDelta from summary", func(t *testing.T) {
+		summaryPart := llm.NewReasoningPart("")
+		summaryPart.Summary = []string{"step one", "step two"}
+
+		model := &scriptModel{steps: []step{{
+			response: &llm.Response{
+				Message:      llm.AssistantMessageWithParts(summaryPart, llm.NewTextPart("done")),
+				FinishReason: llm.FinishReasonStop,
+			},
+		}}}
+		a := mustAgent(t, agent.Config{Name: "summary-generate", Model: model})
+		sink := &eventRecorder{}
+
+		resp, err := a.GenerateWith(context.Background(), "go", agent.RunOptions{Sink: sink})
+		if err != nil {
+			t.Fatalf("GenerateWith: %v", err)
+		}
+		if resp.Text != "done" {
+			t.Fatalf("Text = %q, want done", resp.Text)
+		}
+
+		var thinking []agent.ThinkingDelta
+		for _, ev := range sink.Events() {
+			if td, ok := ev.(agent.ThinkingDelta); ok {
+				thinking = append(thinking, td)
+			}
+		}
+		if len(thinking) != 1 {
+			t.Fatalf("ThinkingDelta count = %d, want 1: %+v", len(thinking), thinking)
+		}
+		if thinking[0].Text != "step one\nstep two" || !thinking[0].Replace || thinking[0].Index != 0 {
+			t.Errorf("ThinkingDelta = %+v, want Text=%q Replace=true Index=0", thinking[0], "step one\nstep two")
+		}
+	})
+}
+
+func TestAgent_RefusalEmitsTextDeltaAndPreservesRefusalPart(t *testing.T) {
+	t.Run("streaming refusal deltas", func(t *testing.T) {
+		model := &streamModel{steps: [][]llm.StreamEvent{{
+			llm.MessageStart{ID: "resp-refusal", Model: "stream-scripted"},
+			llm.PartStart{Index: 0, Part: llm.NewRefusalPart("")},
+			llm.PartDelta{Index: 0, Kind: llm.PartTypeRefusal, Text: "Cannot "},
+			llm.PartDelta{Index: 0, Kind: llm.PartTypeRefusal, Text: "comply"},
+			llm.PartDelta{Index: 0, Kind: llm.PartTypeRefusal, Text: "Cannot comply.", Replace: true},
+			llm.PartEnd{Index: 0},
+			llm.MessageEnd{
+				Status:       llm.MessageStatusCompleted,
+				FinishReason: llm.FinishReasonContentFilter,
+			},
+		}}}
+		a := mustAgent(t, agent.Config{Name: "refusal-stream", Model: model})
+		sink := &eventRecorder{}
+		store := &recordingStore{}
+
+		resp, err := a.GenerateWith(context.Background(), "go", agent.RunOptions{
+			Sink:    sink,
+			Store:   store,
+			Session: &session.Session{ID: "refusal-sess"},
+		})
+		if err != nil {
+			t.Fatalf("GenerateWith: %v", err)
+		}
+		if resp.FinishReason != llm.FinishReasonContentFilter {
+			t.Errorf("FinishReason = %q, want %q", resp.FinishReason, llm.FinishReasonContentFilter)
+		}
+
+		var deltas []agent.TextDelta
+		var msgEnd *agent.MessageEnd
+		for _, ev := range sink.Events() {
+			switch typed := ev.(type) {
+			case agent.TextDelta:
+				deltas = append(deltas, typed)
+			case agent.MessageEnd:
+				copyEv := typed
+				msgEnd = &copyEv
+			}
+		}
+		if len(deltas) != 3 {
+			t.Fatalf("TextDelta count = %d, want 3: %+v", len(deltas), deltas)
+		}
+		if deltas[0].Text != "Cannot " || deltas[0].Replace || deltas[1].Text != "comply" || deltas[1].Replace {
+			t.Errorf("unexpected incremental refusal deltas: %+v", deltas[:2])
+		}
+		if deltas[2].Text != "Cannot comply." || !deltas[2].Replace {
+			t.Errorf("unexpected replace refusal delta: %+v", deltas[2])
+		}
+		if msgEnd == nil || msgEnd.Message == nil {
+			t.Fatal("missing MessageEnd")
+		}
+		refusal, ok := msgEnd.Message.Content[0].(*llm.RefusalPart)
+		if !ok || refusal.Text != "Cannot comply." {
+			t.Errorf("MessageEnd content[0] = %#v, want *llm.RefusalPart(%q)", msgEnd.Message.Content[0], "Cannot comply.")
+		}
+		stored := store.Messages()
+		if len(stored) != 2 {
+			t.Fatalf("stored messages = %d, want 2", len(stored))
+		}
+		if _, ok := stored[1].Content[0].(*llm.RefusalPart); !ok {
+			t.Errorf("stored assistant content[0] = %T, want *llm.RefusalPart", stored[1].Content[0])
+		}
+	})
+
+	t.Run("non-streaming refusal part", func(t *testing.T) {
+		model := &scriptModel{steps: []step{{
+			response: &llm.Response{
+				Message:      llm.AssistantMessageWithParts(llm.NewRefusalPart("Refused.")),
+				FinishReason: llm.FinishReasonContentFilter,
+			},
+		}}}
+		a := mustAgent(t, agent.Config{Name: "refusal-generate", Model: model})
+		sink := &eventRecorder{}
+
+		resp, err := a.GenerateWith(context.Background(), "go", agent.RunOptions{Sink: sink})
+		if err != nil {
+			t.Fatalf("GenerateWith: %v", err)
+		}
+		if resp.FinishReason != llm.FinishReasonContentFilter {
+			t.Errorf("FinishReason = %q, want %q", resp.FinishReason, llm.FinishReasonContentFilter)
+		}
+
+		var deltas []agent.TextDelta
+		for _, ev := range sink.Events() {
+			if td, ok := ev.(agent.TextDelta); ok {
+				deltas = append(deltas, td)
+			}
+		}
+		if len(deltas) != 1 || deltas[0].Text != "Refused." || deltas[0].Replace {
+			t.Errorf("TextDeltas = %+v, want single non-replace %q", deltas, "Refused.")
+		}
+		assistant := resp.Messages[len(resp.Messages)-1]
+		refusal, ok := assistant.Content[0].(*llm.RefusalPart)
+		if !ok || refusal.Text != "Refused." {
+			t.Errorf("assistant content[0] = %#v, want *llm.RefusalPart(%q)", assistant.Content[0], "Refused.")
+		}
+	})
+}

@@ -55,6 +55,15 @@ under a new `## [x.y.z] - YYYY-MM-DD` heading.
     `Manager.Define`, and `subagent_define`) enforcing tool allowlists, profile
     caps, worktree/nesting permissions, budget ceilings, and ceiling policies.
 
+### Fixed
+
+- `core/agent` now streams `ThinkingDelta` from summary-only `*llm.ReasoningPart`
+  entries (matching non-streaming response assembly), streams live model
+  refusals (`*llm.RefusalPart` / `PartTypeRefusal`) through `agent.TextDelta`
+  while preserving canonical refusal parts and `FinishReasonContentFilter`, and
+  guards model retries so a stream never retries after emitting visible content
+  deltas.
+
 ### Changed
 
 - **Breaking (pre-1.0):** `Agent.AsTool` and `Agent.AsToolWith` now return a

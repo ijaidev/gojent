@@ -110,7 +110,7 @@ func convertMessages(messages []llm.Message) ([]anthropic.MessageParam, []anthro
 			out = appendContent(out, anthropic.MessageParamRoleUser, content)
 
 		case llm.RoleAssistant:
-			content, err := convertAssistantContent(message.Content)
+			content, err := convertAssistantContent(message.Content, message.Status)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -172,7 +172,7 @@ func convertUserContent(parts []llm.Part) ([]anthropic.ContentBlockParamUnion, e
 }
 
 // convertAssistantContent translates one assistant turn.
-func convertAssistantContent(parts []llm.Part) ([]anthropic.ContentBlockParamUnion, error) {
+func convertAssistantContent(parts []llm.Part, status llm.MessageStatus) ([]anthropic.ContentBlockParamUnion, error) {
 	out := make([]anthropic.ContentBlockParamUnion, 0, len(parts))
 	for index, part := range parts {
 		switch p := part.(type) {
@@ -184,11 +184,13 @@ func convertAssistantContent(parts []llm.Part) ([]anthropic.ContentBlockParamUni
 				OfText: &anthropic.TextBlockParam{Text: p.Text},
 			})
 		case *llm.ReasoningPart:
-			block, err := convertReasoningBlock(p)
+			block, ok, err := convertReasoningBlock(p, status)
 			if err != nil {
 				return nil, fmt.Errorf("anthropic: assistant content[%d]: %w", index, err)
 			}
-			out = append(out, block)
+			if ok {
+				out = append(out, block)
+			}
 		case *llm.ToolCallPart:
 			blocks, err := convertToolCallBlocks(p)
 			if err != nil {
@@ -213,20 +215,26 @@ func convertAssistantContent(parts []llm.Part) ([]anthropic.ContentBlockParamUni
 
 // convertReasoningBlock rebuilds a thinking or redacted_thinking block. The
 // signature must survive byte for byte and in its original position.
-func convertReasoningBlock(part *llm.ReasoningPart) (anthropic.ContentBlockParamUnion, error) {
+// Unsigned thinking blocks from an incomplete (truncated) assistant message are
+// omitted on replay because Anthropic rejects thinking blocks without a
+// signature.
+func convertReasoningBlock(part *llm.ReasoningPart, status llm.MessageStatus) (anthropic.ContentBlockParamUnion, bool, error) {
 	state, err := stateOf(part)
 	if err != nil {
-		return anthropic.ContentBlockParamUnion{}, err
+		return anthropic.ContentBlockParamUnion{}, false, err
 	}
 	if state.RedactedData != "" {
 		return anthropic.ContentBlockParamUnion{
 			OfRedactedThinking: &anthropic.RedactedThinkingBlockParam{
 				Data: state.RedactedData,
 			},
-		}, nil
+		}, true, nil
 	}
 	if state.Signature == "" {
-		return anthropic.ContentBlockParamUnion{}, fmt.Errorf(
+		if status == llm.MessageStatusIncomplete {
+			return anthropic.ContentBlockParamUnion{}, false, nil
+		}
+		return anthropic.ContentBlockParamUnion{}, false, fmt.Errorf(
 			"%w: reasoning part has no Anthropic thinking signature", llm.ErrUnsupportedPart)
 	}
 	return anthropic.ContentBlockParamUnion{
@@ -234,7 +242,7 @@ func convertReasoningBlock(part *llm.ReasoningPart) (anthropic.ContentBlockParam
 			Thinking:  part.Text,
 			Signature: state.Signature,
 		},
-	}, nil
+	}, true, nil
 }
 
 // convertToolCallBlocks rebuilds a tool_use or server_tool_use block. A hosted

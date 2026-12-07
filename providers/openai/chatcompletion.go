@@ -294,9 +294,6 @@ func chatReasoningEffort(reasoning *llm.ReasoningConfig) (shared.ReasoningEffort
 	if reasoning.BudgetTokens != nil {
 		return "", fmt.Errorf("%w: Chat Completions reasoning budget", llm.ErrUnsupported)
 	}
-	if reasoning.IncludeThoughts != nil && *reasoning.IncludeThoughts {
-		return "", fmt.Errorf("%w: Chat Completions cannot include reasoning thoughts", llm.ErrUnsupported)
-	}
 	switch reasoning.Level {
 	case "":
 		return "", nil

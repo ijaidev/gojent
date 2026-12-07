@@ -1,11 +1,13 @@
 package openai
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 
 	"github.com/ijaidev/gojent/core/llm"
 	sdk "github.com/openai/openai-go"
+	"github.com/openai/openai-go/packages/respjson"
 )
 
 // canonicalResponse converts one non-streaming Chat Completions response into
@@ -57,7 +59,10 @@ func canonicalChatParts(message *sdk.ChatCompletionMessage) ([]llm.Part, error) 
 		return nil, fmt.Errorf("%w: nil message", llm.ErrInvalidMessage)
 	}
 
-	parts := make([]llm.Part, 0, 1+len(message.ToolCalls))
+	parts := make([]llm.Part, 0, 2+len(message.ToolCalls))
+	if reasoning := extractChatReasoning(message.JSON.ExtraFields); reasoning != "" {
+		parts = append(parts, llm.NewReasoningPart(reasoning))
+	}
 	if message.Content != "" {
 		parts = append(parts, llm.NewTextPart(message.Content))
 	}
@@ -108,4 +113,62 @@ func chatUsage(usage sdk.CompletionUsage) llm.Usage {
 		ReasoningTokens:  int(usage.CompletionTokensDetails.ReasoningTokens),
 		CachedTokens:     int(usage.PromptTokensDetails.CachedTokens),
 	}
+}
+
+// extractChatReasoning extracts non-standard reasoning text from OpenAI-compatible
+// ExtraFields using precedence: reasoning_content > reasoning > reasoning_details.
+func extractChatReasoning(extra map[string]respjson.Field) string {
+	for _, key := range []string{"reasoning_content", "reasoning"} {
+		if field, ok := extra[key]; ok {
+			raw := field.Raw()
+			if raw == "" || raw == respjson.Null {
+				continue
+			}
+			var text string
+			if err := json.Unmarshal([]byte(raw), &text); err == nil && text != "" {
+				return text
+			}
+		}
+	}
+	if field, ok := extra["reasoning_details"]; ok {
+		raw := field.Raw()
+		if raw != "" && raw != respjson.Null {
+			if text := extractReasoningDetails(raw); text != "" {
+				return text
+			}
+		}
+	}
+	return ""
+}
+
+func extractReasoningDetails(raw string) string {
+	var single string
+	if err := json.Unmarshal([]byte(raw), &single); err == nil {
+		return single
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &items); err != nil {
+		return ""
+	}
+	var out strings.Builder
+	for _, item := range items {
+		var text string
+		if err := json.Unmarshal(item, &text); err == nil {
+			out.WriteString(text)
+			continue
+		}
+		var detail struct {
+			Text    string `json:"text"`
+			Summary string `json:"summary"`
+		}
+		if err := json.Unmarshal(item, &detail); err != nil {
+			continue
+		}
+		if detail.Text != "" {
+			out.WriteString(detail.Text)
+		} else if detail.Summary != "" {
+			out.WriteString(detail.Summary)
+		}
+	}
+	return out.String()
 }

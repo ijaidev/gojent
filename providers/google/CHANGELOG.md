@@ -12,6 +12,11 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 Changes land here until a release. When cutting a version, move the entries
 under a new `## [x.y.z] - YYYY-MM-DD` heading.
 
+### Fixed
+
+- Distinguish incremental text and reasoning chunks from cumulative snapshots in
+  `Stream`, preventing legitimate repeated or prefix chunks from being dropped.
+
 ## [0.1.1] - 2026-12-02
 
 ### Fixed

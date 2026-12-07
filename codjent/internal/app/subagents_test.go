@@ -1692,3 +1692,154 @@ func TestStartMessageWithRejectsCallerSubagentsWhileDefaultHostDraining(t *testi
 		t.Fatalf("customHost subagent count = %d, want 1", got)
 	}
 }
+
+func TestSubagentReasoningConfigAndIncludeThoughts(t *testing.T) {
+	runCase := func(t *testing.T, wireProvider, modelID string, levels []string, threadLevel llm.ReasoningLevel) *llm.ReasoningConfig {
+		t.Helper()
+		var (
+			mu       sync.Mutex
+			childReq *llm.Request
+		)
+		model := &subagentWireModel{
+			wireProvider: wireProvider,
+			modelID:      modelID,
+			handle: func(_ context.Context, req *llm.Request) (llm.Message, llm.FinishReason, error) {
+				prompt := lastNonEmptyUserText(req)
+				if strings.Contains(prompt, "child-task") {
+					mu.Lock()
+					childReq = req.Clone()
+					mu.Unlock()
+					return llm.AssistantMessage("child done"), llm.FinishReasonStop, nil
+				}
+				if len(allCallbackToolResults(req)) == 0 {
+					input, _ := json.Marshal(map[string]string{
+						"profile": "explorer",
+						"prompt":  "child-task",
+					})
+					return llm.AssistantMessageWithParts(llm.NewToolCallPart(llm.ToolCall{
+						CallID: "spawn_1",
+						Name:   "subagent_spawn",
+						Input:  input,
+					})), llm.FinishReasonTool, nil
+				}
+				return llm.AssistantMessage("parent done"), llm.FinishReasonStop, nil
+			},
+		}
+		source := &callbackModelSource{
+			info: provider.Info{
+				ID:           "prov",
+				Name:         "Provider",
+				DefaultModel: modelID,
+				Models:       []provider.ModelInfo{{ID: modelID, Name: modelID, ReasoningLevels: levels}},
+			},
+			model: model,
+		}
+		svc, err := New(Config{
+			Store:             newFakeStore(),
+			Models:            source,
+			Workspace:         t.TempDir(),
+			DefaultProvider:   "prov",
+			DefaultModel:      modelID,
+			DefaultAccessMode: AccessFull,
+			MaxSteps:          10,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() { _ = svc.Close(context.Background()) })
+
+		ctx := context.Background()
+		parent, err := svc.CreateThread(ctx, CreateThreadInput{ReasoningLevel: threadLevel})
+		if err != nil {
+			t.Fatalf("CreateThread: %v", err)
+		}
+		run, err := svc.StartMessage(ctx, parent.ID, "delegate")
+		if err != nil {
+			t.Fatalf("StartMessage: %v", err)
+		}
+		reader := subscribe(t, svc, run.ID)
+		defer reader.cancel()
+		events := reader.drain(t)
+		assertEvent(t, events, EventRunCompleted)
+
+		mu.Lock()
+		defer mu.Unlock()
+		if childReq == nil {
+			t.Fatal("child subagent never received a model request")
+		}
+		return childReq.Reasoning
+	}
+
+	// Google reasoning preset model at default effort gets IncludeThoughts: true.
+	if got := runCase(t, "google", "gemini-3.8-flash", nil, ""); got == nil || got.Level != "" || got.IncludeThoughts == nil || !*got.IncludeThoughts {
+		t.Fatalf("google default child reasoning = %+v, want {Level:\"\", IncludeThoughts:true}", got)
+	}
+	// Explicit medium level propagates to child with IncludeThoughts: true.
+	if got := runCase(t, "google", "gemini-3.8-flash", []string{"low", "medium", "high"}, llm.ReasoningLevelMedium); got == nil || got.Level != llm.ReasoningLevelMedium || got.IncludeThoughts == nil || !*got.IncludeThoughts {
+		t.Fatalf("google medium child reasoning = %+v, want {Level:medium, IncludeThoughts:true}", got)
+	}
+	// Anthropic at default effort leaves child Reasoning nil.
+	if got := runCase(t, "anthropic", "claude-sonnet-5-5", []string{"low", "medium", "high"}, ""); got != nil {
+		t.Fatalf("anthropic default child reasoning = %+v, want nil", got)
+	}
+}
+
+type subagentWireModel struct {
+	wireProvider string
+	modelID      string
+	handle       func(ctx context.Context, req *llm.Request) (llm.Message, llm.FinishReason, error)
+}
+
+func (m *subagentWireModel) ModelID() string { return m.modelID }
+func (m *subagentWireModel) Info() llm.Info {
+	return llm.Info{
+		Provider: m.wireProvider,
+		Model:    m.modelID,
+		Features: llm.Features{
+			Streaming:         true,
+			Tools:             true,
+			ParallelToolCalls: true,
+			Reasoning:         true,
+		},
+	}
+}
+
+func (m *subagentWireModel) Generate(ctx context.Context, req *llm.Request) (*llm.Response, error) {
+	msg, reason, err := m.handle(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return &llm.Response{
+		Message:      msg,
+		FinishReason: reason,
+		Usage:        llm.Usage{PromptTokens: 5, CompletionTokens: 3, TotalTokens: 8},
+	}, nil
+}
+
+func (m *subagentWireModel) Stream(ctx context.Context, req *llm.Request) (llm.Stream, error) {
+	msg, reason, err := m.handle(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	events := []llm.StreamEvent{llm.MessageStart{ID: "msg_sub_wire", Model: m.modelID}}
+	for i, part := range msg.Content {
+		events = append(events, llm.PartStart{Index: i, Part: part})
+	}
+	events = append(events, llm.MessageEnd{
+		FinishReason: reason,
+		Usage:        llm.Usage{PromptTokens: 5, CompletionTokens: 3, TotalTokens: 8},
+	})
+	return llm.NewSliceStream(ctx, events), nil
+}
+
+func TestSessionSubagentsSetContextWindowClearsStaleValue(t *testing.T) {
+	host := &SessionSubagents{}
+	host.setContextWindow("child-1", 128000)
+	if got := host.ContextWindow("child-1"); got != 128000 {
+		t.Fatalf("ContextWindow = %d, want 128000", got)
+	}
+	host.setContextWindow("child-1", 0)
+	if got := host.ContextWindow("child-1"); got != 0 {
+		t.Fatalf("ContextWindow after unknown update = %d, want 0", got)
+	}
+}

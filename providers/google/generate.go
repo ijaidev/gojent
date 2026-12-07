@@ -141,13 +141,14 @@ type incomingPart struct {
 
 // streamPart is the accumulator for one canonical part across chunks.
 type streamPart struct {
-	kind      llm.PartType
-	text      string
-	call      llm.ToolCall
-	rawCallID string
-	file      *llm.FilePart
-	signature []byte
-	started   bool
+	kind                  llm.PartType
+	text                  string
+	pendingCumulativeBase string
+	call                  llm.ToolCall
+	rawCallID             string
+	file                  *llm.FilePart
+	signature             []byte
+	started               bool
 }
 
 // streamState maps Gemini's per-chunk parts onto canonical part indices.
@@ -161,8 +162,10 @@ type streamState struct {
 	events chan<- llm.StreamEvent
 	model  string
 
-	parts []streamPart
-	slots []int
+	parts       []streamPart
+	slots       []int
+	cumulative  bool
+	incremental bool
 
 	finishReason llm.FinishReason
 	rawFinish    string
@@ -223,6 +226,7 @@ func (s *streamState) applyChunk(resp *genai.GenerateContentResponse) error {
 	var slots []int
 	if len(ordinary) > 0 {
 		slots = s.assignSlots(ordinary)
+		s.classifyChunkMode(ordinary, slots)
 		for index := range ordinary {
 			if err := s.apply(ordinary[index], slots[index]); err != nil {
 				return err
@@ -507,6 +511,55 @@ func (s *streamState) apply(incoming incomingPart, slot int) error {
 	}
 }
 
+// classifyChunkMode inspects a whole chunk before applying individual parts so
+// an unchanged leading part in a multi-part cumulative snapshot (for example
+// [thought="plan", text="Hel"] followed by [thought="plan", text="Hello"]) does
+// not misclassify the stream as incremental before the extending part is seen.
+func (s *streamState) classifyChunkMode(ordinary []incomingPart, slots []int) {
+	if s.incremental || s.cumulative {
+		return
+	}
+	var (
+		unchangedStarted       int
+		hasCumulativeExtension bool
+		hasNonSnapshot         bool
+	)
+	for index := range ordinary {
+		inc := &ordinary[index]
+		slot := slots[index]
+		if slot < 0 || slot >= len(s.parts) {
+			continue
+		}
+		part := &s.parts[slot]
+		if !part.started {
+			continue
+		}
+		switch inc.kind {
+		case llm.PartTypeText, llm.PartTypeReasoning:
+			switch {
+			case inc.text == part.text:
+				if inc.text != "" {
+					unchangedStarted++
+				}
+			case len(inc.text) > len(part.text) && strings.HasPrefix(inc.text, part.text):
+				if len(part.text) >= 2 && strings.TrimSpace(part.text) != "" {
+					hasCumulativeExtension = true
+				}
+			default:
+				hasNonSnapshot = true
+			}
+		case llm.PartTypeToolCall, llm.PartTypeFile:
+			unchangedStarted++
+		}
+	}
+	if hasNonSnapshot {
+		return
+	}
+	if hasCumulativeExtension || (len(ordinary) > 1 && unchangedStarted > 0) {
+		s.cumulative = true
+	}
+}
+
 func (s *streamState) applyText(part *streamPart, slot int, incoming incomingPart) error {
 	if !part.started {
 		part.started = true
@@ -525,14 +578,55 @@ func (s *streamState) applyText(part *streamPart, slot int, incoming incomingPar
 		Provider: providerDataFor(partProviderState{ThoughtSignature: incoming.signature}),
 	}
 	switch {
-	case incoming.text == part.text:
-	case strings.HasPrefix(incoming.text, part.text):
+	case !s.incremental && part.pendingCumulativeBase != "" &&
+		len(incoming.text) > len(part.pendingCumulativeBase) &&
+		strings.HasPrefix(incoming.text, part.pendingCumulativeBase):
+		// Three consecutive strictly-extending prefixes (e.g. "H", "He", "Hel")
+		// disambiguate a one-character cumulative start without delaying live
+		// emission of the second chunk.
+		s.cumulative = true
+		part.pendingCumulativeBase = ""
 		event.Replace = true
 		event.Text = incoming.text
 		part.text = incoming.text
+	case (s.cumulative || (!s.incremental && len(part.text) >= 2 && strings.TrimSpace(part.text) != "")) &&
+		len(incoming.text) > len(part.text) && strings.HasPrefix(incoming.text, part.text):
+		s.cumulative = true
+		part.pendingCumulativeBase = ""
+		event.Replace = true
+		event.Text = incoming.text
+		part.text = incoming.text
+	case incoming.text == part.text:
+		part.pendingCumulativeBase = ""
+		if s.cumulative || incoming.text == "" || len(incoming.signature) > 0 {
+			// Duplicate cumulative snapshot, empty delta, or signature-carrying repeat.
+		} else {
+			s.incremental = true
+			event.Text = incoming.text
+			part.text += incoming.text
+		}
 	case strings.HasPrefix(part.text, incoming.text):
-		// An older snapshot arrived out of order; keep the longer text.
+		part.pendingCumulativeBase = ""
+		if s.cumulative {
+			// An older snapshot arrived out of order; keep the longer text.
+		} else {
+			s.incremental = true
+			event.Text = incoming.text
+			part.text += incoming.text
+		}
 	default:
+		if !s.incremental && !s.cumulative && part.pendingCumulativeBase == "" &&
+			len(part.text) == 1 && strings.TrimSpace(part.text) != "" &&
+			len(incoming.text) > len(part.text) && strings.HasPrefix(incoming.text, part.text) {
+			// Ambiguous one-character prefix extension (could be incremental
+			// "a"+"and" or cumulative "H"->"He"->"Hel"). Stream live as
+			// incremental, but remember the candidate base so a third extending
+			// snapshot can reconcile via Replace.
+			part.pendingCumulativeBase = incoming.text
+		} else {
+			part.pendingCumulativeBase = ""
+			s.incremental = true
+		}
 		event.Text = incoming.text
 		part.text += incoming.text
 	}

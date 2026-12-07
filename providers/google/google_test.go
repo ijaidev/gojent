@@ -944,33 +944,54 @@ func TestStream_TwoToolCalls(t *testing.T) {
 func TestStream_ThoughtSignature(t *testing.T) {
 	signature := base64.StdEncoding.EncodeToString([]byte("sig"))
 	tests := []struct {
-		name    string
-		chunk   map[string]any
-		version string
+		name          string
+		prefix        []map[string]any
+		chunk         map[string]any
+		wantReasoning string
 	}{
 		{
-			name:  "signature on cumulative text",
-			chunk: streamCandidate([]map[string]any{{"text": "answer", "thoughtSignature": signature}}, "STOP", nil),
+			name: "signature on cumulative text",
+			prefix: []map[string]any{
+				streamCandidate([]map[string]any{{"text": "think", "thought": true}}, "", nil),
+				streamCandidate([]map[string]any{{"text": "answer"}}, "", nil),
+			},
+			chunk:         streamCandidate([]map[string]any{{"text": "answer", "thoughtSignature": signature}}, "STOP", nil),
+			wantReasoning: "think",
 		},
 		{
-			name:  "signature-only part",
-			chunk: streamCandidate([]map[string]any{{"thoughtSignature": signature}}, "STOP", nil),
+			name: "signature-only part",
+			prefix: []map[string]any{
+				streamCandidate([]map[string]any{{"text": "think", "thought": true}}, "", nil),
+				streamCandidate([]map[string]any{{"text": "answer"}}, "", nil),
+			},
+			chunk:         streamCandidate([]map[string]any{{"thoughtSignature": signature}}, "STOP", nil),
+			wantReasoning: "think",
+		},
+		{
+			name: "signed repeat after incremental reasoning",
+			prefix: []map[string]any{
+				streamCandidate([]map[string]any{{"text": "th", "thought": true}}, "", nil),
+				streamCandidate([]map[string]any{{"text": "ink", "thought": true}}, "", nil),
+				streamCandidate([]map[string]any{{"text": "answer"}}, "", nil),
+			},
+			chunk:         streamCandidate([]map[string]any{{"text": "answer", "thoughtSignature": signature}}, "STOP", nil),
+			wantReasoning: "think",
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			m := newModel(t, func(w http.ResponseWriter, _ *http.Request) {
-				writeSSE(t, w,
-					streamCandidate([]map[string]any{{"text": "think", "thought": true}}, "", nil),
-					streamCandidate([]map[string]any{{"text": "answer"}}, "", nil),
-					tc.chunk,
-				)
+				chunks := append(append([]map[string]any(nil), tc.prefix...), tc.chunk)
+				writeSSE(t, w, chunks...)
 			})
 			stream, err := m.Stream(context.Background(), &llm.Request{Messages: []llm.Message{llm.UserMessage("hi")}})
 			if err != nil {
 				t.Fatalf("Stream: %v", err)
 			}
 			assembled := assembleEvents(t, collectStream(t, stream))
+			if got := reasoningText(assembled.Message); got != tc.wantReasoning {
+				t.Errorf("reasoning = %q, want %q", got, tc.wantReasoning)
+			}
 			if got := assembled.Message.Text(); got != "answer" {
 				t.Errorf("text = %q", got)
 			}
@@ -1220,6 +1241,34 @@ func TestReasoningConfiguration(t *testing.T) {
 		}
 		if thinking["thinkingLevel"] != "LOW" {
 			t.Errorf("thinkingLevel = %v", thinking["thinkingLevel"])
+		}
+	})
+
+	t.Run("include thoughts only", func(t *testing.T) {
+		var captured map[string]any
+		m := newModel(t, func(w http.ResponseWriter, r *http.Request) {
+			captured = readBody(t, r)
+			writeJSON(t, w, map[string]any{"candidates": []map[string]any{{
+				"content": map[string]any{"role": "model", "parts": []map[string]any{{"text": "ok"}}},
+			}}})
+		})
+		include := true
+		_, err := m.Generate(context.Background(), &llm.Request{
+			Messages:  []llm.Message{llm.UserMessage("go")},
+			Reasoning: &llm.ReasoningConfig{IncludeThoughts: &include},
+		})
+		if err != nil {
+			t.Fatalf("Generate: %v", err)
+		}
+		thinking := captured["generationConfig"].(map[string]any)["thinkingConfig"].(map[string]any)
+		if thinking["includeThoughts"] != true {
+			t.Errorf("includeThoughts = %v, want true", thinking["includeThoughts"])
+		}
+		if thinking["thinkingLevel"] != nil {
+			t.Errorf("thinkingLevel = %v, want unset", thinking["thinkingLevel"])
+		}
+		if thinking["thinkingBudget"] != nil {
+			t.Errorf("thinkingBudget = %v, want unset", thinking["thinkingBudget"])
 		}
 	})
 }
@@ -1520,4 +1569,201 @@ func TestStream_ContextCancellation(t *testing.T) {
 		break
 	}
 	_ = stream.Close()
+}
+
+func TestStream_IncrementalAndCumulativePrefixHandling(t *testing.T) {
+	tests := []struct {
+		name       string
+		thought    bool
+		chunks     []string
+		want       string
+		cumulative bool
+	}{
+		{
+			name:   "repeated identical text chunks",
+			chunks: []string{"a", "a"},
+			want:   "aa",
+		},
+		{
+			name:   "shorter prefix indentation text chunks",
+			chunks: []string{"  ", " "},
+			want:   "   ",
+		},
+		{
+			name:   "shorter prefix token text chunks",
+			chunks: []string{"hello ", "h"},
+			want:   "hello h",
+		},
+		{
+			name:    "repeated identical reasoning chunks",
+			thought: true,
+			chunks:  []string{"a", "a"},
+			want:    "aa",
+		},
+		{
+			name:    "shorter prefix indentation reasoning chunks",
+			thought: true,
+			chunks:  []string{"  ", " "},
+			want:    "   ",
+		},
+		{
+			name:    "shorter prefix token reasoning chunks",
+			thought: true,
+			chunks:  []string{"hello ", "h"},
+			want:    "hello h",
+		},
+		{
+			name:   "single char prefix extending incremental chunks",
+			chunks: []string{"a", "and"},
+			want:   "aand",
+		},
+		{
+			name:   "markdown heading prefix extending incremental chunks",
+			chunks: []string{"#", "##"},
+			want:   "###",
+		},
+		{
+			name:   "whitespace prefix extending incremental chunks",
+			chunks: []string{" ", "  "},
+			want:   "   ",
+		},
+		{
+			name:       "genuine cumulative snapshots with duplicate and out-of-order",
+			chunks:     []string{"Hel", "Hello", "Hello!", "Hello!", "Hello"},
+			want:       "Hello!",
+			cumulative: true,
+		},
+		{
+			name:       "cumulative snapshots starting with one character reconcile on third chunk",
+			chunks:     []string{"H", "He", "Hel"},
+			want:       "Hel",
+			cumulative: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newModel(t, func(w http.ResponseWriter, _ *http.Request) {
+				sseChunks := make([]map[string]any, 0, len(tc.chunks))
+				for i, text := range tc.chunks {
+					part := map[string]any{"text": text}
+					if tc.thought {
+						part["thought"] = true
+					}
+					finish := ""
+					if i == len(tc.chunks)-1 {
+						finish = "STOP"
+					}
+					sseChunks = append(sseChunks, streamCandidate([]map[string]any{part}, finish, nil))
+				}
+				writeSSE(t, w, sseChunks...)
+			})
+
+			stream, err := m.Stream(context.Background(), &llm.Request{Messages: []llm.Message{llm.UserMessage("hi")}})
+			if err != nil {
+				t.Fatalf("Stream: %v", err)
+			}
+			events := collectStream(t, stream)
+			var replaces int
+			for _, event := range events {
+				if delta, ok := event.(llm.PartDelta); ok && delta.Replace {
+					replaces++
+				}
+			}
+			if !tc.cumulative && replaces != 0 {
+				t.Errorf("Replace deltas = %d, want 0", replaces)
+			}
+			if tc.cumulative && replaces == 0 {
+				t.Errorf("Replace deltas = 0, want >0 for cumulative snapshots")
+			}
+
+			assembled := assembleEvents(t, events)
+			var got string
+			if tc.thought {
+				got = reasoningText(assembled.Message)
+			} else {
+				got = assembled.Message.Text()
+			}
+			if got != tc.want {
+				t.Errorf("got = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("incremental reasoning stream prevents prefix-extending text from flipping to cumulative", func(t *testing.T) {
+		m := newModel(t, func(w http.ResponseWriter, _ *http.Request) {
+			writeSSE(t, w,
+				streamCandidate([]map[string]any{{"text": "th", "thought": true}}, "", nil),
+				streamCandidate([]map[string]any{{"text": "ink", "thought": true}}, "", nil),
+				streamCandidate([]map[string]any{{"text": "Hel"}}, "", nil),
+				streamCandidate([]map[string]any{{"text": "Hello"}}, "STOP", nil),
+			)
+		})
+		stream, err := m.Stream(context.Background(), &llm.Request{Messages: []llm.Message{llm.UserMessage("hi")}})
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		assembled := assembleEvents(t, collectStream(t, stream))
+		if got := reasoningText(assembled.Message); got != "think" {
+			t.Errorf("reasoning = %q, want think", got)
+		}
+		if got := assembled.Message.Text(); got != "HelHello" {
+			t.Errorf("text = %q, want HelHello", got)
+		}
+	})
+
+	t.Run("multi-part cumulative snapshot with unchanged thought preserves both parts", func(t *testing.T) {
+		m := newModel(t, func(w http.ResponseWriter, _ *http.Request) {
+			writeSSE(t, w,
+				streamCandidate([]map[string]any{
+					{"text": "plan", "thought": true},
+					{"text": "Hel"},
+				}, "", nil),
+				streamCandidate([]map[string]any{
+					{"text": "plan", "thought": true},
+					{"text": "Hello"},
+				}, "STOP", nil),
+			)
+		})
+		stream, err := m.Stream(context.Background(), &llm.Request{Messages: []llm.Message{llm.UserMessage("hi")}})
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		assembled := assembleEvents(t, collectStream(t, stream))
+		if got := reasoningText(assembled.Message); got != "plan" {
+			t.Errorf("reasoning = %q, want plan", got)
+		}
+		if got := assembled.Message.Text(); got != "Hello" {
+			t.Errorf("text = %q, want Hello", got)
+		}
+	})
+
+	t.Run("multi-part cumulative snapshot adding new text part does not duplicate unchanged thought", func(t *testing.T) {
+		m := newModel(t, func(w http.ResponseWriter, _ *http.Request) {
+			writeSSE(t, w,
+				streamCandidate([]map[string]any{
+					{"text": "plan", "thought": true},
+				}, "", nil),
+				streamCandidate([]map[string]any{
+					{"text": "plan", "thought": true},
+					{"text": "a"},
+				}, "", nil),
+				streamCandidate([]map[string]any{
+					{"text": "plan", "thought": true},
+					{"text": "ab"},
+				}, "STOP", nil),
+			)
+		})
+		stream, err := m.Stream(context.Background(), &llm.Request{Messages: []llm.Message{llm.UserMessage("hi")}})
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		assembled := assembleEvents(t, collectStream(t, stream))
+		if got := reasoningText(assembled.Message); got != "plan" {
+			t.Errorf("reasoning = %q, want plan", got)
+		}
+		if got := assembled.Message.Text(); got != "ab" {
+			t.Errorf("text = %q, want ab", got)
+		}
+	})
 }

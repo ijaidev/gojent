@@ -34,14 +34,16 @@ type chatCompletionStream struct {
 	closed  bool
 	done    bool
 
-	started      bool
-	nextPart     int
-	textIndex    int
-	textEnded    bool
-	refusalIndex int
-	refusalEnded bool
-	tools        map[int64]*chatStreamTool
-	toolOrder    []*chatStreamTool
+	started        bool
+	nextPart       int
+	reasoningIndex int
+	reasoningEnded bool
+	textIndex      int
+	textEnded      bool
+	refusalIndex   int
+	refusalEnded   bool
+	tools          map[int64]*chatStreamTool
+	toolOrder      []*chatStreamTool
 
 	finishReason    llm.FinishReason
 	rawFinishReason string
@@ -57,12 +59,13 @@ func newChatCompletionStream(
 	model string,
 ) *chatCompletionStream {
 	return &chatCompletionStream{
-		ctx:          ctx,
-		stream:       stream,
-		model:        model,
-		textIndex:    -1,
-		refusalIndex: -1,
-		tools:        make(map[int64]*chatStreamTool),
+		ctx:            ctx,
+		stream:         stream,
+		model:          model,
+		reasoningIndex: -1,
+		textIndex:      -1,
+		refusalIndex:   -1,
+		tools:          make(map[int64]*chatStreamTool),
 	}
 }
 
@@ -140,6 +143,11 @@ func (s *chatCompletionStream) applyChunk(chunk *sdk.ChatCompletionChunk) error 
 			s.rawFinishReason = choice.FinishReason
 			s.finishReason, s.status = mapChatFinishReason(choice.FinishReason)
 		}
+		if reasoning := extractChatReasoning(choice.Delta.JSON.ExtraFields); reasoning != "" {
+			if err := s.appendReasoning(reasoning); err != nil {
+				return err
+			}
+		}
 		if choice.Delta.Content != "" {
 			if err := s.appendText(choice.Delta.Content); err != nil {
 				return err
@@ -156,6 +164,25 @@ func (s *chatCompletionStream) applyChunk(chunk *sdk.ChatCompletionChunk) error 
 			}
 		}
 	}
+	return nil
+}
+
+func (s *chatCompletionStream) appendReasoning(text string) error {
+	if s.reasoningEnded {
+		return fmt.Errorf("%w: reasoning delta after the reasoning part ended", llm.ErrInvalidPart)
+	}
+	if s.reasoningIndex < 0 {
+		s.reasoningIndex = s.reservePart()
+		s.pending = append(s.pending, llm.PartStart{
+			Index: s.reasoningIndex,
+			Part:  llm.NewReasoningPart(""),
+		})
+	}
+	s.pending = append(s.pending, llm.PartDelta{
+		Index: s.reasoningIndex,
+		Kind:  llm.PartTypeReasoning,
+		Text:  text,
+	})
 	return nil
 }
 
@@ -266,6 +293,10 @@ func (s *chatCompletionStream) finish() error {
 	}
 
 	hasPart := false
+	if s.reasoningIndex >= 0 {
+		hasPart = true
+		s.endPart(&s.reasoningEnded, s.reasoningIndex)
+	}
 	if s.textIndex >= 0 {
 		hasPart = true
 		s.endPart(&s.textEnded, s.textIndex)

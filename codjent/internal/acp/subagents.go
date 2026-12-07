@@ -19,7 +19,8 @@ import (
 const acpCancelledStatus = "cancelled" //nolint:misspell // ACP defines the British spelling.
 
 type streamTextReducer struct {
-	parts map[streamTextKey]string
+	parts     map[streamTextKey]string
+	stepOrder map[int][]int
 }
 
 type streamTextKey struct {
@@ -27,7 +28,29 @@ type streamTextKey struct {
 	index int
 }
 
-func (r *streamTextReducer) delta(step, index int, text string, replace bool) string {
+func (r *streamTextReducer) recordIndex(step, index int) {
+	if r.stepOrder == nil {
+		r.stepOrder = make(map[int][]int)
+	}
+	if !slices.Contains(r.stepOrder[step], index) {
+		r.stepOrder[step] = append(r.stepOrder[step], index)
+	}
+}
+
+func (r *streamTextReducer) isLastIndex(step, index int) bool {
+	order := r.stepOrder[step]
+	return len(order) > 0 && order[len(order)-1] == index
+}
+
+func (r *streamTextReducer) stepText(step int) string {
+	var b strings.Builder
+	for _, idx := range r.stepOrder[step] {
+		b.WriteString(r.parts[streamTextKey{step: step, index: idx}])
+	}
+	return b.String()
+}
+
+func (r *streamTextReducer) apply(step, index int, text string, replace bool) (delta string, replaced bool) {
 	if r.parts == nil {
 		r.parts = make(map[streamTextKey]string)
 	}
@@ -35,19 +58,27 @@ func (r *streamTextReducer) delta(step, index int, text string, replace bool) st
 	previous := r.parts[key]
 	if replace {
 		if text == previous {
-			return ""
+			return "", false
 		}
+		r.recordIndex(step, index)
 		r.parts[key] = text
-		if strings.HasPrefix(text, previous) {
-			return text[len(previous):]
+		if strings.HasPrefix(text, previous) && r.isLastIndex(step, index) {
+			return text[len(previous):], false
 		}
-		return text
+		if previous == "" && r.isLastIndex(step, index) {
+			return text, false
+		}
+		return r.stepText(step), true
 	}
 	if text == "" {
-		return ""
+		return "", false
 	}
+	r.recordIndex(step, index)
 	r.parts[key] = previous + text
-	return text
+	if !r.isLastIndex(step, index) {
+		return r.stepText(step), true
+	}
+	return text, false
 }
 
 type subagentBridge struct {
@@ -352,15 +383,23 @@ func (b *subagentBridge) handleAgentEvent(ev subagent.Event) {
 	switch typed := ev.AgentEvent.(type) {
 	case agent.TextDelta:
 		child.mu.Lock()
-		delta := child.text.delta(typed.Step, typed.Index, typed.Text, typed.Replace)
+		delta, replaced := child.text.apply(typed.Step, typed.Index, typed.Text, typed.Replace)
 		turn := child.turn
 		child.mu.Unlock()
 		if delta == "" {
 			return
 		}
+		messageID := fmt.Sprintf("assistant-%s-t%d-%d", child.subagentID, turn, typed.Step)
+		if replaced {
+			b.server.notifySessionUpdate(child.sessionID, map[string]any{
+				"sessionUpdate": "agent_message",
+				"messageId":     messageID,
+				"content":       []map[string]any{},
+			})
+		}
 		b.server.notifySessionUpdate(child.sessionID, map[string]any{
 			"sessionUpdate": "agent_message_chunk",
-			"messageId":     fmt.Sprintf("assistant-%s-t%d-%d", child.subagentID, turn, typed.Step),
+			"messageId":     messageID,
 			"content": map[string]any{
 				"type": "text",
 				"text": delta,
@@ -369,15 +408,23 @@ func (b *subagentBridge) handleAgentEvent(ev subagent.Event) {
 
 	case agent.ThinkingDelta:
 		child.mu.Lock()
-		delta := child.thinking.delta(typed.Step, typed.Index, typed.Text, typed.Replace)
+		delta, replaced := child.thinking.apply(typed.Step, typed.Index, typed.Text, typed.Replace)
 		turn := child.turn
 		child.mu.Unlock()
 		if delta == "" {
 			return
 		}
+		messageID := fmt.Sprintf("thought-%s-t%d-%d", child.subagentID, turn, typed.Step)
+		if replaced {
+			b.server.notifySessionUpdate(child.sessionID, map[string]any{
+				"sessionUpdate": "agent_thought",
+				"messageId":     messageID,
+				"content":       []map[string]any{},
+			})
+		}
 		b.server.notifySessionUpdate(child.sessionID, map[string]any{
 			"sessionUpdate": "agent_thought_chunk",
-			"messageId":     fmt.Sprintf("thought-%s-t%d-%d", child.subagentID, turn, typed.Step),
+			"messageId":     messageID,
 			"content": map[string]any{
 				"type": "text",
 				"text": delta,
@@ -487,8 +534,16 @@ func (b *subagentBridge) handleAgentEvent(ev subagent.Event) {
 		if typed.Usage.TotalTokens == 0 && typed.Usage.PromptTokens == 0 && typed.Usage.CompletionTokens == 0 {
 			return
 		}
+		var resolvedCW int
+		hasSubagentHost := b.rootSess != nil && b.rootSess.subagents != nil
+		if hasSubagentHost {
+			resolvedCW = b.rootSess.subagents.ContextWindow(child.sessionID)
+		}
 		child.mu.Lock()
 		child.lastUsage = typed.Usage
+		if hasSubagentHost {
+			child.contextWindow = resolvedCW
+		}
 		cw := child.contextWindow
 		child.mu.Unlock()
 		used, size := usageCounts(typed.Usage, cw)

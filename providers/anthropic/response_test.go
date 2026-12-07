@@ -140,7 +140,7 @@ func TestCanonicalResponseRecordsHostedResult(t *testing.T) {
 		t.Fatalf("recorded type = %q", probe.Type)
 	}
 
-	blocks, err := convertAssistantContent(response.Message.Content)
+	blocks, err := convertAssistantContent(response.Message.Content, response.Message.Status)
 	if err != nil {
 		t.Fatalf("convertAssistantContent: %v", err)
 	}
@@ -228,11 +228,42 @@ func TestHostedResultRejectsUnknownType(t *testing.T) {
 }
 
 func TestReasoningWithoutSignatureFailsClosed(t *testing.T) {
-	message := decodeMessage(t, messageFixture([]any{
-		map[string]any{"type": "thinking", "thinking": "unsigned", "signature": ""},
-	}, "end_turn"))
-	if _, err := (&Model{modelID: "claude-test"}).canonicalResponse(message); !errors.Is(err, llm.ErrUnsupportedPart) {
-		t.Fatalf("err = %v, want ErrUnsupportedPart", err)
+	for _, stopReason := range []string{"end_turn", "tool_use"} {
+		t.Run(stopReason, func(t *testing.T) {
+			message := decodeMessage(t, messageFixture([]any{
+				map[string]any{"type": "thinking", "thinking": "unsigned", "signature": ""},
+			}, stopReason))
+			if _, err := (&Model{modelID: "claude-test"}).canonicalResponse(message); !errors.Is(err, llm.ErrUnsupportedPart) {
+				t.Fatalf("err = %v, want ErrUnsupportedPart", err)
+			}
+		})
+	}
+}
+
+func TestReasoningWithoutSignatureAllowedOnTruncation(t *testing.T) {
+	for _, stopReason := range []string{"max_tokens", "model_context_window_exceeded"} {
+		t.Run(stopReason, func(t *testing.T) {
+			message := decodeMessage(t, messageFixture([]any{
+				map[string]any{"type": "thinking", "thinking": "partial thought", "signature": ""},
+			}, stopReason))
+			response, err := (&Model{modelID: "claude-test"}).canonicalResponse(message)
+			if err != nil {
+				t.Fatalf("canonicalResponse: %v", err)
+			}
+			if response.FinishReason != llm.FinishReasonLength || response.Status != llm.MessageStatusIncomplete {
+				t.Fatalf("finish = %q status = %q", response.FinishReason, response.Status)
+			}
+			if len(response.Message.Content) != 1 {
+				t.Fatalf("content = %+v", response.Message.Content)
+			}
+			reasoning, ok := response.Message.Content[0].(*llm.ReasoningPart)
+			if !ok {
+				t.Fatalf("part 0 = %T", response.Message.Content[0])
+			}
+			if reasoning.Text != "partial thought" {
+				t.Fatalf("thinking = %q, want %q", reasoning.Text, "partial thought")
+			}
+		})
 	}
 }
 

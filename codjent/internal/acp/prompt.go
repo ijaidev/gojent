@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -293,6 +294,8 @@ type runStreamState struct {
 	thoughtID     string
 	contextWindow int
 	lastUsage     llm.Usage
+	text          streamTextReducer
+	thinking      streamTextReducer
 	permissions   *runPermissions
 	terminals     *runTerminals
 	liveTerminals map[string]*terminalStream
@@ -310,7 +313,11 @@ func (s *Server) streamRun(ctx context.Context, sess *session, runID string, per
 		s.notifyIdle(sess.id, "error", err.Error(), nil)
 		return
 	}
-	defer cancel()
+	defer func() {
+		if cancel != nil {
+			cancel()
+		}
+	}()
 
 	state := runStreamState{
 		server:        s,
@@ -323,8 +330,137 @@ func (s *Server) streamRun(ctx context.Context, sess *session, runID string, per
 		permissions:   permissions,
 		terminals:     terminals,
 	}
+
+	var lastEventID int64
+	processEvent := func(event app.Event) (done, advanced, gapped bool) {
+		if event.ID <= lastEventID {
+			return false, false, false
+		}
+		if event.ID > lastEventID+1 {
+			return false, false, true
+		}
+		lastEventID = event.ID
+		return state.handleEvent(event), true, false
+	}
+
+	failWithGap := func() {
+		// Cancel the underlying app run and wait briefly for it to release
+		// thread ownership before reporting idle and clearing activeRunID.
+		_ = s.service.CancelRun(runID)
+		if cancel != nil {
+			cancel()
+			cancel = nil
+		}
+		if _, waitLive, waitCancel, subErr := s.service.Subscribe(runID, math.MaxInt64); subErr == nil {
+			timer := time.NewTimer(2 * time.Second)
+			defer timer.Stop()
+			defer waitCancel()
+		waitLoop:
+			for {
+				select {
+				case _, open := <-waitLive:
+					if !open {
+						break waitLoop
+					}
+				case <-ctx.Done():
+					break waitLoop
+				case <-timer.C:
+					break waitLoop
+				}
+			}
+		}
+		state.fail("run event stream overflowed: missed events")
+	}
+
+	reconnect := func() (done, ok bool) {
+		emptyClosedRetries := 0
+		for {
+			if ctx.Err() != nil {
+				return true, false
+			}
+			if cancel != nil {
+				cancel()
+				cancel = nil
+			}
+			newBacklog, newLive, newCancel, subErr := s.service.Subscribe(runID, lastEventID)
+			if subErr != nil {
+				if ctx.Err() != nil {
+					return true, false
+				}
+				state.fail("run event stream closed")
+				return false, false
+			}
+			cancel = newCancel
+			live = newLive
+
+			anyNew := false
+			for _, event := range newBacklog {
+				if ctx.Err() != nil {
+					return true, false
+				}
+				terminal, handled, gapped := processEvent(event)
+				if gapped {
+					failWithGap()
+					return false, false
+				}
+				if handled {
+					anyNew = true
+				}
+				if terminal {
+					state.streamTerminalsAfterRun(ctx)
+					return true, true
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return true, false
+			case event, liveOK := <-live:
+				if !liveOK {
+					if anyNew {
+						emptyClosedRetries = 0
+						continue
+					}
+					if emptyClosedRetries == 0 {
+						// One re-probe catches a transient overflow between an
+						// empty backlog snapshot and reading the live channel.
+						emptyClosedRetries++
+						continue
+					}
+					if ctx.Err() != nil {
+						return true, false
+					}
+					state.fail("run event stream closed")
+					return false, false
+				}
+				if ctx.Err() != nil {
+					return true, false
+				}
+				terminal, _, gapped := processEvent(event)
+				if gapped {
+					failWithGap()
+					return false, false
+				}
+				if terminal {
+					state.streamTerminalsAfterRun(ctx)
+					return true, true
+				}
+				return false, true
+			default:
+				return false, true
+			}
+		}
+	}
+
 	for _, event := range backlog {
-		if state.handleEvent(event) {
+		if ctx.Err() != nil {
+			return
+		}
+		terminal, _, gapped := processEvent(event)
+		if gapped {
+			failWithGap()
+			return
+		}
+		if terminal {
 			state.streamTerminalsAfterRun(ctx)
 			return
 		}
@@ -337,10 +473,18 @@ func (s *Server) streamRun(ctx context.Context, sess *session, runID string, per
 			return
 		case event, ok := <-live:
 			if !ok {
-				state.fail("run event stream closed")
+				done, reconnected := reconnect()
+				if done || !reconnected {
+					return
+				}
+				continue
+			}
+			terminal, _, gapped := processEvent(event)
+			if gapped {
+				state.fail("run event stream overflowed: missed events")
 				return
 			}
-			if state.handleEvent(event) {
+			if terminal {
 				state.streamTerminalsAfterRun(ctx)
 				return
 			}
@@ -353,10 +497,18 @@ func (s *Server) streamRun(ctx context.Context, sess *session, runID string, per
 			return
 		case event, ok := <-live:
 			if !ok {
-				state.fail("run event stream closed")
+				done, reconnected := reconnect()
+				if done || !reconnected {
+					return
+				}
+				continue
+			}
+			terminal, _, gapped := processEvent(event)
+			if gapped {
+				state.fail("run event stream overflowed: missed events")
 				return
 			}
-			if state.handleEvent(event) {
+			if terminal {
 				state.streamTerminalsAfterRun(ctx)
 				return
 			}
@@ -421,14 +573,29 @@ func (s *runStreamState) handle(event app.Event) bool {
 		if !ok || delta.Text == "" {
 			return false
 		}
+		emitText, replaced := s.text.apply(delta.Step, delta.Index, delta.Text, delta.Replace)
+		if emitText == "" {
+			return false
+		}
+		messageID := messageIDFor(s.assistantID, delta.Step)
+		if replaced {
+			s.server.notify("session/update", map[string]any{
+				"sessionId": s.sessionID,
+				"update": map[string]any{
+					"sessionUpdate": "agent_message",
+					"messageId":     messageID,
+					"content":       []map[string]any{},
+				},
+			})
+		}
 		s.server.notify("session/update", map[string]any{
 			"sessionId": s.sessionID,
 			"update": map[string]any{
 				"sessionUpdate": "agent_message_chunk",
-				"messageId":     messageIDFor(s.assistantID, delta.Step),
+				"messageId":     messageID,
 				"content": map[string]any{
 					"type": "text",
-					"text": delta.Text,
+					"text": emitText,
 				},
 			},
 		})
@@ -437,14 +604,29 @@ func (s *runStreamState) handle(event app.Event) bool {
 		if !ok || delta.Text == "" {
 			return false
 		}
+		emitText, replaced := s.thinking.apply(delta.Step, delta.Index, delta.Text, delta.Replace)
+		if emitText == "" {
+			return false
+		}
+		messageID := messageIDFor(s.thoughtID, delta.Step)
+		if replaced {
+			s.server.notify("session/update", map[string]any{
+				"sessionId": s.sessionID,
+				"update": map[string]any{
+					"sessionUpdate": "agent_thought",
+					"messageId":     messageID,
+					"content":       []map[string]any{},
+				},
+			})
+		}
 		s.server.notify("session/update", map[string]any{
 			"sessionId": s.sessionID,
 			"update": map[string]any{
 				"sessionUpdate": "agent_thought_chunk",
-				"messageId":     messageIDFor(s.thoughtID, delta.Step),
+				"messageId":     messageID,
 				"content": map[string]any{
 					"type": "text",
-					"text": delta.Text,
+					"text": emitText,
 				},
 			},
 		})
