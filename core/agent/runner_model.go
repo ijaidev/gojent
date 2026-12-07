@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/ijaidev/gojent/core/llm"
@@ -61,12 +62,12 @@ func (r *runner) callModel(ctx context.Context, request *llm.Request, step int) 
 	}
 	var lastErr error
 	for attempt := 1; attempt <= attempts; attempt++ {
-		response, err := r.callModelOnce(ctx, request, step)
+		response, emittedVisible, err := r.callModelOnce(ctx, request, step)
 		if err == nil {
 			return response, nil
 		}
 		lastErr = err
-		if attempt == attempts || !retryable(err) {
+		if attempt == attempts || emittedVisible || !retryable(err) {
 			return nil, err
 		}
 		delay := r.opts.Retry.delay(attempt)
@@ -84,39 +85,48 @@ func (r *runner) callModel(ctx context.Context, request *llm.Request, step int) 
 	return nil, lastErr
 }
 
-func (r *runner) callModelOnce(ctx context.Context, request *llm.Request, step int) (*llm.Response, error) {
+func (r *runner) callModelOnce(ctx context.Context, request *llm.Request, step int) (*llm.Response, bool, error) {
 	if err := checkRequestFeatures(r.opts.Model.ModelID(), r.opts.Model.Info().Features, request); err != nil {
-		return nil, err
+		return nil, false, err
+	}
+
+	emittedVisible := false
+	emit := func(event Event) {
+		switch event.(type) {
+		case TextDelta, ThinkingDelta, ToolCallDelta:
+			emittedVisible = true
+		}
+		r.emit(event)
 	}
 
 	streamer, ok := r.opts.Model.(llm.Streamer)
 	if !ok {
 		response, err := callGenerate(ctx, r.opts.Model, request)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if response == nil {
-			return nil, ErrResponseRequired
+			return nil, false, ErrResponseRequired
 		}
 		message, err := r.finalizeAssistant(response.Message, step)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		response.Message = message
-		emitMessageDeltasFromMessage(r.emit, step, message)
-		r.emit(MessageEnd{Step: step, Message: &message})
-		return response, nil
+		emitMessageDeltasFromMessage(emit, step, message)
+		emit(MessageEnd{Step: step, Message: &message})
+		return response, emittedVisible, nil
 	}
 
 	stream, err := callStream(ctx, streamer, request)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer func() {
 		_ = stream.Close()
 	}()
 
-	r.emit(MessageStart{Step: step})
+	emit(MessageStart{Step: step})
 	assembler := llm.NewAssembler(llm.RoleAssistant)
 	for {
 		event, recvErr := recvStream(stream)
@@ -124,24 +134,24 @@ func (r *runner) callModelOnce(ctx context.Context, request *llm.Request, step i
 			break
 		}
 		if recvErr != nil {
-			return nil, recvErr
+			return nil, emittedVisible, recvErr
 		}
 		if event == nil {
 			continue
 		}
 		if err := assembler.Apply(event); err != nil {
-			return nil, err
+			return nil, emittedVisible, err
 		}
-		emitStreamEvent(r.emit, step, event)
+		emitStreamEvent(emit, step, event)
 	}
 
 	response, err := assembler.Finish()
 	if err != nil {
-		return nil, err
+		return nil, emittedVisible, err
 	}
 	message, err := r.finalizeAssistant(response.Message, step)
 	if err != nil {
-		return nil, err
+		return nil, emittedVisible, err
 	}
 	response.Message = message
 	if response.FinishReason == "" {
@@ -151,8 +161,8 @@ func (r *runner) callModelOnce(ctx context.Context, request *llm.Request, step i
 			response.FinishReason = llm.FinishReasonStop
 		}
 	}
-	r.emit(MessageEnd{Step: step, Message: &message})
-	return response, nil
+	emit(MessageEnd{Step: step, Message: &message})
+	return response, emittedVisible, nil
 }
 
 // finalizeAssistant assigns stable call IDs and canonical input defaults.
@@ -188,7 +198,7 @@ func emitStreamEvent(emit func(Event), step int, event llm.StreamEvent) {
 		emitPartSnapshot(emit, step, e.Index, e.Part)
 	case llm.PartDelta:
 		switch e.Kind {
-		case llm.PartTypeText:
+		case llm.PartTypeText, llm.PartTypeRefusal:
 			if e.Text != "" {
 				emit(TextDelta{Step: step, Index: e.Index, Text: e.Text, Replace: e.Replace})
 			}
@@ -222,9 +232,27 @@ func emitPartSnapshot(emit func(Event), step, index int, part llm.Part) {
 		if p.Text != "" {
 			emit(TextDelta{Step: step, Index: index, Text: p.Text})
 		}
-	case *llm.ReasoningPart:
+	case *llm.RefusalPart:
 		if p.Text != "" {
-			emit(ThinkingDelta{Step: step, Index: index, Text: p.Text})
+			emit(TextDelta{Step: step, Index: index, Text: p.Text})
+		}
+	case *llm.ReasoningPart:
+		var segments []string
+		if p.Text != "" {
+			segments = append(segments, p.Text)
+		}
+		for _, s := range p.Summary {
+			if s != "" {
+				segments = append(segments, s)
+			}
+		}
+		if len(segments) > 0 {
+			emit(ThinkingDelta{
+				Step:    step,
+				Index:   index,
+				Text:    strings.Join(segments, "\n"),
+				Replace: p.Text == "",
+			})
 		}
 	case *llm.ToolCallPart:
 		emit(ToolCallDelta{

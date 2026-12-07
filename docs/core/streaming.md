@@ -78,8 +78,10 @@ Understanding the `*agent.Run` contract avoids goroutine leaks and blocked dispa
 
 ## Model streaming and TextDelta.Replace
 
-When a model also implements `llm.Streamer`, the runner calls `Stream(ctx, req)` and translates canonical `llm.StreamEvent` values into `agent.TextDelta`, `agent.ThinkingDelta`, and `agent.ToolCallDelta`. If the model only implements `llm.Model`, the runner falls back to `Generate` automatically.
+When a model also implements `llm.Streamer`, the runner calls `Stream(ctx, req)` and translates canonical `llm.StreamEvent` values into `agent.TextDelta` (including streamed model refusals while keeping canonical `*llm.RefusalPart` and `FinishReasonContentFilter` intact), `agent.ThinkingDelta` (including reasoning summaries), and `agent.ToolCallDelta`. If the model only implements `llm.Model`, the runner falls back to `Generate` automatically.
 
 When `TextDelta.Replace` (or `ThinkingDelta.Replace`) is `true`, `Text` is a **full snapshot** of that content part rather than an incremental suffix—replace your accumulated buffer for `(Step, Index)` instead of appending.
+
+When retries are configured, retryable model errors before any visible delta (`TextDelta`, `ThinkingDelta`, or `ToolCallDelta`) is emitted are retried automatically; once a visible delta has been emitted for a step, mid-stream failures are surfaced immediately instead of concatenating a second attempt.
 
 See [Observability](/docs/core/observability) for the full event catalog, or [pkg.go.dev](https://pkg.go.dev/github.com/ijaidev/gojent/core/agent#Run) for the `Run` reference.
