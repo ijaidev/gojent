@@ -342,15 +342,28 @@ func (s *Server) streamRun(ctx context.Context, sess *session, runID string, per
 		return state.handleEvent(event), true, false
 	}
 
+	failWithGap := func() {
+		// Cancel the underlying app run before reporting idle and clearing
+		// activeRunID so an active run cannot keep generating unobserved.
+		_ = s.service.CancelRun(runID)
+		state.fail("run event stream overflowed: missed events")
+	}
+
 	reconnect := func() (done, ok bool) {
 		emptyClosedRetries := 0
 		for {
+			if ctx.Err() != nil {
+				return true, false
+			}
 			if cancel != nil {
 				cancel()
 				cancel = nil
 			}
 			newBacklog, newLive, newCancel, subErr := s.service.Subscribe(runID, lastEventID)
 			if subErr != nil {
+				if ctx.Err() != nil {
+					return true, false
+				}
 				state.fail("run event stream closed")
 				return false, false
 			}
@@ -359,9 +372,12 @@ func (s *Server) streamRun(ctx context.Context, sess *session, runID string, per
 
 			anyNew := false
 			for _, event := range newBacklog {
+				if ctx.Err() != nil {
+					return true, false
+				}
 				terminal, handled, gapped := processEvent(event)
 				if gapped {
-					state.fail("run event stream overflowed: missed events")
+					failWithGap()
 					return false, false
 				}
 				if handled {
@@ -373,6 +389,8 @@ func (s *Server) streamRun(ctx context.Context, sess *session, runID string, per
 				}
 			}
 			select {
+			case <-ctx.Done():
+				return true, false
 			case event, liveOK := <-live:
 				if !liveOK {
 					if anyNew {
@@ -385,12 +403,18 @@ func (s *Server) streamRun(ctx context.Context, sess *session, runID string, per
 						emptyClosedRetries++
 						continue
 					}
+					if ctx.Err() != nil {
+						return true, false
+					}
 					state.fail("run event stream closed")
 					return false, false
 				}
+				if ctx.Err() != nil {
+					return true, false
+				}
 				terminal, _, gapped := processEvent(event)
 				if gapped {
-					state.fail("run event stream overflowed: missed events")
+					failWithGap()
 					return false, false
 				}
 				if terminal {
@@ -405,9 +429,12 @@ func (s *Server) streamRun(ctx context.Context, sess *session, runID string, per
 	}
 
 	for _, event := range backlog {
+		if ctx.Err() != nil {
+			return
+		}
 		terminal, _, gapped := processEvent(event)
 		if gapped {
-			state.fail("run event stream overflowed: missed events")
+			failWithGap()
 			return
 		}
 		if terminal {

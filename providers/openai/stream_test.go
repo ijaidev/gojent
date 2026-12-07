@@ -574,18 +574,75 @@ func TestStreamRejectsUnknownEvent(t *testing.T) {
 	}
 
 	// Audio output and malformed payloads must still fail closed.
-	t.Run("missing event type fails closed", func(t *testing.T) {
-		err := streamErrorForEvents(t,
-			responseCreatedEvent(responseFixture(nil, "in_progress")),
-			map[string]any{},
-			outputItemAddedEvent(2, 0, messageItem("msg_1", "")),
-			contentPartAddedEvent(3, 0, 0, "msg_1", ""),
-			textDeltaEvent(4, 0, 0, "msg_1", "hello"),
-			outputItemDoneEvent(5, 0, message),
-			responseCompletedEvent(response),
-		)
-		if !errors.Is(err, llm.ErrInvalidMessage) {
-			t.Fatalf("missing type: err = %v, want ErrInvalidMessage", err)
+	t.Run("missing or non-string event type fails closed", func(t *testing.T) {
+		for name, badEvent := range map[string]map[string]any{
+			"missing type":    {},
+			"non-string type": {"type": 123, "sequence_number": 1},
+		} {
+			t.Run(name, func(t *testing.T) {
+				err := streamErrorForEvents(t,
+					responseCreatedEvent(responseFixture(nil, "in_progress")),
+					badEvent,
+					outputItemAddedEvent(2, 0, messageItem("msg_1", "")),
+					contentPartAddedEvent(3, 0, 0, "msg_1", ""),
+					textDeltaEvent(4, 0, 0, "msg_1", "hello"),
+					outputItemDoneEvent(5, 0, message),
+					responseCompletedEvent(response),
+				)
+				if !errors.Is(err, llm.ErrInvalidMessage) {
+					t.Fatalf("%s: err = %v, want ErrInvalidMessage", name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("malformed reasoning delta fails closed", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			event map[string]any
+		}{
+			{
+				name: "non-string text in summary delta object",
+				event: map[string]any{
+					"type":            "response.reasoning_summary.delta",
+					"sequence_number": 2,
+					"output_index":    0,
+					"summary_index":   0,
+					"delta":           map[string]any{"text": 123},
+				},
+			},
+			{
+				name: "object without text or summary",
+				event: map[string]any{
+					"type":            "response.reasoning_summary_text.delta",
+					"sequence_number": 2,
+					"output_index":    0,
+					"summary_index":   0,
+					"delta":           map[string]any{"other": "value"},
+				},
+			},
+			{
+				name: "numeric reasoning text delta",
+				event: map[string]any{
+					"type":            "response.reasoning_text.delta",
+					"sequence_number": 2,
+					"output_index":    0,
+					"delta":           42,
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				err := streamErrorForEvents(t,
+					responseCreatedEvent(responseFixture(nil, "in_progress")),
+					outputItemAddedEvent(1, 0, map[string]any{"id": "rs_1", "type": "reasoning", "summary": []any{}}),
+					tc.event,
+					responseCompletedEvent(response),
+				)
+				if !errors.Is(err, llm.ErrInvalidMessage) {
+					t.Fatalf("%s: err = %v, want ErrInvalidMessage", tc.name, err)
+				}
+			})
 		}
 	})
 

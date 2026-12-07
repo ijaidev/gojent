@@ -535,12 +535,13 @@ func (b *subagentBridge) handleAgentEvent(ev subagent.Event) {
 			return
 		}
 		var resolvedCW int
-		if b.rootSess != nil && b.rootSess.subagents != nil {
+		hasSubagentHost := b.rootSess != nil && b.rootSess.subagents != nil
+		if hasSubagentHost {
 			resolvedCW = b.rootSess.subagents.ContextWindow(child.sessionID)
 		}
 		child.mu.Lock()
 		child.lastUsage = typed.Usage
-		if resolvedCW > 0 {
+		if hasSubagentHost {
 			child.contextWindow = resolvedCW
 		}
 		cw := child.contextWindow

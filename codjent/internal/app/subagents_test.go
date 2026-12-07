@@ -1831,3 +1831,15 @@ func (m *subagentWireModel) Stream(ctx context.Context, req *llm.Request) (llm.S
 	})
 	return llm.NewSliceStream(ctx, events), nil
 }
+
+func TestSessionSubagentsSetContextWindowClearsStaleValue(t *testing.T) {
+	host := &SessionSubagents{}
+	host.setContextWindow("child-1", 128000)
+	if got := host.ContextWindow("child-1"); got != 128000 {
+		t.Fatalf("ContextWindow = %d, want 128000", got)
+	}
+	host.setContextWindow("child-1", 0)
+	if got := host.ContextWindow("child-1"); got != 0 {
+		t.Fatalf("ContextWindow after unknown update = %d, want 0", got)
+	}
+}

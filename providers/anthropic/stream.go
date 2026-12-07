@@ -278,6 +278,9 @@ func (s *streamState) applyDelta(blockIndex int64, delta anthropic.MessageStream
 		})
 
 	case "citations_delta":
+		if !delta.JSON.Citation.Valid() {
+			return fmt.Errorf("%w: citations_delta missing citation", llm.ErrInvalidPart)
+		}
 		return s.emitProviderEvent(rawEvent)
 
 	default:

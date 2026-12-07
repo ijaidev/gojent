@@ -1633,6 +1633,12 @@ func TestStream_IncrementalAndCumulativePrefixHandling(t *testing.T) {
 			want:       "Hello!",
 			cumulative: true,
 		},
+		{
+			name:       "cumulative snapshots starting with one character reconcile on third chunk",
+			chunks:     []string{"H", "He", "Hel"},
+			want:       "Hel",
+			cumulative: true,
+		},
 	}
 
 	for _, tc := range tests {

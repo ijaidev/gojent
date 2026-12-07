@@ -141,13 +141,14 @@ type incomingPart struct {
 
 // streamPart is the accumulator for one canonical part across chunks.
 type streamPart struct {
-	kind      llm.PartType
-	text      string
-	call      llm.ToolCall
-	rawCallID string
-	file      *llm.FilePart
-	signature []byte
-	started   bool
+	kind                  llm.PartType
+	text                  string
+	pendingCumulativeBase string
+	call                  llm.ToolCall
+	rawCallID             string
+	file                  *llm.FilePart
+	signature             []byte
+	started               bool
 }
 
 // streamState maps Gemini's per-chunk parts onto canonical part indices.
@@ -577,13 +578,26 @@ func (s *streamState) applyText(part *streamPart, slot int, incoming incomingPar
 		Provider: providerDataFor(partProviderState{ThoughtSignature: incoming.signature}),
 	}
 	switch {
+	case !s.incremental && part.pendingCumulativeBase != "" &&
+		len(incoming.text) > len(part.pendingCumulativeBase) &&
+		strings.HasPrefix(incoming.text, part.pendingCumulativeBase):
+		// Three consecutive strictly-extending prefixes (e.g. "H", "He", "Hel")
+		// disambiguate a one-character cumulative start without delaying live
+		// emission of the second chunk.
+		s.cumulative = true
+		part.pendingCumulativeBase = ""
+		event.Replace = true
+		event.Text = incoming.text
+		part.text = incoming.text
 	case (s.cumulative || (!s.incremental && len(part.text) >= 2 && strings.TrimSpace(part.text) != "")) &&
 		len(incoming.text) > len(part.text) && strings.HasPrefix(incoming.text, part.text):
 		s.cumulative = true
+		part.pendingCumulativeBase = ""
 		event.Replace = true
 		event.Text = incoming.text
 		part.text = incoming.text
 	case incoming.text == part.text:
+		part.pendingCumulativeBase = ""
 		if s.cumulative || incoming.text == "" || len(incoming.signature) > 0 {
 			// Duplicate cumulative snapshot, empty delta, or signature-carrying repeat.
 		} else {
@@ -592,6 +606,7 @@ func (s *streamState) applyText(part *streamPart, slot int, incoming incomingPar
 			part.text += incoming.text
 		}
 	case strings.HasPrefix(part.text, incoming.text):
+		part.pendingCumulativeBase = ""
 		if s.cumulative {
 			// An older snapshot arrived out of order; keep the longer text.
 		} else {
@@ -600,7 +615,18 @@ func (s *streamState) applyText(part *streamPart, slot int, incoming incomingPar
 			part.text += incoming.text
 		}
 	default:
-		s.incremental = true
+		if !s.incremental && !s.cumulative && part.pendingCumulativeBase == "" &&
+			len(part.text) == 1 && strings.TrimSpace(part.text) != "" &&
+			len(incoming.text) > len(part.text) && strings.HasPrefix(incoming.text, part.text) {
+			// Ambiguous one-character prefix extension (could be incremental
+			// "a"+"and" or cumulative "H"->"He"->"Hel"). Stream live as
+			// incremental, but remember the candidate base so a third extending
+			// snapshot can reconcile via Replace.
+			part.pendingCumulativeBase = incoming.text
+		} else {
+			part.pendingCumulativeBase = ""
+			s.incremental = true
+		}
 		event.Text = incoming.text
 		part.text += incoming.text
 	}

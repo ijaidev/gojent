@@ -513,4 +513,33 @@ func TestStreamRejectsPostMessageStopAndEmptyDiscriminators(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("citations_delta missing citation fails closed", func(t *testing.T) {
+		model := newTestModel(t, func(w http.ResponseWriter, r *http.Request) {
+			writeSSE(t, w,
+				messageStartEvent(),
+				map[string]any{"type": "content_block_start", "index": 0, "content_block": map[string]any{"type": "text", "text": ""}},
+				map[string]any{"type": "content_block_delta", "index": 0, "delta": map[string]any{"type": "citations_delta"}},
+				map[string]any{"type": "content_block_stop", "index": 0},
+				messageDeltaEvent("end_turn"),
+				map[string]any{"type": "message_stop"},
+			)
+		})
+		stream, err := model.Stream(context.Background(), &llm.Request{
+			Messages: []llm.Message{llm.UserMessage("hi")},
+		})
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		defer func() { _ = stream.Close() }()
+		for {
+			_, err = stream.Recv()
+			if err != nil {
+				break
+			}
+		}
+		if !errors.Is(err, llm.ErrInvalidPart) {
+			t.Fatalf("err = %v, want ErrInvalidPart", err)
+		}
+	})
 }

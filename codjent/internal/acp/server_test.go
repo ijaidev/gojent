@@ -1119,6 +1119,8 @@ type gatedDeltaModel struct {
 	totalDeltas    int
 	firstDeltaGate chan struct{}
 	probeReady     chan struct{}
+	reachedEnd     chan struct{}
+	holdBeforeEnd  chan struct{}
 }
 
 func (m *gatedDeltaModel) ModelID() string { return "mock-1" }
@@ -1140,6 +1142,8 @@ func (m *gatedDeltaModel) Stream(ctx context.Context, _ *llm.Request) (llm.Strea
 		total:          m.totalDeltas,
 		firstDeltaGate: m.firstDeltaGate,
 		probeReady:     m.probeReady,
+		reachedEnd:     m.reachedEnd,
+		holdBeforeEnd:  m.holdBeforeEnd,
 	}, nil
 }
 
@@ -1148,6 +1152,8 @@ type gatedDeltaStream struct {
 	total          int
 	firstDeltaGate chan struct{}
 	probeReady     chan struct{}
+	reachedEnd     chan struct{}
+	holdBeforeEnd  chan struct{}
 	index          int
 	sentStart      bool
 	sentEnd        bool
@@ -1180,6 +1186,17 @@ func (s *gatedDeltaStream) Recv() (llm.StreamEvent, error) {
 		return llm.PartDelta{Index: 0, Kind: llm.PartTypeText, Text: delta}, nil
 	}
 	if !s.sentEnd {
+		if s.reachedEnd != nil {
+			close(s.reachedEnd)
+			s.reachedEnd = nil
+		}
+		if s.holdBeforeEnd != nil {
+			select {
+			case <-s.holdBeforeEnd:
+			case <-s.ctx.Done():
+				return nil, s.ctx.Err()
+			}
+		}
 		s.sentEnd = true
 		return llm.MessageEnd{
 			FinishReason: llm.FinishReasonStop,
@@ -1333,39 +1350,53 @@ func TestPromptSlowSubscriberReconnectsWithoutLoss(t *testing.T) {
 	// while streamRun is blocked, guaranteeing the ACP live channel overflows and closes.
 	close(probeReady)
 
+	// Wait until EventRunCompleted is observed AND the event bus closes the
+	// probe live channel (resubscribing if probeLive itself overflows).
+	var lastProbeID int64
 	sawProbeDone := false
 	for _, ev := range probeBacklog {
+		if ev.ID > lastProbeID {
+			lastProbeID = ev.ID
+		}
 		if ev.Type == app.EventRunCompleted {
 			sawProbeDone = true
 		}
 	}
-	for !sawProbeDone {
+	probeDeadline := time.After(10 * time.Second)
+	busClosed := false
+	for !sawProbeDone || !busClosed {
 		select {
 		case ev, ok := <-probeLive:
 			if !ok {
-				// probeLive itself may overflow and close before RunCompleted;
-				// verify actual completion via GetRun below.
-				sawProbeDone = true
-			} else if ev.Type == app.EventRunCompleted {
-				sawProbeDone = true
+				if sawProbeDone {
+					busClosed = true
+					break
+				}
+				// probeLive overflowed before EventRunCompleted; resubscribe.
+				probeCancel()
+				var subErr error
+				probeBacklog, probeLive, probeCancel, subErr = service.Subscribe(runID, lastProbeID)
+				if subErr != nil {
+					t.Fatalf("probe resubscribe: %v", subErr)
+				}
+				for _, bEv := range probeBacklog {
+					if bEv.ID > lastProbeID {
+						lastProbeID = bEv.ID
+					}
+					if bEv.Type == app.EventRunCompleted {
+						sawProbeDone = true
+					}
+				}
+			} else {
+				if ev.ID > lastProbeID {
+					lastProbeID = ev.ID
+				}
+				if ev.Type == app.EventRunCompleted {
+					sawProbeDone = true
+				}
 			}
-		case <-time.After(10 * time.Second):
-			t.Fatal("timed out waiting for run to complete via probe subscriber")
-		}
-	}
-	completionDeadline := time.After(10 * time.Second)
-	for {
-		info, infoErr := service.GetRun(runID)
-		if infoErr != nil {
-			t.Fatalf("GetRun: %v", infoErr)
-		}
-		if info.Status == app.RunCompleted {
-			break
-		}
-		select {
-		case <-completionDeadline:
-			t.Fatalf("timed out waiting for run %s to reach completed (status=%s)", runID, info.Status)
-		case <-time.After(5 * time.Millisecond):
+		case <-probeDeadline:
+			t.Fatalf("timed out waiting for EventRunCompleted and bus close (sawDone=%v busClosed=%v)", sawProbeDone, busClosed)
 		}
 	}
 

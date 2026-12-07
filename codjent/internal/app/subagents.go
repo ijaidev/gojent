@@ -315,11 +315,15 @@ func (h *SessionSubagents) isCloseDone() bool {
 }
 
 func (h *SessionSubagents) setContextWindow(sessionID string, window int) {
-	if h == nil || sessionID == "" || window <= 0 {
+	if h == nil || sessionID == "" {
 		return
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if window <= 0 {
+		delete(h.contextWindows, sessionID)
+		return
+	}
 	if h.contextWindows == nil {
 		h.contextWindows = make(map[string]int)
 	}

@@ -121,10 +121,18 @@ func (s *streamState) apply(event responses.ResponseStreamEventUnion) error {
 		return s.functionArgsDone(event.OutputIndex, event.Arguments)
 
 	case "response.reasoning_summary_text.delta", "response.reasoning_summary.delta":
-		return s.reasoningSummaryDelta(event.OutputIndex, event.SummaryIndex, reasoningDeltaText(event))
+		delta, err := reasoningDeltaText(event)
+		if err != nil {
+			return err
+		}
+		return s.reasoningSummaryDelta(event.OutputIndex, event.SummaryIndex, delta)
 
 	case "response.reasoning_text.delta":
-		return s.reasoningTextDelta(event.OutputIndex, reasoningDeltaText(event))
+		delta, err := reasoningDeltaText(event)
+		if err != nil {
+			return err
+		}
+		return s.reasoningTextDelta(event.OutputIndex, delta)
 
 	case "response.completed", "response.incomplete":
 		response := event.Response
@@ -177,14 +185,15 @@ func (s *streamState) apply(event responses.ResponseStreamEventUnion) error {
 		return fmt.Errorf("%w: openai audio output", llm.ErrUnsupported)
 
 	default:
-		if event.Type == "" {
-			return fmt.Errorf("%w: openai stream event has no type", llm.ErrInvalidMessage)
+		raw := event.RawJSON()
+		if !hasValidStringEventType(event.Type, raw) {
+			return fmt.Errorf("%w: openai stream event has invalid or missing type", llm.ErrInvalidMessage)
 		}
 		if strings.HasPrefix(event.Type, "response.audio.") {
 			return fmt.Errorf("%w: openai audio output", llm.ErrUnsupported)
 		}
 		var rawJSON json.RawMessage
-		if raw := event.RawJSON(); raw != "" {
+		if raw != "" {
 			rawJSON = json.RawMessage(raw)
 		}
 		return s.emit(llm.ProviderEvent{
@@ -630,48 +639,125 @@ func (s *streamState) reasoningItem(outputIndex int64) (*streamOutputItem, error
 	return state, nil
 }
 
-func reasoningDeltaText(event responses.ResponseStreamEventUnion) string {
+func hasValidStringEventType(eventType, raw string) bool {
+	if eventType == "" {
+		return false
+	}
+	if raw == "" {
+		return true
+	}
+	var envelope struct {
+		Type json.RawMessage `json:"type"`
+	}
+	if err := json.Unmarshal([]byte(raw), &envelope); err != nil || len(envelope.Type) == 0 {
+		return false
+	}
+	var typeStr string
+	if err := json.Unmarshal(envelope.Type, &typeStr); err != nil {
+		return false
+	}
+	return typeStr != ""
+}
+
+func reasoningDeltaText(event responses.ResponseStreamEventUnion) (string, error) {
+	if raw := event.RawJSON(); raw != "" {
+		var payload struct {
+			Delta json.RawMessage `json:"delta"`
+		}
+		if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+			return "", fmt.Errorf("%w: malformed reasoning delta payload: %w", llm.ErrInvalidMessage, err)
+		}
+		trimmed := strings.TrimSpace(string(payload.Delta))
+		if trimmed == "" || trimmed == "null" {
+			return "", nil
+		}
+		var text string
+		if err := json.Unmarshal(payload.Delta, &text); err == nil {
+			return text, nil
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(payload.Delta, &fields); err != nil {
+			return "", fmt.Errorf("%w: reasoning delta must be string or object", llm.ErrInvalidMessage)
+		}
+		if len(fields) == 0 {
+			return "", nil
+		}
+		var (
+			textVal    string
+			summaryVal string
+			hasKnown   bool
+		)
+		if rawText, ok := fields["text"]; ok {
+			hasKnown = true
+			if t := strings.TrimSpace(string(rawText)); t != "" && t != "null" {
+				if err := json.Unmarshal(rawText, &textVal); err != nil {
+					return "", fmt.Errorf("%w: reasoning delta text must be a string", llm.ErrInvalidMessage)
+				}
+			}
+		}
+		if rawSummary, ok := fields["summary"]; ok {
+			hasKnown = true
+			if s := strings.TrimSpace(string(rawSummary)); s != "" && s != "null" {
+				if err := json.Unmarshal(rawSummary, &summaryVal); err != nil {
+					return "", fmt.Errorf("%w: reasoning delta summary must be a string", llm.ErrInvalidMessage)
+				}
+			}
+		}
+		if !hasKnown {
+			return "", fmt.Errorf("%w: reasoning delta object missing text or summary", llm.ErrInvalidMessage)
+		}
+		if textVal != "" {
+			return textVal, nil
+		}
+		return summaryVal, nil
+	}
 	if event.Delta.OfString != "" {
-		return event.Delta.OfString
+		return event.Delta.OfString, nil
 	}
 	switch v := event.Delta.OfResponseReasoningSummaryDeltaEventDelta.(type) {
+	case nil:
+		return "", nil
 	case string:
-		if v != "" {
-			return v
-		}
+		return v, nil
 	case map[string]any:
-		if text, ok := v["text"].(string); ok && text != "" {
-			return text
+		if len(v) == 0 {
+			return "", nil
 		}
-		if summary, ok := v["summary"].(string); ok && summary != "" {
-			return summary
+		var (
+			textVal    string
+			summaryVal string
+			hasKnown   bool
+		)
+		if rawText, ok := v["text"]; ok {
+			hasKnown = true
+			if rawText != nil {
+				s, isStr := rawText.(string)
+				if !isStr {
+					return "", fmt.Errorf("%w: reasoning delta text must be a string", llm.ErrInvalidMessage)
+				}
+				textVal = s
+			}
 		}
-	}
-	raw := event.RawJSON()
-	if raw == "" {
-		return ""
-	}
-	var payload struct {
-		Delta json.RawMessage `json:"delta"`
-	}
-	if err := json.Unmarshal([]byte(raw), &payload); err != nil || len(payload.Delta) == 0 {
-		return ""
-	}
-	var text string
-	if err := json.Unmarshal(payload.Delta, &text); err == nil {
-		return text
-	}
-	var obj struct {
-		Text    string `json:"text"`
-		Summary string `json:"summary"`
-	}
-	if err := json.Unmarshal(payload.Delta, &obj); err == nil {
-		if obj.Text != "" {
-			return obj.Text
+		if rawSummary, ok := v["summary"]; ok {
+			hasKnown = true
+			if rawSummary != nil {
+				s, isStr := rawSummary.(string)
+				if !isStr {
+					return "", fmt.Errorf("%w: reasoning delta summary must be a string", llm.ErrInvalidMessage)
+				}
+				summaryVal = s
+			}
 		}
-		return obj.Summary
+		if !hasKnown {
+			return "", fmt.Errorf("%w: reasoning delta object missing text or summary", llm.ErrInvalidMessage)
+		}
+		if textVal != "" {
+			return textVal, nil
+		}
+		return summaryVal, nil
+	default:
+		return "", fmt.Errorf("%w: reasoning delta must be string or object", llm.ErrInvalidMessage)
 	}
-	return ""
 }
 
 func (s *streamState) emitReasoning(state *streamOutputItem, item *responses.ResponseOutputItemUnion) error {

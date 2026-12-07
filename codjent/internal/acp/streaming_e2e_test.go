@@ -613,6 +613,10 @@ func TestPromptReplacesThoughtWhenFinalSummaryDiffersFromStreamedText(t *testing
 		update := h.nextUpdate("")
 		switch update["sessionUpdate"] {
 		case "agent_thought":
+			content, ok := update["content"].([]any)
+			if !ok || len(content) != 0 {
+				t.Fatalf("agent_thought reset content = %#v, want empty array", update["content"])
+			}
 			sawReset = true
 			resetID, _ = update["messageId"].(string)
 			thought.Reset()
@@ -744,27 +748,59 @@ func TestPromptReplacesTextAndMultiPartThoughtEndToEnd(t *testing.T) {
 
 	var (
 		thought         strings.Builder
+		preThoughtText  strings.Builder
 		message         strings.Builder
+		preMessageText  strings.Builder
 		sawThoughtReset bool
 		sawMessageReset bool
 		sawIdle         bool
+		preThoughtID    string
+		thoughtResetID  string
+		postThoughtID   string
+		preMessageID    string
+		messageResetID  string
+		postMessageID   string
 	)
 	for !sawIdle {
 		update := h.nextUpdate("")
 		switch update["sessionUpdate"] {
 		case "agent_thought":
+			content, ok := update["content"].([]any)
+			if !ok || len(content) != 0 {
+				t.Fatalf("agent_thought reset content = %#v, want empty array", update["content"])
+			}
 			sawThoughtReset = true
+			thoughtResetID, _ = update["messageId"].(string)
 			thought.Reset()
 		case "agent_thought_chunk":
+			id, _ := update["messageId"].(string)
 			content, _ := update["content"].(map[string]any)
 			chunk, _ := content["text"].(string)
+			if !sawThoughtReset {
+				preThoughtID = id
+				preThoughtText.WriteString(chunk)
+			} else {
+				postThoughtID = id
+			}
 			thought.WriteString(chunk)
 		case "agent_message":
+			content, ok := update["content"].([]any)
+			if !ok || len(content) != 0 {
+				t.Fatalf("agent_message reset content = %#v, want empty array", update["content"])
+			}
 			sawMessageReset = true
+			messageResetID, _ = update["messageId"].(string)
 			message.Reset()
 		case "agent_message_chunk":
+			id, _ := update["messageId"].(string)
 			content, _ := update["content"].(map[string]any)
 			chunk, _ := content["text"].(string)
+			if !sawMessageReset {
+				preMessageID = id
+				preMessageText.WriteString(chunk)
+			} else {
+				postMessageID = id
+			}
 			message.WriteString(chunk)
 		case "state_update":
 			if update["state"] == "idle" {
@@ -773,14 +809,26 @@ func TestPromptReplacesTextAndMultiPartThoughtEndToEnd(t *testing.T) {
 		}
 	}
 
+	if preThoughtText.String() != "Part one. Provisional raw part two." {
+		t.Fatalf("provisional thought before reset = %q, want %q", preThoughtText.String(), "Part one. Provisional raw part two.")
+	}
 	if !sawThoughtReset {
 		t.Fatal("expected agent_thought reset when second reasoning item replaced provisional text")
+	}
+	if thoughtResetID == "" || preThoughtID != thoughtResetID || postThoughtID != thoughtResetID {
+		t.Fatalf("thought messageIds pre=%q reset=%q post=%q, want all equal and non-empty", preThoughtID, thoughtResetID, postThoughtID)
 	}
 	if thought.String() != "Part one. Part two final." {
 		t.Fatalf("displayed thought = %q, want %q", thought.String(), "Part one. Part two final.")
 	}
+	if preMessageText.String() != "Draft refusal." {
+		t.Fatalf("provisional message before reset = %q, want %q", preMessageText.String(), "Draft refusal.")
+	}
 	if !sawMessageReset {
 		t.Fatal("expected agent_message reset when refusal.done replaced provisional refusal")
+	}
+	if messageResetID == "" || preMessageID != messageResetID || postMessageID != messageResetID {
+		t.Fatalf("message messageIds pre=%q reset=%q post=%q, want all equal and non-empty", preMessageID, messageResetID, postMessageID)
 	}
 	if message.String() != "Authoritative refusal." {
 		t.Fatalf("displayed message = %q, want %q", message.String(), "Authoritative refusal.")
@@ -798,6 +846,8 @@ func TestPromptDetectsEvictedEventGapOnSlowSubscriber(t *testing.T) {
 	firstBlocked := make(chan struct{})
 	releaseWriter := make(chan struct{})
 	probeReady := make(chan struct{})
+	reachedEnd := make(chan struct{})
+	holdBeforeEnd := make(chan struct{})
 
 	store, err := sqlite.New(context.Background(), filepath.Join(t.TempDir(), "codjent.db"))
 	if err != nil {
@@ -815,6 +865,8 @@ func TestPromptDetectsEvictedEventGapOnSlowSubscriber(t *testing.T) {
 				totalDeltas:    totalDeltas,
 				firstDeltaGate: firstDeltaGate,
 				probeReady:     probeReady,
+				reachedEnd:     reachedEnd,
+				holdBeforeEnd:  holdBeforeEnd,
 			}
 		},
 	})
@@ -881,7 +933,7 @@ func TestPromptDetectsEvictedEventGapOnSlowSubscriber(t *testing.T) {
 		}
 	}()
 	t.Cleanup(func() {
-		for _, ch := range []chan struct{}{firstDeltaGate, probeReady, releaseWriter} {
+		for _, ch := range []chan struct{}{firstDeltaGate, probeReady, holdBeforeEnd, releaseWriter} {
 			select {
 			case <-ch:
 			default:
@@ -926,23 +978,32 @@ func TestPromptDetectsEvictedEventGapOnSlowSubscriber(t *testing.T) {
 	}
 	runID := detail.ActiveRun.ID
 
-	// Release the model to emit all 22,000 deltas while streamRun is stalled.
+	// Release the model to emit all 22,000 deltas while streamRun is stalled,
+	// keeping the app run active at holdBeforeEnd so we verify gap handling
+	// cancels the underlying run instead of leaving it orphaned.
 	close(probeReady)
 
-	// Wait until the run reaches RunCompleted so the event bus has evicted
-	// events 1..~2000 from its 20,000-event ring buffer.
-	deadline := time.After(15 * time.Second)
+	select {
+	case <-reachedEnd:
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for model to emit 22,000 deltas")
+	}
+
+	// Wait until the event bus ring buffer has actually evicted events beyond
+	// the initial delta (bus maxEventLog=20000).
+	evictDeadline := time.After(15 * time.Second)
 	for {
-		info, infoErr := service.GetRun(runID)
-		if infoErr != nil {
-			t.Fatalf("GetRun: %v", infoErr)
+		backlog, _, subCancel, subErr := service.Subscribe(runID, 0)
+		if subErr != nil {
+			t.Fatalf("Subscribe(eviction check): %v", subErr)
 		}
-		if info.Status == app.RunCompleted {
+		subCancel()
+		if len(backlog) > 0 && backlog[0].ID > 5 {
 			break
 		}
 		select {
-		case <-deadline:
-			t.Fatalf("timed out waiting for run %s to complete (status=%s)", runID, info.Status)
+		case <-evictDeadline:
+			t.Fatalf("timed out waiting for event eviction (backlog len=%d)", len(backlog))
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
@@ -969,5 +1030,22 @@ func TestPromptDetectsEvictedEventGapOnSlowSubscriber(t *testing.T) {
 	}
 	if !strings.Contains(errMsg, "overflowed") {
 		t.Fatalf("error message = %q, want overflow diagnostic", errMsg)
+	}
+
+	// Verify the active app run was canceled instead of continuing in background.
+	cancelDeadline := time.After(5 * time.Second)
+	for {
+		info, infoErr := service.GetRun(runID)
+		if infoErr != nil {
+			t.Fatalf("GetRun: %v", infoErr)
+		}
+		if info.Status == app.RunCanceled || info.Status == app.RunFailed {
+			break
+		}
+		select {
+		case <-cancelDeadline:
+			t.Fatalf("expected app run %s to be canceled after gap, got status=%s", runID, info.Status)
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 }
