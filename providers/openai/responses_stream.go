@@ -2,6 +2,7 @@ package openai
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -21,20 +22,24 @@ type streamContentPart struct {
 }
 
 // streamOutputItem tracks one Responses output item and the canonical part
-// indices reserved for it. Reasoning and hosted items are buffered until the
-// provider finishes the item because their canonical content cannot be built
-// incrementally.
+// indices reserved for it. Hosted items are buffered until the provider
+// finishes the item because their canonical content cannot be built
+// incrementally; reasoning items stream incremental deltas live and reconcile
+// with the final item on output_item.done.
 type streamOutputItem struct {
-	outputIndex int64
-	itemType    string
-	index       int
-	content     map[int64]*streamContentPart
-	args        strings.Builder
-	finalArgs   string
-	item        responses.ResponseOutputItemUnion
-	emitted     bool
-	ended       bool
-	done        bool
+	outputIndex       int64
+	itemType          string
+	index             int
+	content           map[int64]*streamContentPart
+	args              strings.Builder
+	finalArgs         string
+	item              responses.ResponseOutputItemUnion
+	emitted           bool
+	ended             bool
+	done              bool
+	reasoningStreamed bool
+	summaryStreamed   bool
+	lastSummaryIndex  int64
 }
 
 // streamState maps Responses stream events onto canonical part-indexed events.
@@ -115,6 +120,12 @@ func (s *streamState) apply(event responses.ResponseStreamEventUnion) error {
 	case "response.function_call_arguments.done":
 		return s.functionArgsDone(event.OutputIndex, event.Arguments)
 
+	case "response.reasoning_summary_text.delta", "response.reasoning_summary.delta":
+		return s.reasoningSummaryDelta(event.OutputIndex, event.SummaryIndex, reasoningDeltaText(event))
+
+	case "response.reasoning_text.delta":
+		return s.reasoningTextDelta(event.OutputIndex, reasoningDeltaText(event))
+
 	case "response.completed", "response.incomplete":
 		response := event.Response
 		s.terminal = &response
@@ -130,10 +141,9 @@ func (s *streamState) apply(event responses.ResponseStreamEventUnion) error {
 	case "response.output_text.annotation.added",
 		"response.reasoning_summary_part.added",
 		"response.reasoning_summary_part.done",
-		"response.reasoning_summary_text.delta",
 		"response.reasoning_summary_text.done",
-		"response.reasoning_summary.delta",
 		"response.reasoning_summary.done",
+		"response.reasoning_text.done",
 		"response.web_search_call.in_progress",
 		"response.web_search_call.searching",
 		"response.web_search_call.completed",
@@ -167,7 +177,17 @@ func (s *streamState) apply(event responses.ResponseStreamEventUnion) error {
 		return fmt.Errorf("%w: openai audio output", llm.ErrUnsupported)
 
 	default:
-		return fmt.Errorf("%w: openai stream event %q", llm.ErrUnsupported, event.Type)
+		if strings.HasPrefix(event.Type, "response.audio.") {
+			return fmt.Errorf("%w: openai audio output", llm.ErrUnsupported)
+		}
+		var rawJSON json.RawMessage
+		if raw := event.RawJSON(); raw != "" {
+			rawJSON = json.RawMessage(raw)
+		}
+		return s.emit(llm.ProviderEvent{
+			Provider: providerName,
+			Raw:      rawJSON,
+		})
 	}
 }
 
@@ -184,7 +204,8 @@ func (s *streamState) startMessage(response responses.Response) error {
 }
 
 // addOutputItem reserves canonical indices in output order. Function calls
-// stream immediately; reasoning and hosted items wait for their final item.
+// and reasoning items stream deltas immediately; hosted items wait for their
+// final item.
 func (s *streamState) addOutputItem(outputIndex int64, item responses.ResponseOutputItemUnion) error {
 	if _, exists := s.items[outputIndex]; exists {
 		return fmt.Errorf("%w: duplicate output item %d", llm.ErrInvalidPart, outputIndex)
@@ -543,6 +564,113 @@ func finalArguments(state *streamOutputItem, item *responses.ResponseOutputItemU
 	return state.args.String()
 }
 
+func (s *streamState) reasoningSummaryDelta(outputIndex, summaryIndex int64, delta string) error {
+	if delta == "" {
+		return nil
+	}
+	state, err := s.reasoningItem(outputIndex)
+	if err != nil {
+		return err
+	}
+	if state.ended {
+		return fmt.Errorf("%w: delta after reasoning item %d ended", llm.ErrInvalidPart, outputIndex)
+	}
+	text := delta
+	if state.summaryStreamed && summaryIndex != state.lastSummaryIndex {
+		text = "\n" + delta
+	}
+	state.summaryStreamed = true
+	state.lastSummaryIndex = summaryIndex
+	state.reasoningStreamed = true
+	return s.emit(llm.PartDelta{
+		Index: state.index,
+		Kind:  llm.PartTypeReasoning,
+		Text:  text,
+	})
+}
+
+func (s *streamState) reasoningTextDelta(outputIndex int64, delta string) error {
+	if delta == "" {
+		return nil
+	}
+	state, err := s.reasoningItem(outputIndex)
+	if err != nil {
+		return err
+	}
+	if state.ended {
+		return fmt.Errorf("%w: delta after reasoning item %d ended", llm.ErrInvalidPart, outputIndex)
+	}
+	state.reasoningStreamed = true
+	return s.emit(llm.PartDelta{
+		Index: state.index,
+		Kind:  llm.PartTypeReasoning,
+		Text:  delta,
+	})
+}
+
+func (s *streamState) reasoningItem(outputIndex int64) (*streamOutputItem, error) {
+	state, exists := s.items[outputIndex]
+	if !exists {
+		state = &streamOutputItem{
+			outputIndex: outputIndex,
+			itemType:    "reasoning",
+			index:       s.reservePart(),
+			content:     make(map[int64]*streamContentPart),
+		}
+		s.items[outputIndex] = state
+		s.order = append(s.order, outputIndex)
+		return state, nil
+	}
+	if state.itemType != "reasoning" {
+		return nil, fmt.Errorf("%w: output item %d is %q, not reasoning", llm.ErrInvalidPart, outputIndex, state.itemType)
+	}
+	return state, nil
+}
+
+func reasoningDeltaText(event responses.ResponseStreamEventUnion) string {
+	if event.Delta.OfString != "" {
+		return event.Delta.OfString
+	}
+	switch v := event.Delta.OfResponseReasoningSummaryDeltaEventDelta.(type) {
+	case string:
+		if v != "" {
+			return v
+		}
+	case map[string]any:
+		if text, ok := v["text"].(string); ok && text != "" {
+			return text
+		}
+		if summary, ok := v["summary"].(string); ok && summary != "" {
+			return summary
+		}
+	}
+	raw := event.RawJSON()
+	if raw == "" {
+		return ""
+	}
+	var payload struct {
+		Delta json.RawMessage `json:"delta"`
+	}
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil || len(payload.Delta) == 0 {
+		return ""
+	}
+	var text string
+	if err := json.Unmarshal(payload.Delta, &text); err == nil {
+		return text
+	}
+	var obj struct {
+		Text    string `json:"text"`
+		Summary string `json:"summary"`
+	}
+	if err := json.Unmarshal(payload.Delta, &obj); err == nil {
+		if obj.Text != "" {
+			return obj.Text
+		}
+		return obj.Summary
+	}
+	return ""
+}
+
 func (s *streamState) emitReasoning(state *streamOutputItem, item *responses.ResponseOutputItemUnion) error {
 	if state.emitted {
 		return nil
@@ -555,6 +683,16 @@ func (s *streamState) emitReasoning(state *streamOutputItem, item *responses.Res
 		state.index = s.reservePart()
 	}
 	state.emitted = true
+	if state.reasoningStreamed {
+		if err := s.emit(llm.PartDelta{
+			Index:   state.index,
+			Kind:    llm.PartTypeReasoning,
+			Replace: true,
+			Text:    "",
+		}); err != nil {
+			return err
+		}
+	}
 	if err := s.emit(llm.PartStart{Index: state.index, Part: part}); err != nil {
 		return err
 	}

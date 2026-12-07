@@ -253,3 +253,63 @@ func TestConformance_ImageInput(t *testing.T) {
 		},
 	)
 }
+
+// TestConformance_LiveReasoningStreaming proves Generate and Stream agree when
+// live reasoning summary and raw reasoning text deltas are streamed before
+// output_item.done.
+func TestConformance_LiveReasoningStreaming(t *testing.T) {
+	usage := llm.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15, ReasoningTokens: 1, CachedTokens: 3}
+	reasoning := reasoningItem("rs_1", "considering", "enc_1", "completed")
+	message := messageItem("msg_1", "done")
+	response := responseFixture([]any{reasoning, message}, "completed")
+
+	llmtest.Run(t, func(t *testing.T) llm.Model {
+		return newTestModel(t, responsesHandler(t, response,
+			responseCreatedEvent(responseFixture(nil, "in_progress")),
+			outputItemAddedEvent(1, 0, reasoningItem("rs_1", "", "", "in_progress")),
+			map[string]any{
+				"type":            "response.reasoning_summary_text.delta",
+				"sequence_number": 2,
+				"item_id":         "rs_1",
+				"output_index":    0,
+				"summary_index":   0,
+				"delta":           "considering",
+			},
+			map[string]any{
+				"type":            "response.reasoning_text.delta",
+				"sequence_number": 3,
+				"item_id":         "rs_1",
+				"output_index":    0,
+				"content_index":   0,
+				"delta":           "internal trace",
+			},
+			map[string]any{
+				"type":            "response.reasoning_text.done",
+				"sequence_number": 4,
+				"item_id":         "rs_1",
+				"output_index":    0,
+				"content_index":   0,
+				"text":            "internal trace",
+			},
+			outputItemDoneEvent(5, 0, reasoning),
+			outputItemAddedEvent(6, 1, messageItem("msg_1", "")),
+			contentPartAddedEvent(7, 1, 0, "msg_1", ""),
+			textDeltaEvent(8, 1, 0, "msg_1", "done"),
+			textDoneEvent(9, 1, 0, "msg_1", "done"),
+			contentPartDoneEvent(10, 1, 0, "msg_1", "done"),
+			outputItemDoneEvent(11, 1, message),
+			responseCompletedEvent(response),
+		))
+	},
+		llmtest.Case{
+			Name:            "LiveReasoningStreaming",
+			Request:         &llm.Request{Messages: []llm.Message{llm.UserMessage("think")}},
+			Text:            "done",
+			Reasoning:       "considering",
+			Usage:           &usage,
+			FinishReason:    llm.FinishReasonStop,
+			RawFinishReason: "completed",
+			Status:          llm.MessageStatusCompleted,
+		},
+	)
+}

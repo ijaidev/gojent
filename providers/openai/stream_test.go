@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"testing"
 
@@ -87,46 +88,127 @@ func TestStreamEmitsCumulativeArgumentSnapshots(t *testing.T) {
 	}
 }
 
-func TestStreamBuffersReasoningUntilItemDone(t *testing.T) {
+func TestStreamLiveReasoningSummaryDeltas(t *testing.T) {
 	state, events := newTestStreamState(t)
-	final := reasoningItem("rs_1", "thinking", "encrypted-1", "completed")
+	final := map[string]any{
+		"id":     "rs_1",
+		"type":   "reasoning",
+		"status": "completed",
+		"summary": []any{
+			map[string]any{"type": "summary_text", "text": "part one"},
+			map[string]any{"type": "summary_text", "text": "part two"},
+		},
+		"encrypted_content": "encrypted-1",
+	}
 	response := responseFixture([]any{final}, "completed")
 
 	applyStreamEvents(t, state,
 		responseCreatedEvent(responseFixture(nil, "in_progress")),
 		outputItemAddedEvent(1, 0, reasoningItem("rs_1", "", "", "in_progress")),
 		map[string]any{
-			"type":            "response.reasoning_summary_text.delta",
+			"type":            "response.reasoning_summary_part.added",
 			"sequence_number": 2,
 			"item_id":         "rs_1",
 			"output_index":    0,
 			"summary_index":   0,
-			"delta":           "thinking",
+			"part":            map[string]any{"type": "summary_text", "text": ""},
+		},
+		map[string]any{
+			"type":            "response.reasoning_summary_text.delta",
+			"sequence_number": 3,
+			"item_id":         "rs_1",
+			"output_index":    0,
+			"summary_index":   0,
+			"delta":           "part ",
+		},
+		map[string]any{
+			"type":            "response.reasoning_summary_text.delta",
+			"sequence_number": 4,
+			"item_id":         "rs_1",
+			"output_index":    0,
+			"summary_index":   0,
+			"delta":           "one",
+		},
+		map[string]any{
+			"type":            "response.reasoning_summary_text.done",
+			"sequence_number": 5,
+			"item_id":         "rs_1",
+			"output_index":    0,
+			"summary_index":   0,
+			"text":            "part one",
+		},
+		map[string]any{
+			"type":            "response.reasoning_summary_part.done",
+			"sequence_number": 6,
+			"item_id":         "rs_1",
+			"output_index":    0,
+			"summary_index":   0,
+			"part":            map[string]any{"type": "summary_text", "text": "part one"},
+		},
+		map[string]any{
+			"type":            "response.reasoning_summary_part.added",
+			"sequence_number": 7,
+			"item_id":         "rs_1",
+			"output_index":    0,
+			"summary_index":   1,
+			"part":            map[string]any{"type": "summary_text", "text": ""},
+		},
+		map[string]any{
+			"type":            "response.reasoning_summary.delta",
+			"sequence_number": 8,
+			"item_id":         "rs_1",
+			"output_index":    0,
+			"summary_index":   1,
+			"delta":           "part two",
+		},
+		map[string]any{
+			"type":            "response.reasoning_summary.done",
+			"sequence_number": 9,
+			"item_id":         "rs_1",
+			"output_index":    0,
+			"summary_index":   1,
+			"text":            "part two",
 		},
 	)
+
+	var liveDeltas []string
 	for _, event := range drainStreamEvents(events) {
-		if _, ok := event.(llm.PartStart); ok {
-			t.Fatalf("reasoning started before the item finished: %T", event)
+		switch value := event.(type) {
+		case llm.PartStart:
+			t.Fatalf("reasoning started before output_item.done: %+v", value)
+		case llm.PartDelta:
+			if value.Kind != llm.PartTypeReasoning || value.Replace {
+				t.Fatalf("unexpected delta before done: %+v", value)
+			}
+			liveDeltas = append(liveDeltas, value.Text)
 		}
+	}
+	if len(liveDeltas) != 3 || liveDeltas[0] != "part " || liveDeltas[1] != "one" || liveDeltas[2] != "\npart two" {
+		t.Fatalf("live deltas = %q, want [\"part \" \"one\" \"\\npart two\"]", liveDeltas)
 	}
 
 	applyStreamEvents(t, state,
-		outputItemDoneEvent(3, 0, final),
+		outputItemDoneEvent(10, 0, final),
 		responseCompletedEvent(response),
 	)
 	if err := state.finish(); err != nil {
 		t.Fatalf("finish: %v", err)
 	}
 
-	var started, ended bool
-	for _, event := range drainStreamEvents(events) {
+	doneEvents := drainStreamEvents(events)
+	var sawReplaceClear, started, ended bool
+	for _, event := range doneEvents {
 		switch value := event.(type) {
+		case llm.PartDelta:
+			if value.Kind == llm.PartTypeReasoning && value.Replace && value.Text == "" && !started {
+				sawReplaceClear = true
+			}
 		case llm.PartStart:
 			if value.Index != 0 {
 				t.Fatalf("reasoning index = %d", value.Index)
 			}
 			part, ok := value.Part.(*llm.ReasoningPart)
-			if !ok || len(part.Summary) != 1 || part.Summary[0] != "thinking" {
+			if !ok || part.Text != "" || len(part.Summary) != 2 || part.Summary[0] != "part one" || part.Summary[1] != "part two" {
 				t.Fatalf("part = %+v", value.Part)
 			}
 			started = true
@@ -134,8 +216,129 @@ func TestStreamBuffersReasoningUntilItemDone(t *testing.T) {
 			ended = true
 		}
 	}
-	if !started || !ended {
-		t.Fatalf("started = %v ended = %v", started, ended)
+	if !sawReplaceClear || !started || !ended {
+		t.Fatalf("sawReplaceClear=%v started=%v ended=%v", sawReplaceClear, started, ended)
+	}
+}
+
+func TestStreamLiveReasoningTextDeltasAndReplay(t *testing.T) {
+	final := reasoningItem("rs_1", "concise summary", "encrypted-1", "completed")
+	message := messageItem("msg_1", "final answer")
+	response := responseFixture([]any{final, message}, "completed")
+
+	model := newTestModel(t, responsesHandler(t, response,
+		responseCreatedEvent(responseFixture(nil, "in_progress")),
+		outputItemAddedEvent(1, 0, reasoningItem("rs_1", "", "", "in_progress")),
+		map[string]any{
+			"type":            "response.reasoning_text.delta",
+			"sequence_number": 2,
+			"item_id":         "rs_1",
+			"output_index":    0,
+			"content_index":   0,
+			"delta":           "raw thought ",
+		},
+		map[string]any{
+			"type":            "response.reasoning_text.delta",
+			"sequence_number": 3,
+			"item_id":         "rs_1",
+			"output_index":    0,
+			"content_index":   0,
+			"delta":           "trace",
+		},
+		map[string]any{
+			"type":            "response.reasoning_text.done",
+			"sequence_number": 4,
+			"item_id":         "rs_1",
+			"output_index":    0,
+			"content_index":   0,
+			"text":            "raw thought trace",
+		},
+		outputItemDoneEvent(5, 0, final),
+		outputItemAddedEvent(6, 1, messageItem("msg_1", "")),
+		contentPartAddedEvent(7, 1, 0, "msg_1", ""),
+		textDeltaEvent(8, 1, 0, "msg_1", "final answer"),
+		textDoneEvent(9, 1, 0, "msg_1", "final answer"),
+		contentPartDoneEvent(10, 1, 0, "msg_1", "final answer"),
+		outputItemDoneEvent(11, 1, message),
+		responseCompletedEvent(response),
+	))
+
+	stream, err := model.Stream(context.Background(), &llm.Request{
+		Messages: []llm.Message{llm.UserMessage("hi")},
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer func() { _ = stream.Close() }()
+
+	assembler := llm.NewAssembler(llm.RoleAssistant)
+	var streamedRaw []string
+	for {
+		event, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Recv: %v", err)
+		}
+		if delta, ok := event.(llm.PartDelta); ok && delta.Kind == llm.PartTypeReasoning && !delta.Replace {
+			streamedRaw = append(streamedRaw, delta.Text)
+		}
+		if err := assembler.Apply(event); err != nil {
+			t.Fatalf("Apply(%T): %v", event, err)
+		}
+	}
+	if len(streamedRaw) != 2 || streamedRaw[0] != "raw thought " || streamedRaw[1] != "trace" {
+		t.Fatalf("streamedRaw = %q", streamedRaw)
+	}
+
+	assembled, err := assembler.Finish()
+	if err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	generated, err := model.Generate(context.Background(), &llm.Request{
+		Messages: []llm.Message{llm.UserMessage("hi")},
+	})
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+
+	if len(assembled.Message.Content) != 2 {
+		t.Fatalf("content = %+v", assembled.Message.Content)
+	}
+	reasoning, ok := assembled.Message.Content[0].(*llm.ReasoningPart)
+	if !ok {
+		t.Fatalf("part 0 = %T", assembled.Message.Content[0])
+	}
+	if reasoning.Text != "" {
+		t.Fatalf("reasoning.Text = %q, want empty after Replace reset", reasoning.Text)
+	}
+	if len(reasoning.Summary) != 1 || reasoning.Summary[0] != "concise summary" {
+		t.Fatalf("reasoning.Summary = %v", reasoning.Summary)
+	}
+	state, err := stateOf(reasoning)
+	if err != nil {
+		t.Fatalf("stateOf: %v", err)
+	}
+	if state.ItemID != "rs_1" || state.EncryptedContent != "encrypted-1" || state.Status != "completed" {
+		t.Fatalf("state = %+v", state)
+	}
+
+	// Verify replay succeeds through convertInput/inputReasoning and matches Generate.
+	genReasoning := generated.Message.Content[0].(*llm.ReasoningPart)
+	if genReasoning.Text != reasoning.Text || len(genReasoning.Summary) != len(reasoning.Summary) {
+		t.Fatalf("generate vs stream reasoning mismatch: %+v vs %+v", genReasoning, reasoning)
+	}
+	items, err := convertInput([]llm.Message{
+		llm.UserMessage("hi"),
+		assembled.Message,
+		llm.UserMessage("follow up"),
+	})
+	if err != nil {
+		t.Fatalf("convertInput replay: %v", err)
+	}
+	if len(items) < 2 || items[1].OfReasoning == nil || items[1].OfReasoning.ID != "rs_1" {
+		t.Fatalf("replayed items = %+v", items)
 	}
 }
 
@@ -301,13 +504,110 @@ func TestStreamErrorEvent(t *testing.T) {
 }
 
 func TestStreamRejectsUnknownEvent(t *testing.T) {
-	err := streamErrorForEvents(t, map[string]any{
-		"type":            "response.future.event",
-		"sequence_number": 0,
+	message := messageItem("msg_1", "hello")
+	response := responseFixture([]any{message}, "completed")
+
+	model := newTestModel(t, func(w http.ResponseWriter, r *http.Request) {
+		writeSSE(t, w,
+			responseCreatedEvent(responseFixture(nil, "in_progress")),
+			map[string]any{
+				"type":            "response.future.event",
+				"sequence_number": 1,
+				"detail":          "additive",
+			},
+			outputItemAddedEvent(2, 0, messageItem("msg_1", "")),
+			contentPartAddedEvent(3, 0, 0, "msg_1", ""),
+			textDeltaEvent(4, 0, 0, "msg_1", "hello"),
+			textDoneEvent(5, 0, 0, "msg_1", "hello"),
+			contentPartDoneEvent(6, 0, 0, "msg_1", "hello"),
+			outputItemDoneEvent(7, 0, message),
+			responseCompletedEvent(response),
+		)
 	})
-	if !errors.Is(err, llm.ErrUnsupported) {
-		t.Fatalf("err = %v, want ErrUnsupported", err)
+
+	stream, err := model.Stream(context.Background(), &llm.Request{
+		Messages: []llm.Message{llm.UserMessage("hi")},
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
 	}
+	defer func() { _ = stream.Close() }()
+
+	assembler := llm.NewAssembler(llm.RoleAssistant)
+	var providerEvents []llm.ProviderEvent
+	for {
+		event, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Recv: %v", err)
+		}
+		if pe, ok := event.(llm.ProviderEvent); ok {
+			providerEvents = append(providerEvents, pe)
+		}
+		if err := assembler.Apply(event); err != nil {
+			t.Fatalf("Apply(%T): %v", event, err)
+		}
+	}
+
+	if len(providerEvents) != 1 {
+		t.Fatalf("providerEvents = %d, want 1", len(providerEvents))
+	}
+	if providerEvents[0].Provider != providerName {
+		t.Fatalf("provider = %q, want %q", providerEvents[0].Provider, providerName)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(providerEvents[0].Raw, &decoded); err != nil {
+		t.Fatalf("decode raw ProviderEvent: %v", err)
+	}
+	if decoded["type"] != "response.future.event" || decoded["detail"] != "additive" {
+		t.Fatalf("decoded ProviderEvent = %+v", decoded)
+	}
+
+	assembled, err := assembler.Finish()
+	if err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	if assembled.Message.Text() != "hello" {
+		t.Fatalf("text = %q, want hello", assembled.Message.Text())
+	}
+
+	// Audio output and malformed payloads must still fail closed.
+	t.Run("audio output fails closed", func(t *testing.T) {
+		for _, eventType := range []string{"response.audio.delta", "response.audio.future"} {
+			err := streamErrorForEvents(t,
+				responseCreatedEvent(responseFixture(nil, "in_progress")),
+				map[string]any{"type": eventType, "sequence_number": 1, "delta": "AAAA"},
+			)
+			if !errors.Is(err, llm.ErrUnsupported) {
+				t.Fatalf("%s: err = %v, want ErrUnsupported", eventType, err)
+			}
+		}
+	})
+
+	t.Run("malformed payload fails closed", func(t *testing.T) {
+		model := newTestModel(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("event: response.created\ndata: {not valid json\n\n"))
+		})
+		stream, err := model.Stream(context.Background(), &llm.Request{
+			Messages: []llm.Message{llm.UserMessage("hi")},
+		})
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		defer func() { _ = stream.Close() }()
+		for {
+			_, err = stream.Recv()
+			if errors.Is(err, io.EOF) {
+				t.Fatal("malformed payload ended with EOF, want error")
+			}
+			if err != nil {
+				return
+			}
+		}
+	})
 }
 
 func TestStreamRejectsEventAfterTerminal(t *testing.T) {

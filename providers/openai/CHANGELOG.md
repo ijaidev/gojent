@@ -12,6 +12,24 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 Changes land here until a release. When cutting a version, move the entries
 under a new `## [x.y.z] - YYYY-MM-DD` heading.
 
+### Added
+
+- Extract non-standard reasoning fields (`reasoning_content` > `reasoning` >
+  `reasoning_details`) in Chat Completions streaming and non-streaming responses
+  and allow reasoning-only truncated turns.
+- Stream live reasoning deltas (`response.reasoning_summary_text.delta`,
+  `response.reasoning_summary.delta`, `response.reasoning_text.delta`) in the
+  Responses adapter while reconciling final summary and replay metadata on
+  completion.
+- Forward unknown additive Responses SSE events as `llm.ProviderEvent` instead
+  of aborting active streams, while continuing to fail closed on audio output,
+  malformed payloads, and post-terminal events.
+
+### Changed
+
+- Accept `ReasoningConfig.IncludeThoughts` in Chat Completions requests instead
+  of returning `llm.ErrUnsupported`.
+
 ## [0.1.1] - 2026-12-02
 
 ### Fixed
