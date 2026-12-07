@@ -12,6 +12,18 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 Changes land here until a release. When cutting a version, move the entries
 under a new `## [x.y.z] - YYYY-MM-DD` heading.
 
+### Changed
+
+- Handle `ping` stream events as no-ops and forward `citations_delta` and
+  unrecognized additive stream or delta events as `llm.ProviderEvent` instead
+  of aborting the stream with `llm.ErrUnsupported`.
+
+### Fixed
+
+- Preserve unsigned thinking blocks in both `Generate` and `Stream` when the
+  stop reason is `max_tokens` or `model_context_window_exceeded`, while still
+  requiring thinking signatures on normal completions.
+
 ## [0.1.1] - 2026-12-02
 
 ### Fixed

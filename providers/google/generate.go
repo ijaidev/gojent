@@ -141,13 +141,15 @@ type incomingPart struct {
 
 // streamPart is the accumulator for one canonical part across chunks.
 type streamPart struct {
-	kind      llm.PartType
-	text      string
-	call      llm.ToolCall
-	rawCallID string
-	file      *llm.FilePart
-	signature []byte
-	started   bool
+	kind        llm.PartType
+	text        string
+	call        llm.ToolCall
+	rawCallID   string
+	file        *llm.FilePart
+	signature   []byte
+	started     bool
+	cumulative  bool
+	incremental bool
 }
 
 // streamState maps Gemini's per-chunk parts onto canonical part indices.
@@ -525,14 +527,32 @@ func (s *streamState) applyText(part *streamPart, slot int, incoming incomingPar
 		Provider: providerDataFor(partProviderState{ThoughtSignature: incoming.signature}),
 	}
 	switch {
-	case incoming.text == part.text:
-	case strings.HasPrefix(incoming.text, part.text):
+	case !part.incremental && len(incoming.text) > len(part.text) && part.text != "" && strings.HasPrefix(incoming.text, part.text):
+		part.cumulative = true
 		event.Replace = true
 		event.Text = incoming.text
 		part.text = incoming.text
+	case incoming.text == part.text:
+		if part.cumulative || incoming.text == "" || (!part.incremental && len(incoming.signature) > 0) {
+			if !part.incremental && len(incoming.signature) > 0 {
+				part.cumulative = true
+			}
+			// Duplicate cumulative snapshot, empty delta, or signature-carrying repeat.
+		} else {
+			part.incremental = true
+			event.Text = incoming.text
+			part.text += incoming.text
+		}
 	case strings.HasPrefix(part.text, incoming.text):
-		// An older snapshot arrived out of order; keep the longer text.
+		if part.cumulative {
+			// An older snapshot arrived out of order; keep the longer text.
+		} else {
+			part.incremental = true
+			event.Text = incoming.text
+			part.text += incoming.text
+		}
 	default:
+		part.incremental = true
 		event.Text = incoming.text
 		part.text += incoming.text
 	}

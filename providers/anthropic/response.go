@@ -17,7 +17,7 @@ func (m *Model) canonicalResponse(message *anthropic.Message) (*llm.Response, er
 		return nil, fmt.Errorf("%w: nil response", llm.ErrInvalidMessage)
 	}
 
-	parts, err := canonicalPartsFromBlocks(message.Content)
+	parts, err := canonicalPartsFromBlocks(message.Content, message.StopReason)
 	if err != nil {
 		return nil, err
 	}
@@ -62,7 +62,7 @@ func (m *Model) canonicalResponse(message *anthropic.Message) (*llm.Response, er
 
 // canonicalPartsFromBlocks converts content blocks in order. Hosted results
 // annotate the server tool call they belong to and add no canonical part.
-func canonicalPartsFromBlocks(blocks []anthropic.ContentBlockUnion) ([]llm.Part, error) {
+func canonicalPartsFromBlocks(blocks []anthropic.ContentBlockUnion, stopReason anthropic.StopReason) ([]llm.Part, error) {
 	parts := make([]llm.Part, 0, len(blocks))
 	for index := range blocks {
 		block := &blocks[index]
@@ -74,7 +74,7 @@ func canonicalPartsFromBlocks(blocks []anthropic.ContentBlockUnion) ([]llm.Part,
 			parts = append(parts, llm.NewTextPart(block.Text))
 
 		case "thinking":
-			if block.Signature == "" {
+			if block.Signature == "" && !allowsUnsignedThinking(stopReason) {
 				return nil, fmt.Errorf("%w: thinking block has no signature", llm.ErrUnsupportedPart)
 			}
 			part := llm.NewReasoningPart(block.Thinking)
@@ -182,6 +182,12 @@ func refusalText(explanation string) string {
 		return text
 	}
 	return "model refused"
+}
+
+// allowsUnsignedThinking reports whether Anthropic may omit a thinking
+// signature because generation stopped before the thinking block completed.
+func allowsUnsignedThinking(reason anthropic.StopReason) bool {
+	return reason == anthropic.StopReasonMaxTokens || reason == anthropic.StopReasonModelContextWindowExceeded
 }
 
 // mapStopReason maps Anthropic stop reasons to canonical reasons and message

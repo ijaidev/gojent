@@ -1222,6 +1222,34 @@ func TestReasoningConfiguration(t *testing.T) {
 			t.Errorf("thinkingLevel = %v", thinking["thinkingLevel"])
 		}
 	})
+
+	t.Run("include thoughts only", func(t *testing.T) {
+		var captured map[string]any
+		m := newModel(t, func(w http.ResponseWriter, r *http.Request) {
+			captured = readBody(t, r)
+			writeJSON(t, w, map[string]any{"candidates": []map[string]any{{
+				"content": map[string]any{"role": "model", "parts": []map[string]any{{"text": "ok"}}},
+			}}})
+		})
+		include := true
+		_, err := m.Generate(context.Background(), &llm.Request{
+			Messages:  []llm.Message{llm.UserMessage("go")},
+			Reasoning: &llm.ReasoningConfig{IncludeThoughts: &include},
+		})
+		if err != nil {
+			t.Fatalf("Generate: %v", err)
+		}
+		thinking := captured["generationConfig"].(map[string]any)["thinkingConfig"].(map[string]any)
+		if thinking["includeThoughts"] != true {
+			t.Errorf("includeThoughts = %v, want true", thinking["includeThoughts"])
+		}
+		if thinking["thinkingLevel"] != nil {
+			t.Errorf("thinkingLevel = %v, want unset", thinking["thinkingLevel"])
+		}
+		if thinking["thinkingBudget"] != nil {
+			t.Errorf("thinkingBudget = %v, want unset", thinking["thinkingBudget"])
+		}
+	})
 }
 
 func TestResponseFormats(t *testing.T) {
@@ -1520,4 +1548,103 @@ func TestStream_ContextCancellation(t *testing.T) {
 		break
 	}
 	_ = stream.Close()
+}
+
+func TestStream_IncrementalAndCumulativePrefixHandling(t *testing.T) {
+	tests := []struct {
+		name       string
+		thought    bool
+		chunks     []string
+		want       string
+		cumulative bool
+	}{
+		{
+			name:   "repeated identical text chunks",
+			chunks: []string{"a", "a"},
+			want:   "aa",
+		},
+		{
+			name:   "shorter prefix indentation text chunks",
+			chunks: []string{"  ", " "},
+			want:   "   ",
+		},
+		{
+			name:   "shorter prefix token text chunks",
+			chunks: []string{"hello ", "h"},
+			want:   "hello h",
+		},
+		{
+			name:    "repeated identical reasoning chunks",
+			thought: true,
+			chunks:  []string{"a", "a"},
+			want:    "aa",
+		},
+		{
+			name:    "shorter prefix indentation reasoning chunks",
+			thought: true,
+			chunks:  []string{"  ", " "},
+			want:    "   ",
+		},
+		{
+			name:    "shorter prefix token reasoning chunks",
+			thought: true,
+			chunks:  []string{"hello ", "h"},
+			want:    "hello h",
+		},
+		{
+			name:       "genuine cumulative snapshots with duplicate and out-of-order",
+			chunks:     []string{"Hel", "Hello", "Hello!", "Hello!", "Hello"},
+			want:       "Hello!",
+			cumulative: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newModel(t, func(w http.ResponseWriter, _ *http.Request) {
+				sseChunks := make([]map[string]any, 0, len(tc.chunks))
+				for i, text := range tc.chunks {
+					part := map[string]any{"text": text}
+					if tc.thought {
+						part["thought"] = true
+					}
+					finish := ""
+					if i == len(tc.chunks)-1 {
+						finish = "STOP"
+					}
+					sseChunks = append(sseChunks, streamCandidate([]map[string]any{part}, finish, nil))
+				}
+				writeSSE(t, w, sseChunks...)
+			})
+
+			stream, err := m.Stream(context.Background(), &llm.Request{Messages: []llm.Message{llm.UserMessage("hi")}})
+			if err != nil {
+				t.Fatalf("Stream: %v", err)
+			}
+			events := collectStream(t, stream)
+			var replaces int
+			for _, event := range events {
+				if delta, ok := event.(llm.PartDelta); ok && delta.Replace {
+					replaces++
+				}
+			}
+			if !tc.cumulative && replaces != 0 {
+				t.Errorf("Replace deltas = %d, want 0", replaces)
+			}
+			if tc.cumulative && replaces == 0 {
+				t.Errorf("Replace deltas = 0, want >0 for cumulative snapshots")
+			}
+
+			assembled := assembleEvents(t, events)
+			var got string
+			if tc.thought {
+				got = reasoningText(assembled.Message)
+			} else {
+				got = assembled.Message.Text()
+			}
+			if got != tc.want {
+				t.Errorf("got = %q, want %q", got, tc.want)
+			}
+		})
+	}
 }

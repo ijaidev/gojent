@@ -73,7 +73,7 @@ func (s *streamState) apply(event anthropic.MessageStreamEventUnion) error {
 		return s.startBlock(event.Index, event.ContentBlock)
 
 	case "content_block_delta":
-		return s.applyDelta(event.Index, event.Delta)
+		return s.applyDelta(event.Index, event.Delta, event.RawJSON())
 
 	case "content_block_stop":
 		return s.stopBlock(event.Index)
@@ -87,9 +87,22 @@ func (s *streamState) apply(event anthropic.MessageStreamEventUnion) error {
 	case "message_stop":
 		return nil
 
+	case "ping":
+		return nil
+
 	default:
-		return fmt.Errorf("%w: anthropic stream event %q", llm.ErrUnsupported, event.Type)
+		return s.emitProviderEvent(event.RawJSON())
 	}
+}
+
+func (s *streamState) emitProviderEvent(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	return s.emit(llm.ProviderEvent{
+		Provider: providerName,
+		Raw:      json.RawMessage(raw),
+	})
 }
 
 func (s *streamState) startMessage(message anthropic.Message) error {
@@ -199,7 +212,7 @@ func (s *streamState) startToolCall(index int64, block anthropic.ContentBlockSta
 	return s.emit(llm.PartStart{Index: partIndex, Part: llm.NewToolCallPart(call)})
 }
 
-func (s *streamState) applyDelta(blockIndex int64, delta anthropic.MessageStreamEventUnionDelta) error {
+func (s *streamState) applyDelta(blockIndex int64, delta anthropic.MessageStreamEventUnionDelta, rawEvent string) error {
 	partIndex, ok := s.byBlock[blockIndex]
 	if !ok {
 		return fmt.Errorf("%w: delta for unknown block %d", llm.ErrInvalidPart, blockIndex)
@@ -256,10 +269,10 @@ func (s *streamState) applyDelta(blockIndex int64, delta anthropic.MessageStream
 		})
 
 	case "citations_delta":
-		return fmt.Errorf("%w: anthropic citations", llm.ErrUnsupported)
+		return s.emitProviderEvent(rawEvent)
 
 	default:
-		return fmt.Errorf("%w: anthropic delta %q", llm.ErrUnsupported, delta.Type)
+		return s.emitProviderEvent(rawEvent)
 	}
 }
 
@@ -360,7 +373,7 @@ func (s *streamState) finish() error {
 		if part == nil {
 			return fmt.Errorf("%w: missing part at index %d", llm.ErrInvalidMessage, index)
 		}
-		if part.kind == llm.PartTypeReasoning && !part.redacted && part.signature == "" {
+		if part.kind == llm.PartTypeReasoning && !part.redacted && part.signature == "" && !allowsUnsignedThinking(s.stopReason) {
 			return fmt.Errorf("%w: thinking block %d has no signature", llm.ErrUnsupportedPart, index)
 		}
 		if !s.ended[index] {
