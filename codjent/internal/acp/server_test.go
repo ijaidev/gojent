@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1093,5 +1095,456 @@ func TestDynamicReasoningLevelsPerModelAndResetOnModelSwitch(t *testing.T) {
 	}
 	if got := strings.Join(optionValues(switchedThought), ","); got != "default,low,high" {
 		t.Fatalf("thought_level options after switch = %q, want default,low,high", got)
+	}
+}
+
+type slowChunkWriter struct {
+	inner     io.Writer
+	blockOnce sync.Once
+	blocked   chan struct{}
+	release   chan struct{}
+}
+
+func (w *slowChunkWriter) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte(`"agent_message_chunk"`)) {
+		w.blockOnce.Do(func() {
+			close(w.blocked)
+			<-w.release
+		})
+	}
+	return w.inner.Write(p)
+}
+
+type gatedDeltaModel struct {
+	totalDeltas int
+	probeReady  chan struct{}
+}
+
+func (m *gatedDeltaModel) ModelID() string { return "mock-1" }
+func (m *gatedDeltaModel) Info() llm.Info {
+	return llm.Info{
+		Provider: "mock",
+		Model:    "mock-1",
+		Features: llm.Features{Streaming: true, Tools: true},
+	}
+}
+
+func (m *gatedDeltaModel) Generate(context.Context, *llm.Request) (*llm.Response, error) {
+	return nil, fmt.Errorf("unexpected Generate call")
+}
+
+func (m *gatedDeltaModel) Stream(ctx context.Context, _ *llm.Request) (llm.Stream, error) {
+	return &gatedDeltaStream{
+		ctx:        ctx,
+		total:      m.totalDeltas,
+		probeReady: m.probeReady,
+	}, nil
+}
+
+type gatedDeltaStream struct {
+	ctx        context.Context
+	total      int
+	probeReady chan struct{}
+	index      int
+	sentStart  bool
+	sentEnd    bool
+}
+
+func (s *gatedDeltaStream) Close() error { return nil }
+
+func (s *gatedDeltaStream) Recv() (llm.StreamEvent, error) {
+	if !s.sentStart {
+		s.sentStart = true
+		return llm.MessageStart{ID: "msg_slow", Model: "mock-1"}, nil
+	}
+	if s.index == 1 && s.probeReady != nil {
+		select {
+		case <-s.probeReady:
+		case <-s.ctx.Done():
+			return nil, s.ctx.Err()
+		}
+	}
+	if s.index < s.total {
+		delta := fmt.Sprintf("d%04d ", s.index)
+		s.index++
+		return llm.PartDelta{Index: 0, Kind: llm.PartTypeText, Text: delta}, nil
+	}
+	if !s.sentEnd {
+		s.sentEnd = true
+		return llm.MessageEnd{
+			FinishReason: llm.FinishReasonStop,
+			Usage:        llm.Usage{PromptTokens: 5, CompletionTokens: 15, TotalTokens: 20},
+		}, nil
+	}
+	return nil, io.EOF
+}
+
+func TestPromptSlowSubscriberReconnectsWithoutLoss(t *testing.T) {
+	const totalDeltas = 1500
+	firstBlocked := make(chan struct{})
+	releaseWriter := make(chan struct{})
+	probeReady := make(chan struct{})
+
+	store, err := sqlite.New(context.Background(), filepath.Join(t.TempDir(), "codjent.db"))
+	if err != nil {
+		t.Fatalf("sqlite.New: %v", err)
+	}
+	registry, err := provider.NewRegistry(&testProvider{
+		info: provider.Info{
+			ID:           "mock",
+			Name:         "Mock",
+			DefaultModel: "mock-1",
+			Models:       []provider.ModelInfo{{ID: "mock-1", Name: "Mock One"}},
+		},
+		newModel: func() llm.Model {
+			return &gatedDeltaModel{totalDeltas: totalDeltas, probeReady: probeReady}
+		},
+	})
+	if err != nil {
+		t.Fatalf("provider.NewRegistry: %v", err)
+	}
+	service, err := app.New(app.Config{
+		Store:             store,
+		Models:            registry,
+		Workspace:         t.TempDir(),
+		DefaultProvider:   "mock",
+		DefaultModel:      "mock-1",
+		DefaultAccessMode: app.AccessFull,
+		MaxSteps:          10,
+	})
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
+
+	inReader, inWriter := io.Pipe()
+	outReader, outWriter := io.Pipe()
+	writer := &slowChunkWriter{
+		inner:   outWriter,
+		blocked: firstBlocked,
+		release: releaseWriter,
+	}
+	logs := &lockedBuffer{}
+	server, err := New(service, inReader, writer, WithLogger(log.New(logs, "", 0)))
+	if err != nil {
+		t.Fatalf("acp.New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	h := &harness{
+		t:        t,
+		service:  service,
+		server:   server,
+		in:       inWriter,
+		out:      outWriter,
+		done:     make(chan error, 1),
+		readErr:  make(chan error, 1),
+		messages: make(chan map[string]any, 2048),
+		logs:     logs,
+	}
+	go func() {
+		h.done <- server.Serve(ctx)
+		cancel()
+	}()
+	reader := bufio.NewReader(outReader)
+	go func() {
+		for {
+			line, readErr := reader.ReadBytes('\n')
+			if len(line) > 0 {
+				var message map[string]any
+				if unmarshalErr := json.Unmarshal(line, &message); unmarshalErr != nil {
+					h.readErr <- fmt.Errorf("non-JSON stdout frame %q: %w", line, unmarshalErr)
+					return
+				}
+				h.messages <- message
+			}
+			if readErr != nil {
+				h.readErr <- readErr
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-releaseWriter:
+		default:
+			close(releaseWriter)
+		}
+		if err := h.stop(); err != nil {
+			t.Errorf("harness.stop: %v", err)
+		}
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer closeCancel()
+		if err := service.Close(closeCtx); err != nil {
+			t.Errorf("service.Close: %v", err)
+		}
+	})
+
+	initializeHarness(t, h)
+	sessionID := createSession(t, h, 2, t.TempDir(), nil)
+
+	resp, _ := h.call(3, "session/prompt", map[string]any{
+		"sessionId": sessionID,
+		"prompt":    []any{map[string]any{"type": "text", "text": "stream many deltas"}},
+	})
+	_ = resultOf(t, resp)
+
+	// Wait until streamRun is blocked writing the first agent_message_chunk.
+	select {
+	case <-firstBlocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for slowChunkWriter to block")
+	}
+
+	detail, err := service.GetThread(context.Background(), sessionID)
+	if err != nil {
+		t.Fatalf("GetThread: %v", err)
+	}
+	if detail.ActiveRun == nil {
+		t.Fatal("expected active run while streamRun is blocked")
+	}
+	probeBacklog, probeLive, probeCancel, err := service.Subscribe(detail.ActiveRun.ID, 0)
+	if err != nil {
+		t.Fatalf("probe Subscribe: %v", err)
+	}
+	defer probeCancel()
+
+	// Release the model to emit the remaining 1499 deltas (> maxSubscriberBuffer=1024)
+	// while streamRun is blocked, guaranteeing the ACP live channel overflows and closes.
+	close(probeReady)
+
+	sawProbeDone := false
+	for _, ev := range probeBacklog {
+		if ev.Type == app.EventRunCompleted {
+			sawProbeDone = true
+		}
+	}
+	for !sawProbeDone {
+		select {
+		case ev, ok := <-probeLive:
+			if !ok {
+				sawProbeDone = true
+			} else if ev.Type == app.EventRunCompleted {
+				sawProbeDone = true
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for run to complete via probe subscriber")
+		}
+	}
+
+	// Unblock streamRun so it drains the closed channel, reconnects from lastEventID,
+	// and replays every missed delta in order.
+	close(releaseWriter)
+
+	var (
+		gotText strings.Builder
+		sawIdle bool
+		stopRsn string
+		idleErr any
+	)
+	for !sawIdle {
+		upd := h.nextUpdate("")
+		switch upd["sessionUpdate"] {
+		case "agent_message_chunk":
+			content, _ := upd["content"].(map[string]any)
+			txt, _ := content["text"].(string)
+			gotText.WriteString(txt)
+		case "state_update":
+			if upd["state"] == "idle" {
+				sawIdle = true
+				stopRsn, _ = upd["stopReason"].(string)
+				idleErr = upd["error"]
+			}
+		}
+	}
+	if stopRsn != "end_turn" || idleErr != nil {
+		t.Fatalf("terminal state stopReason=%q error=%v, want end_turn/nil", stopRsn, idleErr)
+	}
+
+	var wantText strings.Builder
+	for i := range totalDeltas {
+		fmt.Fprintf(&wantText, "d%04d ", i)
+	}
+	if gotText.String() != wantText.String() {
+		t.Fatalf("reconstructed text len=%d, want len=%d (first diff near prefix=%q)",
+			gotText.Len(), wantText.Len(), gotText.String()[:min(80, gotText.Len())])
+	}
+}
+
+func TestStreamRunMissingRunFailsCleanlyWithoutHanging(t *testing.T) {
+	h := newHarness(t, func() llm.Model { return mockllm.New("unused") })
+	initializeHarness(t, h)
+	sessionID := createSession(t, h, 2, t.TempDir(), nil)
+
+	sess, rpcErr := h.server.session(sessionID)
+	if rpcErr != nil {
+		t.Fatalf("session: %v", rpcErr)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.server.streamRun(context.Background(), sess, "run_missing", newRunPermissions(false), newRunTerminals())
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("streamRun hung on missing run")
+	}
+
+	upd := h.nextUpdate("state_update")
+	if upd["state"] != "idle" || upd["stopReason"] != "error" {
+		t.Fatalf("missing run state_update = %v, want idle/error", upd)
+	}
+}
+
+func TestCatalogModelEmitsPresetContextWindowForParentAndSubagent(t *testing.T) {
+	const wantContextWindow = 1000000 // claude-sonnet-5-5 in presets/catalog.json
+
+	writeSSE := func(w http.ResponseWriter, events ...map[string]any) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		for _, ev := range events {
+			payload, _ := json.Marshal(ev)
+			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev["type"], payload)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}
+
+	anthropicServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		text := string(body)
+
+		usage := map[string]any{
+			"input_tokens":  100,
+			"output_tokens": 20,
+		}
+		startMsg := func() map[string]any {
+			return map[string]any{
+				"type": "message_start",
+				"message": map[string]any{
+					"id":            "msg_1",
+					"type":          "message",
+					"role":          "assistant",
+					"model":         "claude-sonnet-5-5",
+					"content":       []any{},
+					"stop_reason":   nil,
+					"stop_sequence": nil,
+					"usage":         usage,
+				},
+			}
+		}
+		switch {
+		case strings.Contains(text, `"tool_result"`):
+			writeSSE(w,
+				startMsg(),
+				map[string]any{"type": "content_block_start", "index": 0, "content_block": map[string]any{"type": "text", "text": ""}},
+				map[string]any{"type": "content_block_delta", "index": 0, "delta": map[string]any{"type": "text_delta", "text": "parent complete"}},
+				map[string]any{"type": "content_block_stop", "index": 0},
+				map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": "end_turn"}, "usage": usage},
+				map[string]any{"type": "message_stop"},
+			)
+		case strings.Contains(text, "child context check"):
+			writeSSE(w,
+				startMsg(),
+				map[string]any{"type": "content_block_start", "index": 0, "content_block": map[string]any{"type": "text", "text": ""}},
+				map[string]any{"type": "content_block_delta", "index": 0, "delta": map[string]any{"type": "text_delta", "text": "child complete"}},
+				map[string]any{"type": "content_block_stop", "index": 0},
+				map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": "end_turn"}, "usage": usage},
+				map[string]any{"type": "message_stop"},
+			)
+		default:
+			writeSSE(w,
+				startMsg(),
+				map[string]any{"type": "content_block_start", "index": 0, "content_block": map[string]any{
+					"type":  "tool_use",
+					"id":    "toolu_spawn_1",
+					"name":  "subagent_spawn",
+					"input": map[string]any{},
+				}},
+				map[string]any{"type": "content_block_delta", "index": 0, "delta": map[string]any{
+					"type":         "input_json_delta",
+					"partial_json": `{"profile":"explorer","prompt":"child context check"}`,
+				}},
+				map[string]any{"type": "content_block_stop", "index": 0},
+				map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": "tool_use"}, "usage": usage},
+				map[string]any{"type": "message_stop"},
+			)
+		}
+	}))
+	defer anthropicServer.Close()
+
+	h, cat, _ := newCatalogHarness(t)
+	if _, err := cat.Upsert(context.Background(), "anthropic", provider.ConfigInput{
+		Name:         "Anthropic",
+		Format:       provider.FormatAnthropic,
+		BaseURL:      anthropicServer.URL,
+		DefaultModel: "claude-sonnet-5-5",
+		Models:       []provider.ModelInfo{{ID: "claude-sonnet-5-5", Name: "Claude Sonnet 5.5"}},
+		APIKey:       "test-key",
+	}); err != nil {
+		t.Fatalf("cat.Upsert: %v", err)
+	}
+
+	initializeHarness(t, h)
+	sessionID := createSession(t, h, 2, t.TempDir(), nil)
+
+	resp, _ := h.call(3, "session/prompt", map[string]any{
+		"sessionId": sessionID,
+		"prompt":    []any{map[string]any{"type": "text", "text": "spawn a child"}},
+	})
+	_ = resultOf(t, resp)
+
+	var (
+		childSessionID string
+		parentSizes    []int
+		childSizes     []int
+		sawParentIdle  bool
+	)
+	for !sawParentIdle {
+		frame := h.next()
+		if frame["method"] != "session/update" {
+			continue
+		}
+		params, _ := frame["params"].(map[string]any)
+		sid, _ := params["sessionId"].(string)
+		upd, _ := params["update"].(map[string]any)
+		switch upd["sessionUpdate"] {
+		case "subagent_update":
+			if sid == sessionID {
+				if cid, _ := upd["sessionId"].(string); cid != "" {
+					childSessionID = cid
+				}
+			}
+		case "usage_update":
+			sizeVal, _ := upd["size"].(float64)
+			if sid == sessionID {
+				parentSizes = append(parentSizes, int(sizeVal))
+			} else if childSessionID != "" && sid == childSessionID {
+				childSizes = append(childSizes, int(sizeVal))
+			}
+		case "state_update":
+			if sid == sessionID && upd["state"] == "idle" {
+				sawParentIdle = true
+			}
+		}
+	}
+
+	if len(parentSizes) == 0 {
+		t.Fatal("expected at least one parent usage_update")
+	}
+	for i, size := range parentSizes {
+		if size != wantContextWindow {
+			t.Fatalf("parent usage_update[%d] size = %d, want %d", i, size, wantContextWindow)
+		}
+	}
+	if len(childSizes) == 0 {
+		t.Fatal("expected at least one child usage_update")
+	}
+	for i, size := range childSizes {
+		if size != wantContextWindow {
+			t.Fatalf("child usage_update[%d] size = %d, want %d", i, size, wantContextWindow)
+		}
 	}
 }

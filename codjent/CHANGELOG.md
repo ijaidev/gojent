@@ -11,6 +11,9 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 ### Added
 
+- Default-effort `IncludeThoughts` enablement for reasoning-capable OpenAI Responses and Google Gemini models across parent runs and subagent runs, while leaving non-reasoning models and Anthropic default-effort runs without unsolicited reasoning parameters and automatically stripping unsupported thought/level combinations in `catalog`'s reasoning compatibility wrapper.
+- Slow-subscriber reconnect in ACP `streamRun` (`lastEventID` deduplication and backlog replay when the per-subscriber live channel overflows and closes).
+- Preset catalog `context_window` resolution in `catalog` (`llm.Info.Limits.ContextWindow`) so ACP `usage_update` reports real model context sizes for both parent runs and child subagents.
 - Persisted parent-child thread lineage in SQLite (`parent_thread_id`,
   `subagent_profile`, `subagent_description`, `subagent_branch`, and
   `idx_threads_parent` via additive, idempotent migration), omitting child

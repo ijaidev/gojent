@@ -310,7 +310,11 @@ func (s *Server) streamRun(ctx context.Context, sess *session, runID string, per
 		s.notifyIdle(sess.id, "error", err.Error(), nil)
 		return
 	}
-	defer cancel()
+	defer func() {
+		if cancel != nil {
+			cancel()
+		}
+	}()
 
 	state := runStreamState{
 		server:        s,
@@ -323,8 +327,61 @@ func (s *Server) streamRun(ctx context.Context, sess *session, runID string, per
 		permissions:   permissions,
 		terminals:     terminals,
 	}
+
+	var lastEventID int64
+	processEvent := func(event app.Event) (done, advanced bool) {
+		if event.ID <= lastEventID {
+			return false, false
+		}
+		lastEventID = event.ID
+		return state.handleEvent(event), true
+	}
+
+	reconnect := func() (done, ok bool) {
+		if cancel != nil {
+			cancel()
+			cancel = nil
+		}
+		newBacklog, newLive, newCancel, subErr := s.service.Subscribe(runID, lastEventID)
+		if subErr != nil {
+			state.fail("run event stream closed")
+			return false, false
+		}
+		cancel = newCancel
+		live = newLive
+
+		anyNew := false
+		for _, event := range newBacklog {
+			terminal, handled := processEvent(event)
+			if handled {
+				anyNew = true
+			}
+			if terminal {
+				state.streamTerminalsAfterRun(ctx)
+				return true, true
+			}
+		}
+		if !anyNew {
+			// Guard against an already-closed live channel when no new events
+			// arrived so we never spin in a reconnect loop.
+			select {
+			case event, liveOK := <-live:
+				if !liveOK {
+					state.fail("run event stream closed")
+					return false, false
+				}
+				if terminal, _ := processEvent(event); terminal {
+					state.streamTerminalsAfterRun(ctx)
+					return true, true
+				}
+			default:
+			}
+		}
+		return false, true
+	}
+
 	for _, event := range backlog {
-		if state.handleEvent(event) {
+		if terminal, _ := processEvent(event); terminal {
 			state.streamTerminalsAfterRun(ctx)
 			return
 		}
@@ -337,10 +394,13 @@ func (s *Server) streamRun(ctx context.Context, sess *session, runID string, per
 			return
 		case event, ok := <-live:
 			if !ok {
-				state.fail("run event stream closed")
-				return
+				done, reconnected := reconnect()
+				if done || !reconnected {
+					return
+				}
+				continue
 			}
-			if state.handleEvent(event) {
+			if terminal, _ := processEvent(event); terminal {
 				state.streamTerminalsAfterRun(ctx)
 				return
 			}
@@ -353,10 +413,13 @@ func (s *Server) streamRun(ctx context.Context, sess *session, runID string, per
 			return
 		case event, ok := <-live:
 			if !ok {
-				state.fail("run event stream closed")
-				return
+				done, reconnected := reconnect()
+				if done || !reconnected {
+					return
+				}
+				continue
 			}
-			if state.handleEvent(event) {
+			if terminal, _ := processEvent(event); terminal {
 				state.streamTerminalsAfterRun(ctx)
 				return
 			}

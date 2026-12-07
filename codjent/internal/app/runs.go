@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ijaidev/gojent/codjent/internal/provider"
+	"github.com/ijaidev/gojent/codjent/internal/provider/presets"
 	"github.com/ijaidev/gojent/core/agent"
 	"github.com/ijaidev/gojent/core/llm"
 	"github.com/ijaidev/gojent/core/session"
@@ -749,7 +751,7 @@ func (s *Service) execute(r *run) {
 		Session:   &session.Session{ID: r.thread.ID},
 		Budget:    agent.Budget{MaxSteps: s.maxSteps},
 		Sink:      transcript,
-		Reasoning: reasoningConfig(effectiveReasoning),
+		Reasoning: s.reasoningConfigForModel(r.thread.Provider, r.thread.Model, model, effectiveReasoning),
 	})
 	if err != nil {
 		s.failRun(r, fmt.Errorf("start run: %w", err))
@@ -1003,13 +1005,96 @@ func (s *Service) persistResponse(r *run, resp *agent.Response) ([]string, error
 	return ids, nil
 }
 
-// reasoningConfig maps a thread's persisted level onto run options. An empty
-// level means the agent and provider defaults apply.
-func reasoningConfig(level llm.ReasoningLevel) *llm.ReasoningConfig {
-	if level == "" {
+// reasoningConfigForModel maps a thread's persisted reasoning level and
+// model capabilities onto run options.
+//
+// Explicit non-"none" levels request readable thoughts/summaries; explicit "none"
+// disables reasoning without requesting thoughts. When no level is configured,
+// only known reasoning-capable OpenAI Responses ("openai") and Google Gemini
+// ("google") models request thought summaries so non-reasoning models and
+// Anthropic default-effort runs never receive unsolicited reasoning parameters.
+func (s *Service) reasoningConfigForModel(providerID, modelID string, model llm.Model, level llm.ReasoningLevel) *llm.ReasoningConfig {
+	if level == llm.ReasoningLevelNone {
+		return &llm.ReasoningConfig{Level: llm.ReasoningLevelNone}
+	}
+	if level != "" {
+		include := true
+		return &llm.ReasoningConfig{
+			Level:           level,
+			IncludeThoughts: &include,
+		}
+	}
+	if model == nil {
 		return nil
 	}
-	return &llm.ReasoningConfig{Level: level}
+	wireProvider := model.Info().Provider
+	if wireProvider != "openai" && wireProvider != "google" {
+		return nil
+	}
+	if modelID == "" {
+		modelID = model.ModelID()
+	}
+	if !s.modelSupportsReasoning(providerID, modelID, wireProvider) {
+		return nil
+	}
+	include := true
+	return &llm.ReasoningConfig{IncludeThoughts: &include}
+}
+
+func (s *Service) modelSupportsReasoning(providerID, modelID, wireProvider string) bool {
+	if modelID == "" {
+		return false
+	}
+	if s.models != nil && providerID != "" {
+		for _, info := range s.models.List() {
+			if info.ID != providerID {
+				continue
+			}
+			for _, m := range info.Models {
+				if m.ID == modelID && len(m.ReasoningLevels) > 0 {
+					return true
+				}
+			}
+		}
+	}
+	return presetModelSupportsReasoning(wireProvider, modelID)
+}
+
+var (
+	appEmbeddedPresetsOnce sync.Once
+	appEmbeddedPresets     presets.Catalog
+	appEmbeddedPresetsErr  error
+)
+
+func presetModelSupportsReasoning(wireProvider, modelID string) bool {
+	var format provider.Format
+	switch wireProvider {
+	case "openai":
+		format = provider.FormatOpenAIResponses
+	case "google":
+		format = provider.FormatGoogle
+	default:
+		return false
+	}
+	appEmbeddedPresetsOnce.Do(func() {
+		appEmbeddedPresets, appEmbeddedPresetsErr = presets.Embedded()
+	})
+	if appEmbeddedPresetsErr != nil {
+		return false
+	}
+	for index := range appEmbeddedPresets.Providers {
+		p := &appEmbeddedPresets.Providers[index]
+		if p.Format != format {
+			continue
+		}
+		for mIdx := range p.Models {
+			m := &p.Models[mIdx]
+			if m.ID == modelID {
+				return m.Reasoning || len(m.ReasoningLevels) > 0
+			}
+		}
+	}
+	return false
 }
 
 func requiresApproval(toolName string) bool {

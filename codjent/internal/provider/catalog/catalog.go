@@ -620,39 +620,54 @@ func newModel(ctx context.Context, config provider.Config, modelID string) (llm.
 	if err != nil {
 		return nil, err
 	}
-	return wrapReasoningCompat(model), nil
+	return wrapModel(model, resolveContextWindow(config, modelID)), nil
 }
 
 func wrapReasoningCompat(model llm.Model) llm.Model {
+	return wrapModel(model, 0)
+}
+
+func wrapModel(model llm.Model, contextWindow int) llm.Model {
 	if model == nil {
 		return nil
 	}
 	if streamer, ok := model.(llm.Streamer); ok {
 		return &reasoningCompatStreamer{
-			reasoningCompatModel: reasoningCompatModel{inner: model},
+			reasoningCompatModel: reasoningCompatModel{inner: model, contextWindow: contextWindow},
 			streamer:             streamer,
 		}
 	}
-	return &reasoningCompatModel{inner: model}
+	return &reasoningCompatModel{inner: model, contextWindow: contextWindow}
 }
 
 type reasoningCompatModel struct {
-	inner llm.Model
+	inner         llm.Model
+	contextWindow int
 }
 
 func (m *reasoningCompatModel) ModelID() string { return m.inner.ModelID() }
-func (m *reasoningCompatModel) Info() llm.Info  { return m.inner.Info() }
+
+func (m *reasoningCompatModel) Info() llm.Info {
+	info := m.inner.Info()
+	if m.contextWindow > 0 && info.Limits.ContextWindow <= 0 {
+		info.Limits.ContextWindow = m.contextWindow
+	}
+	return info
+}
 
 func (m *reasoningCompatModel) Generate(ctx context.Context, req *llm.Request) (*llm.Response, error) {
-	resp, err := m.inner.Generate(ctx, req)
-	if err == nil || !errors.Is(err, llm.ErrUnsupported) {
-		return resp, err
+	current := req
+	for {
+		resp, err := m.inner.Generate(ctx, current)
+		if err == nil || !errors.Is(err, llm.ErrUnsupported) {
+			return resp, err
+		}
+		fallback, ok := fallbackReasoningRequest(current)
+		if !ok {
+			return resp, err
+		}
+		current = fallback
 	}
-	fallback, ok := fallbackReasoningRequest(req)
-	if !ok {
-		return resp, err
-	}
-	return m.inner.Generate(ctx, fallback)
 }
 
 type reasoningCompatStreamer struct {
@@ -661,36 +676,133 @@ type reasoningCompatStreamer struct {
 }
 
 func (m *reasoningCompatStreamer) Stream(ctx context.Context, req *llm.Request) (llm.Stream, error) {
-	stream, err := m.streamer.Stream(ctx, req)
-	if err == nil || !errors.Is(err, llm.ErrUnsupported) {
-		return stream, err
+	current := req
+	for {
+		stream, err := m.streamer.Stream(ctx, current)
+		if err == nil || !errors.Is(err, llm.ErrUnsupported) {
+			return stream, err
+		}
+		fallback, ok := fallbackReasoningRequest(current)
+		if !ok {
+			return stream, err
+		}
+		current = fallback
 	}
-	fallback, ok := fallbackReasoningRequest(req)
-	if !ok {
-		return stream, err
-	}
-	return m.streamer.Stream(ctx, fallback)
 }
 
 // fallbackReasoningRequest degrades catalog-advertised effort levels (such as
-// "xhigh", "max", or OpenAI "none") only when the underlying provider adapter
-// rejects them with llm.ErrUnsupported before sending a request.
+// "xhigh", "max", or OpenAI "none") or default thought-summary requests only
+// when the underlying provider adapter rejects them with llm.ErrUnsupported
+// before sending a request.
 func fallbackReasoningRequest(req *llm.Request) (*llm.Request, bool) {
-	if req == nil || req.Reasoning == nil || req.Reasoning.Level == "" {
+	if req == nil || req.Reasoning == nil {
 		return nil, false
 	}
 	cloned := req.Clone()
 	switch cloned.Reasoning.Level {
+	case "":
+		if cloned.Reasoning.IncludeThoughts == nil {
+			return nil, false
+		}
+		cloned.Reasoning = nil
+		return cloned, true
 	case llm.ReasoningLevelNone:
 		cloned.Reasoning = nil
 		return cloned, true
 	case llm.ReasoningLevelMinimal, llm.ReasoningLevelLow,
 		llm.ReasoningLevelMedium, llm.ReasoningLevelHigh:
-		return nil, false
+		if cloned.Reasoning.IncludeThoughts == nil {
+			return nil, false
+		}
+		cloned.Reasoning.IncludeThoughts = nil
+		return cloned, true
 	default:
 		cloned.Reasoning.Level = llm.ReasoningLevelHigh
 		return cloned, true
 	}
+}
+
+var (
+	embeddedPresetsOnce    sync.Once
+	embeddedPresetsCatalog presets.Catalog
+	embeddedPresetsErr     error
+)
+
+func cachedEmbeddedPresets() (presets.Catalog, error) {
+	embeddedPresetsOnce.Do(func() {
+		embeddedPresetsCatalog, embeddedPresetsErr = presets.Embedded()
+	})
+	return embeddedPresetsCatalog, embeddedPresetsErr
+}
+
+func resolveContextWindow(config provider.Config, modelID string) int {
+	modelID = strings.TrimSpace(modelID)
+	if modelID == "" {
+		return 0
+	}
+	catalog, err := cachedEmbeddedPresets()
+	if err != nil {
+		return 0
+	}
+
+	base := strings.TrimRight(strings.TrimSpace(config.BaseURL), "/")
+	if base != "" {
+		for index := range catalog.Providers {
+			p := &catalog.Providers[index]
+			if p.Format != config.Format {
+				continue
+			}
+			presetBase := strings.TrimRight(strings.TrimSpace(p.BaseURL), "/")
+			if presetBase != "" && strings.EqualFold(base, presetBase) {
+				if cw := presetModelContextWindow(p, modelID); cw > 0 {
+					return cw
+				}
+			}
+		}
+	}
+
+	if config.ID != "" {
+		for index := range catalog.Providers {
+			p := &catalog.Providers[index]
+			if p.ID == config.ID && p.Format == config.Format {
+				if cw := presetModelContextWindow(p, modelID); cw > 0 {
+					return cw
+				}
+			}
+		}
+	}
+
+	for index := range catalog.Providers {
+		p := &catalog.Providers[index]
+		if p.Format == config.Format {
+			if cw := presetModelContextWindow(p, modelID); cw > 0 {
+				return cw
+			}
+		}
+	}
+
+	resolved := 0
+	for index := range catalog.Providers {
+		cw := presetModelContextWindow(&catalog.Providers[index], modelID)
+		if cw <= 0 {
+			continue
+		}
+		if resolved == 0 {
+			resolved = cw
+		} else if resolved != cw {
+			return 0
+		}
+	}
+	return resolved
+}
+
+func presetModelContextWindow(p *presets.Preset, modelID string) int {
+	for index := range p.Models {
+		if p.Models[index].ID == modelID {
+			return p.Models[index].ContextWindow
+		}
+	}
+	return 0
 }
 
 // headerConfig splits stored headers into the static map and a dynamic

@@ -536,6 +536,13 @@ func (s *Service) subagentRunHooks(
 	model, modelErr := s.models.NewModel(ctx, childThread.Provider, childThread.Model)
 	if modelErr == nil && model != nil {
 		host.setContextWindow(meta.Session.ID, model.Info().Limits.ContextWindow)
+		effectiveReasoning := childThread.ReasoningLevel
+		if effectiveReasoning != "" && !s.validReasoningLevelForModel(childThread.Provider, childThread.Model, effectiveReasoning) {
+			effectiveReasoning = ""
+		}
+		if reasoning := s.reasoningConfigForModel(childThread.Provider, childThread.Model, model, effectiveReasoning); reasoning != nil {
+			model = wrapDefaultReasoning(model, reasoning)
+		}
 	}
 
 	cwd := strings.TrimSpace(meta.Workspace.ResolvedPath)
@@ -670,6 +677,52 @@ func subagentSendRequiresWorktree(subagents *SessionSubagents, rawArguments stri
 		return true
 	}
 	return subagents.SendRequiresWorktreePrepare(input.SubagentID)
+}
+
+func wrapDefaultReasoning(model llm.Model, reasoning *llm.ReasoningConfig) llm.Model {
+	if model == nil || reasoning == nil {
+		return model
+	}
+	if streamer, ok := model.(llm.Streamer); ok {
+		return &defaultReasoningStreamer{
+			defaultReasoningModel: defaultReasoningModel{inner: model, reasoning: reasoning.Clone()},
+			streamer:              streamer,
+		}
+	}
+	return &defaultReasoningModel{inner: model, reasoning: reasoning.Clone()}
+}
+
+type defaultReasoningModel struct {
+	inner     llm.Model
+	reasoning *llm.ReasoningConfig
+}
+
+func (m *defaultReasoningModel) ModelID() string { return m.inner.ModelID() }
+func (m *defaultReasoningModel) Info() llm.Info  { return m.inner.Info() }
+
+func (m *defaultReasoningModel) Generate(ctx context.Context, req *llm.Request) (*llm.Response, error) {
+	return m.inner.Generate(ctx, m.withReasoning(req))
+}
+
+func (m *defaultReasoningModel) withReasoning(req *llm.Request) *llm.Request {
+	if req == nil {
+		return &llm.Request{Reasoning: m.reasoning.Clone()}
+	}
+	if req.Reasoning != nil {
+		return req
+	}
+	cloned := req.Clone()
+	cloned.Reasoning = m.reasoning.Clone()
+	return cloned
+}
+
+type defaultReasoningStreamer struct {
+	defaultReasoningModel
+	streamer llm.Streamer
+}
+
+func (m *defaultReasoningStreamer) Stream(ctx context.Context, req *llm.Request) (llm.Stream, error) {
+	return m.streamer.Stream(ctx, m.withReasoning(req))
 }
 
 func hasToolNamed(tools []tool.Tool, name string) bool {

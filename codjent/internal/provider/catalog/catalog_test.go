@@ -567,3 +567,81 @@ func TestCatalogCreateReservesProviderIDsReferencedByHistoricalThreads(t *testin
 		t.Fatalf("recreated ID = %q, want local-2 (reserved local for historical thread)", recreated.ID)
 	}
 }
+
+func TestResolveContextWindowFromPresets(t *testing.T) {
+	cat, _ := newTestCatalog(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name       string
+		input      provider.ConfigInput
+		modelID    string
+		wantWindow int
+	}{
+		{
+			name: "openai responses preset model",
+			input: provider.ConfigInput{
+				Name:    "OpenAI",
+				Format:  provider.FormatOpenAIResponses,
+				BaseURL: "https://api.openai.com/v1",
+				Models:  []provider.ModelInfo{{ID: "gpt-6.2-astra"}},
+				APIKey:  "test-key",
+			},
+			modelID:    "gpt-6.2-astra",
+			wantWindow: 1050000,
+		},
+		{
+			name: "anthropic preset model via custom gateway",
+			input: provider.ConfigInput{
+				Name:    "Anthropic Proxy",
+				Format:  provider.FormatAnthropic,
+				BaseURL: "https://proxy.example.com/anthropic",
+				Models:  []provider.ModelInfo{{ID: "claude-sonnet-5-5"}},
+				APIKey:  "test-key",
+			},
+			modelID:    "claude-sonnet-5-5",
+			wantWindow: 1000000,
+		},
+		{
+			name: "google preset model",
+			input: provider.ConfigInput{
+				Name:   "Google",
+				Format: provider.FormatGoogle,
+				Models: []provider.ModelInfo{{ID: "gemini-3.8-flash"}},
+				APIKey: "test-key",
+			},
+			modelID:    "gemini-3.8-flash",
+			wantWindow: 1048576,
+		},
+		{
+			name: "unknown model keeps zero context window",
+			input: provider.ConfigInput{
+				Name:   "Custom",
+				Format: provider.FormatOpenAICompletion,
+				Models: []provider.ModelInfo{{ID: "custom-local-model"}},
+				APIKey: "test-key",
+			},
+			modelID:    "custom-local-model",
+			wantWindow: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			created, err := cat.Create(ctx, tc.input)
+			if err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			model, err := cat.NewModel(ctx, created.ID, tc.modelID)
+			if err != nil {
+				t.Fatalf("NewModel: %v", err)
+			}
+			if got := model.Info().Limits.ContextWindow; got != tc.wantWindow {
+				t.Fatalf("ContextWindow = %d, want %d", got, tc.wantWindow)
+			}
+			if !strings.EqualFold(model.ModelID(), tc.modelID) {
+				t.Fatalf("ModelID = %q, want %q", model.ModelID(), tc.modelID)
+			}
+		})
+	}
+}

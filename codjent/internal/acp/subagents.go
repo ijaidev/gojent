@@ -487,8 +487,15 @@ func (b *subagentBridge) handleAgentEvent(ev subagent.Event) {
 		if typed.Usage.TotalTokens == 0 && typed.Usage.PromptTokens == 0 && typed.Usage.CompletionTokens == 0 {
 			return
 		}
+		var resolvedCW int
+		if b.rootSess != nil && b.rootSess.subagents != nil {
+			resolvedCW = b.rootSess.subagents.ContextWindow(child.sessionID)
+		}
 		child.mu.Lock()
 		child.lastUsage = typed.Usage
+		if resolvedCW > 0 {
+			child.contextWindow = resolvedCW
+		}
 		cw := child.contextWindow
 		child.mu.Unlock()
 		used, size := usageCounts(typed.Usage, cw)
