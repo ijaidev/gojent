@@ -141,15 +141,13 @@ type incomingPart struct {
 
 // streamPart is the accumulator for one canonical part across chunks.
 type streamPart struct {
-	kind        llm.PartType
-	text        string
-	call        llm.ToolCall
-	rawCallID   string
-	file        *llm.FilePart
-	signature   []byte
-	started     bool
-	cumulative  bool
-	incremental bool
+	kind      llm.PartType
+	text      string
+	call      llm.ToolCall
+	rawCallID string
+	file      *llm.FilePart
+	signature []byte
+	started   bool
 }
 
 // streamState maps Gemini's per-chunk parts onto canonical part indices.
@@ -163,8 +161,10 @@ type streamState struct {
 	events chan<- llm.StreamEvent
 	model  string
 
-	parts []streamPart
-	slots []int
+	parts       []streamPart
+	slots       []int
+	cumulative  bool
+	incremental bool
 
 	finishReason llm.FinishReason
 	rawFinish    string
@@ -527,32 +527,33 @@ func (s *streamState) applyText(part *streamPart, slot int, incoming incomingPar
 		Provider: providerDataFor(partProviderState{ThoughtSignature: incoming.signature}),
 	}
 	switch {
-	case !part.incremental && len(incoming.text) > len(part.text) && part.text != "" && strings.HasPrefix(incoming.text, part.text):
-		part.cumulative = true
+	case !s.incremental && len(part.text) >= 2 && strings.TrimSpace(part.text) != "" &&
+		len(incoming.text) > len(part.text) && strings.HasPrefix(incoming.text, part.text):
+		s.cumulative = true
 		event.Replace = true
 		event.Text = incoming.text
 		part.text = incoming.text
 	case incoming.text == part.text:
-		if part.cumulative || incoming.text == "" || (!part.incremental && len(incoming.signature) > 0) {
-			if !part.incremental && len(incoming.signature) > 0 {
-				part.cumulative = true
+		if s.cumulative || incoming.text == "" || (!s.incremental && len(incoming.signature) > 0) {
+			if !s.incremental && len(incoming.signature) > 0 {
+				s.cumulative = true
 			}
 			// Duplicate cumulative snapshot, empty delta, or signature-carrying repeat.
 		} else {
-			part.incremental = true
+			s.incremental = true
 			event.Text = incoming.text
 			part.text += incoming.text
 		}
 	case strings.HasPrefix(part.text, incoming.text):
-		if part.cumulative {
+		if s.cumulative {
 			// An older snapshot arrived out of order; keep the longer text.
 		} else {
-			part.incremental = true
+			s.incremental = true
 			event.Text = incoming.text
 			part.text += incoming.text
 		}
 	default:
-		part.incremental = true
+		s.incremental = true
 		event.Text = incoming.text
 		part.text += incoming.text
 	}

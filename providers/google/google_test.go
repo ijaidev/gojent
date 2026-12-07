@@ -1592,6 +1592,21 @@ func TestStream_IncrementalAndCumulativePrefixHandling(t *testing.T) {
 			want:    "hello h",
 		},
 		{
+			name:   "single char prefix extending incremental chunks",
+			chunks: []string{"a", "and"},
+			want:   "aand",
+		},
+		{
+			name:   "markdown heading prefix extending incremental chunks",
+			chunks: []string{"#", "##"},
+			want:   "###",
+		},
+		{
+			name:   "whitespace prefix extending incremental chunks",
+			chunks: []string{" ", "  "},
+			want:   "   ",
+		},
+		{
 			name:       "genuine cumulative snapshots with duplicate and out-of-order",
 			chunks:     []string{"Hel", "Hello", "Hello!", "Hello!", "Hello"},
 			want:       "Hello!",
@@ -1647,4 +1662,26 @@ func TestStream_IncrementalAndCumulativePrefixHandling(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("incremental reasoning stream prevents prefix-extending text from flipping to cumulative", func(t *testing.T) {
+		m := newModel(t, func(w http.ResponseWriter, _ *http.Request) {
+			writeSSE(t, w,
+				streamCandidate([]map[string]any{{"text": "th", "thought": true}}, "", nil),
+				streamCandidate([]map[string]any{{"text": "ink", "thought": true}}, "", nil),
+				streamCandidate([]map[string]any{{"text": "Hel"}}, "", nil),
+				streamCandidate([]map[string]any{{"text": "Hello"}}, "STOP", nil),
+			)
+		})
+		stream, err := m.Stream(context.Background(), &llm.Request{Messages: []llm.Message{llm.UserMessage("hi")}})
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		assembled := assembleEvents(t, collectStream(t, stream))
+		if got := reasoningText(assembled.Message); got != "think" {
+			t.Errorf("reasoning = %q, want think", got)
+		}
+		if got := assembled.Message.Text(); got != "HelHello" {
+			t.Errorf("text = %q, want HelHello", got)
+		}
+	})
 }

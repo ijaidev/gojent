@@ -83,4 +83,11 @@ Capabilities are explicit rather than silently ignored:
 - **`llm.ErrUnsupported`:** When a request asks for something an adapter cannot honor (for example `StrictJSONSchema` on Anthropic, stop sequences on OpenAI Responses, or server-state IDs on stateless adapters), the adapter returns `llm.ErrUnsupported`.
 - **`*llm.Error` and `llm.Kind`:** Provider failures are classified into `KindAuth`, `KindRateLimit`, `KindOverloaded`, `KindInvalid`, `KindContextOverflow`, `KindSafety`, `KindTimeout`, `KindCanceled`, or `KindProvider`. Check `llm.AsError(err)` or `err.Kind` instead of matching vendor error strings; `RetryPolicy` uses `(*llm.Error).Retryable()` automatically.
 
+## Reasoning and streaming behavior
+
+- **OpenAI Chat Completions (`openai.NewChatCompletion`):** Extracts reasoning from `reasoning_content`, `reasoning`, and `reasoning_details` in both streaming deltas and non-streaming messages into canonical `*llm.ReasoningPart` values, supports truncated reasoning-only turns, and accepts `IncludeThoughts` without failing (while keeping outbound Chat Completions replay reasoning-free).
+- **OpenAI Responses (`openai.New`):** Streams reasoning summary and raw reasoning text deltas live while preserving provider item IDs and encrypted reasoning metadata on the final `*llm.ReasoningPart`, and forwards additive/unrecognized SSE events as `llm.ProviderEvent` while still rejecting unsupported output modalities (such as audio), malformed payloads, and post-terminal events.
+- **Anthropic Messages (`anthropic.New`):** Ignores `ping` keepalives, forwards `citations_delta` and unrecognized additive SSE events as `llm.ProviderEvent`, preserves unsigned thinking blocks when a turn ends with `max_tokens` or `model_context_window_exceeded`, and omits unsigned thinking blocks from incomplete assistant messages on subsequent replay while still requiring signatures on completed turns.
+- **Google Gemini (`google.New`):** Distinguishes incremental chunks from cumulative snapshots so repeated or prefix-matching incremental text and thought chunks are preserved without dropping characters, and supports `IncludeThoughts: true` without forcing a level or budget.
+
 See [Extending Gojent](/docs/guides/extending) to build and test a custom `llm.Model`, or inspect `core/llm` on [pkg.go.dev](https://pkg.go.dev/github.com/ijaidev/gojent/core/llm).

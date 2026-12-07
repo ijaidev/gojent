@@ -140,7 +140,7 @@ func TestCanonicalResponseRecordsHostedResult(t *testing.T) {
 		t.Fatalf("recorded type = %q", probe.Type)
 	}
 
-	blocks, err := convertAssistantContent(response.Message.Content)
+	blocks, err := convertAssistantContent(response.Message.Content, response.Message.Status)
 	if err != nil {
 		t.Fatalf("convertAssistantContent: %v", err)
 	}

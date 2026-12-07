@@ -633,6 +633,11 @@ type streamKey struct {
 }
 
 func (s *streamedText) delta(step, index int, text string, replace bool) string {
+	out, _ := s.apply(step, index, text, replace)
+	return out
+}
+
+func (s *streamedText) apply(step, index int, text string, replace bool) (delta string, replaced bool) {
 	if s.parts == nil {
 		s.parts = make(map[streamKey]string)
 	}
@@ -640,21 +645,19 @@ func (s *streamedText) delta(step, index int, text string, replace bool) string 
 	previous := s.parts[key]
 	if replace {
 		if text == previous {
-			return ""
+			return "", false
 		}
 		s.parts[key] = text
 		if strings.HasPrefix(text, previous) {
-			return text[len(previous):]
+			return text[len(previous):], false
 		}
-		// A shorter, unrelated snapshot cannot be expressed as an append. Send
-		// it whole; providers only replace with longer cumulative snapshots.
-		return text
+		return text, previous != ""
 	}
 	if text == "" {
-		return ""
+		return "", false
 	}
 	s.parts[key] = previous + text
-	return text
+	return text, false
 }
 
 func (s *Service) execute(r *run) {
@@ -768,8 +771,13 @@ func (s *Service) execute(r *run) {
 				r.emit(EventTextDelta, TextDeltaEvent{Step: typed.Step, Index: typed.Index, Text: delta})
 			}
 		case agent.ThinkingDelta:
-			if delta := thinking.delta(typed.Step, typed.Index, typed.Text, typed.Replace); delta != "" {
-				r.emit(EventThinkingDelta, ThinkingDeltaEvent{Step: typed.Step, Index: typed.Index, Text: delta})
+			if delta, replaced := thinking.apply(typed.Step, typed.Index, typed.Text, typed.Replace); delta != "" {
+				r.emit(EventThinkingDelta, ThinkingDeltaEvent{
+					Step:    typed.Step,
+					Index:   typed.Index,
+					Text:    delta,
+					Replace: replaced,
+				})
 			}
 		case agent.ToolEnd:
 			// Denials are reported by beforeTool before the runner records

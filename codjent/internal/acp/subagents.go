@@ -28,6 +28,11 @@ type streamTextKey struct {
 }
 
 func (r *streamTextReducer) delta(step, index int, text string, replace bool) string {
+	out, _ := r.apply(step, index, text, replace)
+	return out
+}
+
+func (r *streamTextReducer) apply(step, index int, text string, replace bool) (delta string, replaced bool) {
 	if r.parts == nil {
 		r.parts = make(map[streamTextKey]string)
 	}
@@ -35,19 +40,19 @@ func (r *streamTextReducer) delta(step, index int, text string, replace bool) st
 	previous := r.parts[key]
 	if replace {
 		if text == previous {
-			return ""
+			return "", false
 		}
 		r.parts[key] = text
 		if strings.HasPrefix(text, previous) {
-			return text[len(previous):]
+			return text[len(previous):], false
 		}
-		return text
+		return text, previous != ""
 	}
 	if text == "" {
-		return ""
+		return "", false
 	}
 	r.parts[key] = previous + text
-	return text
+	return text, false
 }
 
 type subagentBridge struct {
@@ -369,15 +374,23 @@ func (b *subagentBridge) handleAgentEvent(ev subagent.Event) {
 
 	case agent.ThinkingDelta:
 		child.mu.Lock()
-		delta := child.thinking.delta(typed.Step, typed.Index, typed.Text, typed.Replace)
+		delta, replaced := child.thinking.apply(typed.Step, typed.Index, typed.Text, typed.Replace)
 		turn := child.turn
 		child.mu.Unlock()
 		if delta == "" {
 			return
 		}
+		messageID := fmt.Sprintf("thought-%s-t%d-%d", child.subagentID, turn, typed.Step)
+		if replaced {
+			b.server.notifySessionUpdate(child.sessionID, map[string]any{
+				"sessionUpdate": "agent_thought",
+				"messageId":     messageID,
+				"content":       []map[string]any{},
+			})
+		}
 		b.server.notifySessionUpdate(child.sessionID, map[string]any{
 			"sessionUpdate": "agent_thought_chunk",
-			"messageId":     fmt.Sprintf("thought-%s-t%d-%d", child.subagentID, turn, typed.Step),
+			"messageId":     messageID,
 			"content": map[string]any{
 				"type": "text",
 				"text": delta,

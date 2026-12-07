@@ -47,11 +47,14 @@ type TextDeltaEvent struct {
 }
 
 // ThinkingDeltaEvent is a chunk of model reasoning. Index is the canonical part
-// index; Step identifies the model exchange it belongs to.
+// index; Step identifies the model exchange it belongs to. Replace is true when
+// Text replaces previously streamed reasoning for that part rather than
+// appending to it.
 type ThinkingDeltaEvent struct {
-	Step  int    `json:"step"`
-	Index int    `json:"index"`
-	Text  string `json:"text"`
+	Step    int    `json:"step"`
+	Index   int    `json:"index"`
+	Text    string `json:"text"`
+	Replace bool   `json:"replace,omitempty"`
 }
 
 // ToolCallEvent announces a complete tool call before execution. Index is the
@@ -150,7 +153,9 @@ func (b *eventBus) emit(eventType string, data any) {
 	}
 	b.events = append(b.events, event)
 	if len(b.events) > maxEventLog {
-		b.events = append([]Event(nil), b.events[len(b.events)-maxEventLog:]...)
+		drop := len(b.events) - maxEventLog
+		clear(b.events[:drop])
+		b.events = b.events[drop:]
 	}
 
 	for id, ch := range b.subs {

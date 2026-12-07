@@ -329,59 +329,86 @@ func (s *Server) streamRun(ctx context.Context, sess *session, runID string, per
 	}
 
 	var lastEventID int64
-	processEvent := func(event app.Event) (done, advanced bool) {
+	processEvent := func(event app.Event) (done, advanced, gapped bool) {
 		if event.ID <= lastEventID {
-			return false, false
+			return false, false, false
+		}
+		if event.ID > lastEventID+1 {
+			return false, false, true
 		}
 		lastEventID = event.ID
-		return state.handleEvent(event), true
+		return state.handleEvent(event), true, false
 	}
 
 	reconnect := func() (done, ok bool) {
-		if cancel != nil {
-			cancel()
-			cancel = nil
-		}
-		newBacklog, newLive, newCancel, subErr := s.service.Subscribe(runID, lastEventID)
-		if subErr != nil {
-			state.fail("run event stream closed")
-			return false, false
-		}
-		cancel = newCancel
-		live = newLive
+		emptyClosedRetries := 0
+		for {
+			if cancel != nil {
+				cancel()
+				cancel = nil
+			}
+			newBacklog, newLive, newCancel, subErr := s.service.Subscribe(runID, lastEventID)
+			if subErr != nil {
+				state.fail("run event stream closed")
+				return false, false
+			}
+			cancel = newCancel
+			live = newLive
 
-		anyNew := false
-		for _, event := range newBacklog {
-			terminal, handled := processEvent(event)
-			if handled {
-				anyNew = true
-			}
-			if terminal {
-				state.streamTerminalsAfterRun(ctx)
-				return true, true
-			}
-		}
-		if !anyNew {
-			// Guard against an already-closed live channel when no new events
-			// arrived so we never spin in a reconnect loop.
-			select {
-			case event, liveOK := <-live:
-				if !liveOK {
-					state.fail("run event stream closed")
+			anyNew := false
+			for _, event := range newBacklog {
+				terminal, handled, gapped := processEvent(event)
+				if gapped {
+					state.fail("run event stream overflowed: missed events")
 					return false, false
 				}
-				if terminal, _ := processEvent(event); terminal {
+				if handled {
+					anyNew = true
+				}
+				if terminal {
 					state.streamTerminalsAfterRun(ctx)
 					return true, true
 				}
+			}
+			select {
+			case event, liveOK := <-live:
+				if !liveOK {
+					if anyNew {
+						emptyClosedRetries = 0
+						continue
+					}
+					if emptyClosedRetries == 0 {
+						// One re-probe catches a transient overflow between an
+						// empty backlog snapshot and reading the live channel.
+						emptyClosedRetries++
+						continue
+					}
+					state.fail("run event stream closed")
+					return false, false
+				}
+				terminal, _, gapped := processEvent(event)
+				if gapped {
+					state.fail("run event stream overflowed: missed events")
+					return false, false
+				}
+				if terminal {
+					state.streamTerminalsAfterRun(ctx)
+					return true, true
+				}
+				return false, true
 			default:
+				return false, true
 			}
 		}
-		return false, true
 	}
 
 	for _, event := range backlog {
-		if terminal, _ := processEvent(event); terminal {
+		terminal, _, gapped := processEvent(event)
+		if gapped {
+			state.fail("run event stream overflowed: missed events")
+			return
+		}
+		if terminal {
 			state.streamTerminalsAfterRun(ctx)
 			return
 		}
@@ -400,7 +427,12 @@ func (s *Server) streamRun(ctx context.Context, sess *session, runID string, per
 				}
 				continue
 			}
-			if terminal, _ := processEvent(event); terminal {
+			terminal, _, gapped := processEvent(event)
+			if gapped {
+				state.fail("run event stream overflowed: missed events")
+				return
+			}
+			if terminal {
 				state.streamTerminalsAfterRun(ctx)
 				return
 			}
@@ -419,7 +451,12 @@ func (s *Server) streamRun(ctx context.Context, sess *session, runID string, per
 				}
 				continue
 			}
-			if terminal, _ := processEvent(event); terminal {
+			terminal, _, gapped := processEvent(event)
+			if gapped {
+				state.fail("run event stream overflowed: missed events")
+				return
+			}
+			if terminal {
 				state.streamTerminalsAfterRun(ctx)
 				return
 			}
@@ -500,11 +537,22 @@ func (s *runStreamState) handle(event app.Event) bool {
 		if !ok || delta.Text == "" {
 			return false
 		}
+		messageID := messageIDFor(s.thoughtID, delta.Step)
+		if delta.Replace {
+			s.server.notify("session/update", map[string]any{
+				"sessionId": s.sessionID,
+				"update": map[string]any{
+					"sessionUpdate": "agent_thought",
+					"messageId":     messageID,
+					"content":       []map[string]any{},
+				},
+			})
+		}
 		s.server.notify("session/update", map[string]any{
 			"sessionId": s.sessionID,
 			"update": map[string]any{
 				"sessionUpdate": "agent_thought_chunk",
-				"messageId":     messageIDFor(s.thoughtID, delta.Step),
+				"messageId":     messageID,
 				"content": map[string]any{
 					"type": "text",
 					"text": delta.Text,

@@ -1,14 +1,23 @@
 package acp
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/ijaidev/gojent/codjent/internal/app"
+	"github.com/ijaidev/gojent/codjent/internal/provider"
+	"github.com/ijaidev/gojent/codjent/internal/store/sqlite"
 	"github.com/ijaidev/gojent/core/llm"
 	openai "github.com/ijaidev/gojent/providers/openai"
 )
@@ -96,8 +105,9 @@ func TestPromptStreamsChatCompletionsReasoningEndToEnd(t *testing.T) {
 	if text.String() != "Fixed it." {
 		t.Fatalf("streamed text = %q, want %q", text.String(), "Fixed it.")
 	}
-	if len(order) < 2 || order[0] != "thought" || order[len(order)-1] != "text" {
-		t.Fatalf("update order = %v, want thought before text", order)
+	wantOrder := []string{"thought", "thought", "text", "text"}
+	if !slices.Equal(order, wantOrder) {
+		t.Fatalf("update order = %v, want %v", order, wantOrder)
 	}
 
 	detail, err := h.service.GetThread(context.Background(), sessionID)
@@ -393,5 +403,326 @@ func TestPromptStreamsRefusalLiveEndToEnd(t *testing.T) {
 	}
 	if foundRefusal == nil || foundRefusal.Text != "Cannot comply." {
 		t.Fatalf("persisted refusal = %+v, want %q", foundRefusal, "Cannot comply.")
+	}
+}
+
+func TestPromptReplacesThoughtWhenFinalSummaryDiffersFromStreamedText(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/responses" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+
+		reasoningItem := map[string]any{
+			"id":                "rs_replace",
+			"type":              "reasoning",
+			"status":            "completed",
+			"encrypted_content": "enc_blob_replace",
+			"summary": []map[string]any{
+				{"type": "summary_text", "text": "Concise final summary."},
+			},
+		}
+		msgItem := map[string]any{
+			"id":     "msg_replace",
+			"type":   "message",
+			"role":   "assistant",
+			"status": "completed",
+			"content": []map[string]any{
+				{"type": "output_text", "text": "Done.", "annotations": []any{}},
+			},
+		}
+		events := []map[string]any{
+			{
+				"type":            "response.created",
+				"sequence_number": 0,
+				"response":        map[string]any{"id": "resp_r", "model": "o4-mini", "status": "in_progress", "output": []any{}},
+			},
+			{
+				"type":            "response.output_item.added",
+				"sequence_number": 1,
+				"output_index":    0,
+				"item":            map[string]any{"id": "rs_replace", "type": "reasoning", "summary": []any{}},
+			},
+			{
+				"type":            "response.reasoning_text.delta",
+				"sequence_number": 2,
+				"item_id":         "rs_replace",
+				"output_index":    0,
+				"delta":           "Long raw chain of thought.",
+			},
+			{
+				"type":            "response.output_item.done",
+				"sequence_number": 3,
+				"output_index":    0,
+				"item":            reasoningItem,
+			},
+			{
+				"type":            "response.output_item.added",
+				"sequence_number": 4,
+				"output_index":    1,
+				"item":            map[string]any{"id": "msg_replace", "type": "message", "role": "assistant", "content": []any{}},
+			},
+			{
+				"type":            "response.output_text.delta",
+				"sequence_number": 5,
+				"item_id":         "msg_replace",
+				"output_index":    1,
+				"content_index":   0,
+				"delta":           "Done.",
+			},
+			{
+				"type":            "response.output_item.done",
+				"sequence_number": 6,
+				"output_index":    1,
+				"item":            msgItem,
+			},
+			{
+				"type":            "response.completed",
+				"sequence_number": 7,
+				"response": map[string]any{
+					"id": "resp_r", "model": "o4-mini", "status": "completed",
+					"output": []any{reasoningItem, msgItem},
+				},
+			},
+		}
+		for _, ev := range events {
+			raw, _ := json.Marshal(ev)
+			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev["type"], raw)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}))
+	defer srv.Close()
+
+	h := newHarness(t, func() llm.Model {
+		model, err := openai.New(context.Background(), openai.Config{
+			Model:   "o4-mini",
+			APIKey:  "test-key",
+			BaseURL: srv.URL,
+		})
+		if err != nil {
+			t.Fatalf("openai.New: %v", err)
+		}
+		return model
+	})
+	initializeHarness(t, h)
+	sessionID := createSession(t, h, 2, t.TempDir(), nil)
+
+	_, _ = h.call(3, "session/prompt", map[string]any{
+		"sessionId": sessionID,
+		"prompt":    []any{map[string]any{"type": "text", "text": "think"}},
+	})
+
+	var (
+		thought  strings.Builder
+		sawReset bool
+		sawIdle  bool
+		resetID  string
+		chunkID  string
+	)
+	for !sawIdle {
+		update := h.nextUpdate("")
+		switch update["sessionUpdate"] {
+		case "agent_thought":
+			sawReset = true
+			resetID, _ = update["messageId"].(string)
+			thought.Reset()
+		case "agent_thought_chunk":
+			chunkID, _ = update["messageId"].(string)
+			content, _ := update["content"].(map[string]any)
+			chunk, _ := content["text"].(string)
+			thought.WriteString(chunk)
+		case "state_update":
+			if update["state"] == "idle" {
+				sawIdle = true
+			}
+		}
+	}
+
+	if !sawReset {
+		t.Fatal("expected agent_thought reset before replacement summary chunk")
+	}
+	if resetID == "" || resetID != chunkID {
+		t.Fatalf("reset messageId = %q, chunk messageId = %q", resetID, chunkID)
+	}
+	if thought.String() != "Concise final summary." {
+		t.Fatalf("final displayed thought = %q, want %q", thought.String(), "Concise final summary.")
+	}
+}
+
+func TestPromptDetectsEvictedEventGapOnSlowSubscriber(t *testing.T) {
+	// Block the ACP writer on the first chunk while the run emits >22,000
+	// deltas (exceeding both maxSubscriberBuffer=1024 and maxEventLog=20000),
+	// guaranteeing earlier events are evicted before reconnect. streamRun must
+	// detect the sequence gap and fail with an overflow error rather than
+	// silently completing with missing output.
+	const totalDeltas = 22_000
+	firstBlocked := make(chan struct{})
+	releaseWriter := make(chan struct{})
+	probeReady := make(chan struct{})
+
+	store, err := sqlite.New(context.Background(), filepath.Join(t.TempDir(), "codjent.db"))
+	if err != nil {
+		t.Fatalf("sqlite.New: %v", err)
+	}
+	registry, err := provider.NewRegistry(&testProvider{
+		info: provider.Info{
+			ID:           "mock",
+			Name:         "Mock",
+			DefaultModel: "mock-1",
+			Models:       []provider.ModelInfo{{ID: "mock-1", Name: "Mock One"}},
+		},
+		newModel: func() llm.Model {
+			return &gatedDeltaModel{totalDeltas: totalDeltas, probeReady: probeReady}
+		},
+	})
+	if err != nil {
+		t.Fatalf("provider.NewRegistry: %v", err)
+	}
+	service, err := app.New(app.Config{
+		Store:             store,
+		Models:            registry,
+		Workspace:         t.TempDir(),
+		DefaultProvider:   "mock",
+		DefaultModel:      "mock-1",
+		DefaultAccessMode: app.AccessFull,
+		MaxSteps:          10,
+	})
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
+
+	inReader, inWriter := io.Pipe()
+	outReader, outWriter := io.Pipe()
+	writer := &slowChunkWriter{
+		inner:   outWriter,
+		blocked: firstBlocked,
+		release: releaseWriter,
+	}
+	logs := &lockedBuffer{}
+	server, err := New(service, inReader, writer, WithLogger(log.New(logs, "", 0)))
+	if err != nil {
+		t.Fatalf("acp.New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	h := &harness{
+		t:        t,
+		service:  service,
+		server:   server,
+		in:       inWriter,
+		out:      outWriter,
+		done:     make(chan error, 1),
+		readErr:  make(chan error, 1),
+		messages: make(chan map[string]any, 4096),
+		logs:     logs,
+	}
+	go func() {
+		h.done <- server.Serve(ctx)
+		cancel()
+	}()
+	reader := bufio.NewReader(outReader)
+	go func() {
+		for {
+			line, readErr := reader.ReadBytes('\n')
+			if len(line) > 0 {
+				var message map[string]any
+				if unmarshalErr := json.Unmarshal(line, &message); unmarshalErr != nil {
+					h.readErr <- fmt.Errorf("non-JSON stdout frame %q: %w", line, unmarshalErr)
+					return
+				}
+				h.messages <- message
+			}
+			if readErr != nil {
+				h.readErr <- readErr
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-releaseWriter:
+		default:
+			close(releaseWriter)
+		}
+		if err := h.stop(); err != nil {
+			t.Errorf("harness.stop: %v", err)
+		}
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer closeCancel()
+		if err := service.Close(closeCtx); err != nil {
+			t.Errorf("service.Close: %v", err)
+		}
+	})
+
+	initializeHarness(t, h)
+	sessionID := createSession(t, h, 2, t.TempDir(), nil)
+
+	resp, _ := h.call(3, "session/prompt", map[string]any{
+		"sessionId": sessionID,
+		"prompt":    []any{map[string]any{"type": "text", "text": "evict"}},
+	})
+	_ = resultOf(t, resp)
+
+	select {
+	case <-firstBlocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for slowChunkWriter to block")
+	}
+
+	detail, err := service.GetThread(context.Background(), sessionID)
+	if err != nil {
+		t.Fatalf("GetThread: %v", err)
+	}
+	if detail.ActiveRun == nil {
+		t.Fatal("expected active run while streamRun is blocked")
+	}
+	runID := detail.ActiveRun.ID
+
+	// Release the model to emit all 22,000 deltas while streamRun is stalled.
+	close(probeReady)
+
+	// Wait until the run reaches RunCompleted so the event bus has evicted
+	// events 1..~2000 from its 20,000-event ring buffer.
+	deadline := time.After(15 * time.Second)
+	for {
+		info, infoErr := service.GetRun(runID)
+		if infoErr != nil {
+			t.Fatalf("GetRun: %v", infoErr)
+		}
+		if info.Status == app.RunCompleted {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("timed out waiting for run %s to complete (status=%s)", runID, info.Status)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+
+	close(releaseWriter)
+
+	var (
+		sawIdle    bool
+		stopReason string
+		errMsg     string
+	)
+	for !sawIdle {
+		update := h.nextUpdate("")
+		if update["sessionUpdate"] == "state_update" && update["state"] == "idle" {
+			sawIdle = true
+			stopReason, _ = update["stopReason"].(string)
+			if errObj, ok := update["error"].(map[string]any); ok {
+				errMsg, _ = errObj["message"].(string)
+			}
+		}
+	}
+	if stopReason != "error" {
+		t.Fatalf("stopReason = %q, want error when events were evicted", stopReason)
+	}
+	if !strings.Contains(errMsg, "overflowed") {
+		t.Fatalf("error message = %q, want overflow diagnostic", errMsg)
 	}
 }
