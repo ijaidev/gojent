@@ -19,7 +19,8 @@ import (
 const acpCancelledStatus = "cancelled" //nolint:misspell // ACP defines the British spelling.
 
 type streamTextReducer struct {
-	parts map[streamTextKey]string
+	parts     map[streamTextKey]string
+	stepOrder map[int][]int
 }
 
 type streamTextKey struct {
@@ -27,9 +28,26 @@ type streamTextKey struct {
 	index int
 }
 
-func (r *streamTextReducer) delta(step, index int, text string, replace bool) string {
-	out, _ := r.apply(step, index, text, replace)
-	return out
+func (r *streamTextReducer) recordIndex(step, index int) {
+	if r.stepOrder == nil {
+		r.stepOrder = make(map[int][]int)
+	}
+	if !slices.Contains(r.stepOrder[step], index) {
+		r.stepOrder[step] = append(r.stepOrder[step], index)
+	}
+}
+
+func (r *streamTextReducer) isLastIndex(step, index int) bool {
+	order := r.stepOrder[step]
+	return len(order) > 0 && order[len(order)-1] == index
+}
+
+func (r *streamTextReducer) stepText(step int) string {
+	var b strings.Builder
+	for _, idx := range r.stepOrder[step] {
+		b.WriteString(r.parts[streamTextKey{step: step, index: idx}])
+	}
+	return b.String()
 }
 
 func (r *streamTextReducer) apply(step, index int, text string, replace bool) (delta string, replaced bool) {
@@ -42,16 +60,24 @@ func (r *streamTextReducer) apply(step, index int, text string, replace bool) (d
 		if text == previous {
 			return "", false
 		}
+		r.recordIndex(step, index)
 		r.parts[key] = text
-		if strings.HasPrefix(text, previous) {
+		if strings.HasPrefix(text, previous) && r.isLastIndex(step, index) {
 			return text[len(previous):], false
 		}
-		return text, previous != ""
+		if previous == "" && r.isLastIndex(step, index) {
+			return text, false
+		}
+		return r.stepText(step), true
 	}
 	if text == "" {
 		return "", false
 	}
+	r.recordIndex(step, index)
 	r.parts[key] = previous + text
+	if !r.isLastIndex(step, index) {
+		return r.stepText(step), true
+	}
 	return text, false
 }
 
@@ -357,15 +383,23 @@ func (b *subagentBridge) handleAgentEvent(ev subagent.Event) {
 	switch typed := ev.AgentEvent.(type) {
 	case agent.TextDelta:
 		child.mu.Lock()
-		delta := child.text.delta(typed.Step, typed.Index, typed.Text, typed.Replace)
+		delta, replaced := child.text.apply(typed.Step, typed.Index, typed.Text, typed.Replace)
 		turn := child.turn
 		child.mu.Unlock()
 		if delta == "" {
 			return
 		}
+		messageID := fmt.Sprintf("assistant-%s-t%d-%d", child.subagentID, turn, typed.Step)
+		if replaced {
+			b.server.notifySessionUpdate(child.sessionID, map[string]any{
+				"sessionUpdate": "agent_message",
+				"messageId":     messageID,
+				"content":       []map[string]any{},
+			})
+		}
 		b.server.notifySessionUpdate(child.sessionID, map[string]any{
 			"sessionUpdate": "agent_message_chunk",
-			"messageId":     fmt.Sprintf("assistant-%s-t%d-%d", child.subagentID, turn, typed.Step),
+			"messageId":     messageID,
 			"content": map[string]any{
 				"type": "text",
 				"text": delta,

@@ -614,6 +614,30 @@ func TestResolveContextWindowFromPresets(t *testing.T) {
 			wantWindow: 1048576,
 		},
 		{
+			name: "conflicting same-format presets return zero on custom gateway",
+			input: provider.ConfigInput{
+				Name:    "Custom Gateway",
+				Format:  provider.FormatOpenAICompletion,
+				BaseURL: "https://gateway.example.com/v1",
+				Models:  []provider.ModelInfo{{ID: "qwen/qwen3.8-27b"}},
+				APIKey:  "test-key",
+			},
+			modelID:    "qwen/qwen3.8-27b",
+			wantWindow: 0,
+		},
+		{
+			name: "matching base URL disambiguates conflicting model context window",
+			input: provider.ConfigInput{
+				Name:    "Groq",
+				Format:  provider.FormatOpenAICompletion,
+				BaseURL: "https://api.groq.com/openai/v1",
+				Models:  []provider.ModelInfo{{ID: "qwen/qwen3.8-27b"}},
+				APIKey:  "test-key",
+			},
+			modelID:    "qwen/qwen3.8-27b",
+			wantWindow: 131072,
+		},
+		{
 			name: "unknown model keeps zero context window",
 			input: provider.ConfigInput{
 				Name:   "Custom",

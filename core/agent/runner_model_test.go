@@ -299,6 +299,42 @@ func TestAgent_MidStreamRetryGuard(t *testing.T) {
 		}
 	})
 
+	t.Run("retries mid-stream error after deltas when Sink is nil", func(t *testing.T) {
+		model := &scriptedStreamModel{
+			steps: []scriptedStreamStep{
+				{
+					events: []llm.StreamEvent{
+						llm.MessageStart{ID: "r1", Model: "stream-retry"},
+						llm.PartStart{Index: 0, Part: llm.NewTextPart("")},
+						llm.PartDelta{Index: 0, Kind: llm.PartTypeText, Text: "partial"},
+					},
+					recvErr: retryErr,
+				},
+				{
+					events: []llm.StreamEvent{
+						llm.MessageStart{ID: "r2", Model: "stream-retry"},
+						llm.PartStart{Index: 0, Part: llm.NewTextPart("")},
+						llm.PartDelta{Index: 0, Kind: llm.PartTypeText, Text: "retried-ok"},
+						llm.PartEnd{Index: 0},
+						llm.MessageEnd{Status: llm.MessageStatusCompleted, FinishReason: llm.FinishReasonStop},
+					},
+				},
+			},
+		}
+		a := mustAgent(t, agent.Config{Name: "retry-nil-sink", Model: model})
+
+		resp, err := a.GenerateWith(context.Background(), "go", retryOpts(nil))
+		if err != nil {
+			t.Fatalf("GenerateWith: %v", err)
+		}
+		if resp.Text != "retried-ok" {
+			t.Errorf("Text = %q, want retried-ok", resp.Text)
+		}
+		if model.CallCount() != 2 {
+			t.Errorf("CallCount = %d, want 2 (nil sink observed no deltas)", model.CallCount())
+		}
+	})
+
 	t.Run("retries error on Stream open", func(t *testing.T) {
 		model := &scriptedStreamModel{
 			steps: []scriptedStreamStep{

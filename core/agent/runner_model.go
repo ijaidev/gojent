@@ -92,9 +92,11 @@ func (r *runner) callModelOnce(ctx context.Context, request *llm.Request, step i
 
 	emittedVisible := false
 	emit := func(event Event) {
-		switch event.(type) {
-		case TextDelta, ThinkingDelta, ToolCallDelta:
-			emittedVisible = true
+		if r.opts.Sink != nil {
+			switch event.(type) {
+			case TextDelta, ThinkingDelta, ToolCallDelta:
+				emittedVisible = true
+			}
 		}
 		r.emit(event)
 	}

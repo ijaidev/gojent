@@ -893,6 +893,54 @@ func TestChatCompletionReasoningOnlyLengthTruncation(t *testing.T) {
 	)
 }
 
+func TestChatCompletionReplaySkipsReasoningOnlyAssistantMessage(t *testing.T) {
+	t.Run("omits reasoning-only assistant message and preserves mixed message", func(t *testing.T) {
+		messages := []llm.Message{
+			llm.UserMessage("first prompt"),
+			{
+				Role:    llm.RoleAssistant,
+				Content: []llm.Part{llm.NewReasoningPart("truncated thought")},
+			},
+			llm.UserMessage("continue"),
+			{
+				Role: llm.RoleAssistant,
+				Content: []llm.Part{
+					llm.NewReasoningPart("second thought"),
+					llm.NewTextPart("partial answer"),
+				},
+			},
+			llm.UserMessage("finish"),
+		}
+
+		converted, err := convertChatMessages(messages)
+		if err != nil {
+			t.Fatalf("convertChatMessages: %v", err)
+		}
+		if len(converted) != 4 {
+			t.Fatalf("converted messages = %d, want 4 (reasoning-only assistant skipped)", len(converted))
+		}
+		if converted[0].OfUser == nil || converted[1].OfUser == nil {
+			t.Fatalf("expected user messages at indices 0 and 1, got %+v", converted[:2])
+		}
+		if converted[2].OfAssistant == nil || converted[2].OfAssistant.Content.OfString.Value != "partial answer" {
+			t.Fatalf("expected mixed assistant text at index 2, got %+v", converted[2])
+		}
+		if converted[3].OfUser == nil {
+			t.Fatalf("expected final user message at index 3, got %+v", converted[3])
+		}
+	})
+
+	t.Run("empty assistant message without reasoning still fails", func(t *testing.T) {
+		_, err := convertChatMessages([]llm.Message{
+			llm.UserMessage("hi"),
+			{Role: llm.RoleAssistant},
+		})
+		if !errors.Is(err, llm.ErrUnsupportedPart) {
+			t.Fatalf("err = %v, want ErrUnsupportedPart", err)
+		}
+	})
+}
+
 func TestChatCompletionIncludeThoughtsCompatibility(t *testing.T) {
 	response := chatCompletionFixture(map[string]any{
 		"role":       "assistant",

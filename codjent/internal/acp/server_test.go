@@ -1116,8 +1116,9 @@ func (w *slowChunkWriter) Write(p []byte) (int, error) {
 }
 
 type gatedDeltaModel struct {
-	totalDeltas int
-	probeReady  chan struct{}
+	totalDeltas    int
+	firstDeltaGate chan struct{}
+	probeReady     chan struct{}
 }
 
 func (m *gatedDeltaModel) ModelID() string { return "mock-1" }
@@ -1135,19 +1136,21 @@ func (m *gatedDeltaModel) Generate(context.Context, *llm.Request) (*llm.Response
 
 func (m *gatedDeltaModel) Stream(ctx context.Context, _ *llm.Request) (llm.Stream, error) {
 	return &gatedDeltaStream{
-		ctx:        ctx,
-		total:      m.totalDeltas,
-		probeReady: m.probeReady,
+		ctx:            ctx,
+		total:          m.totalDeltas,
+		firstDeltaGate: m.firstDeltaGate,
+		probeReady:     m.probeReady,
 	}, nil
 }
 
 type gatedDeltaStream struct {
-	ctx        context.Context
-	total      int
-	probeReady chan struct{}
-	index      int
-	sentStart  bool
-	sentEnd    bool
+	ctx            context.Context
+	total          int
+	firstDeltaGate chan struct{}
+	probeReady     chan struct{}
+	index          int
+	sentStart      bool
+	sentEnd        bool
 }
 
 func (s *gatedDeltaStream) Close() error { return nil }
@@ -1156,6 +1159,13 @@ func (s *gatedDeltaStream) Recv() (llm.StreamEvent, error) {
 	if !s.sentStart {
 		s.sentStart = true
 		return llm.MessageStart{ID: "msg_slow", Model: "mock-1"}, nil
+	}
+	if s.index == 0 && s.firstDeltaGate != nil {
+		select {
+		case <-s.firstDeltaGate:
+		case <-s.ctx.Done():
+			return nil, s.ctx.Err()
+		}
 	}
 	if s.index == 1 && s.probeReady != nil {
 		select {
@@ -1181,6 +1191,7 @@ func (s *gatedDeltaStream) Recv() (llm.StreamEvent, error) {
 
 func TestPromptSlowSubscriberReconnectsWithoutLoss(t *testing.T) {
 	const totalDeltas = 1500
+	firstDeltaGate := make(chan struct{})
 	firstBlocked := make(chan struct{})
 	releaseWriter := make(chan struct{})
 	probeReady := make(chan struct{})
@@ -1197,7 +1208,11 @@ func TestPromptSlowSubscriberReconnectsWithoutLoss(t *testing.T) {
 			Models:       []provider.ModelInfo{{ID: "mock-1", Name: "Mock One"}},
 		},
 		newModel: func() llm.Model {
-			return &gatedDeltaModel{totalDeltas: totalDeltas, probeReady: probeReady}
+			return &gatedDeltaModel{
+				totalDeltas:    totalDeltas,
+				firstDeltaGate: firstDeltaGate,
+				probeReady:     probeReady,
+			}
 		},
 	})
 	if err != nil {
@@ -1263,10 +1278,12 @@ func TestPromptSlowSubscriberReconnectsWithoutLoss(t *testing.T) {
 		}
 	}()
 	t.Cleanup(func() {
-		select {
-		case <-releaseWriter:
-		default:
-			close(releaseWriter)
+		for _, ch := range []chan struct{}{firstDeltaGate, probeReady, releaseWriter} {
+			select {
+			case <-ch:
+			default:
+				close(ch)
+			}
 		}
 		if err := h.stop(); err != nil {
 			t.Errorf("harness.stop: %v", err)
@@ -1287,6 +1304,10 @@ func TestPromptSlowSubscriberReconnectsWithoutLoss(t *testing.T) {
 	})
 	_ = resultOf(t, resp)
 
+	// Open the first-delta gate only after session/prompt has returned its RPC
+	// response so slowChunkWriter cannot block writeMu before h.call finishes.
+	close(firstDeltaGate)
+
 	// Wait until streamRun is blocked writing the first agent_message_chunk.
 	select {
 	case <-firstBlocked:
@@ -1301,7 +1322,8 @@ func TestPromptSlowSubscriberReconnectsWithoutLoss(t *testing.T) {
 	if detail.ActiveRun == nil {
 		t.Fatal("expected active run while streamRun is blocked")
 	}
-	probeBacklog, probeLive, probeCancel, err := service.Subscribe(detail.ActiveRun.ID, 0)
+	runID := detail.ActiveRun.ID
+	probeBacklog, probeLive, probeCancel, err := service.Subscribe(runID, 0)
 	if err != nil {
 		t.Fatalf("probe Subscribe: %v", err)
 	}
@@ -1321,12 +1343,29 @@ func TestPromptSlowSubscriberReconnectsWithoutLoss(t *testing.T) {
 		select {
 		case ev, ok := <-probeLive:
 			if !ok {
+				// probeLive itself may overflow and close before RunCompleted;
+				// verify actual completion via GetRun below.
 				sawProbeDone = true
 			} else if ev.Type == app.EventRunCompleted {
 				sawProbeDone = true
 			}
 		case <-time.After(10 * time.Second):
 			t.Fatal("timed out waiting for run to complete via probe subscriber")
+		}
+	}
+	completionDeadline := time.After(10 * time.Second)
+	for {
+		info, infoErr := service.GetRun(runID)
+		if infoErr != nil {
+			t.Fatalf("GetRun: %v", infoErr)
+		}
+		if info.Status == app.RunCompleted {
+			break
+		}
+		select {
+		case <-completionDeadline:
+			t.Fatalf("timed out waiting for run %s to reach completed (status=%s)", runID, info.Status)
+		case <-time.After(5 * time.Millisecond):
 		}
 	}
 

@@ -446,3 +446,71 @@ func TestStreamUnsignedThinkingFailsOnNormalCompletion(t *testing.T) {
 		})
 	}
 }
+
+func TestStreamRejectsPostMessageStopAndEmptyDiscriminators(t *testing.T) {
+	cases := []struct {
+		name  string
+		write func(t *testing.T, w http.ResponseWriter)
+	}{
+		{
+			name: "event after message_stop",
+			write: func(t *testing.T, w http.ResponseWriter) {
+				writeSSE(t, w,
+					messageStartEvent(),
+					map[string]any{"type": "content_block_start", "index": 0, "content_block": map[string]any{"type": "text", "text": ""}},
+					map[string]any{"type": "content_block_delta", "index": 0, "delta": map[string]any{"type": "text_delta", "text": "hi"}},
+					map[string]any{"type": "content_block_stop", "index": 0},
+					messageDeltaEvent("end_turn"),
+					map[string]any{"type": "message_stop"},
+					map[string]any{"type": "future_post_terminal_event"},
+				)
+			},
+		},
+		{
+			name: "missing top-level event type",
+			write: func(t *testing.T, w http.ResponseWriter) {
+				writeSSE(t, w, messageStartEvent())
+				// Non-empty SSE event header with empty JSON object decodes with event.Type == "".
+				_, _ = io.WriteString(w, "event: message_delta\ndata: {}\n\n")
+			},
+		},
+		{
+			name: "missing content_block_delta type",
+			write: func(t *testing.T, w http.ResponseWriter) {
+				writeSSE(t, w,
+					messageStartEvent(),
+					map[string]any{"type": "content_block_start", "index": 0, "content_block": map[string]any{"type": "text", "text": ""}},
+					map[string]any{"type": "content_block_delta", "index": 0, "delta": map[string]any{}},
+					map[string]any{"type": "content_block_delta", "index": 0, "delta": map[string]any{"type": "text_delta", "text": "hi"}},
+					map[string]any{"type": "content_block_stop", "index": 0},
+					messageDeltaEvent("end_turn"),
+					map[string]any{"type": "message_stop"},
+				)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			model := newTestModel(t, func(w http.ResponseWriter, r *http.Request) {
+				tc.write(t, w)
+			})
+			stream, err := model.Stream(context.Background(), &llm.Request{
+				Messages: []llm.Message{llm.UserMessage("hi")},
+			})
+			if err != nil {
+				t.Fatalf("Stream: %v", err)
+			}
+			defer func() { _ = stream.Close() }()
+			for {
+				_, err = stream.Recv()
+				if err != nil {
+					break
+				}
+			}
+			if !errors.Is(err, llm.ErrInvalidMessage) {
+				t.Fatalf("err = %v, want ErrInvalidMessage", err)
+			}
+		})
+	}
+}

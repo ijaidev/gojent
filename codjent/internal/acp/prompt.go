@@ -293,6 +293,8 @@ type runStreamState struct {
 	thoughtID     string
 	contextWindow int
 	lastUsage     llm.Usage
+	text          streamTextReducer
+	thinking      streamTextReducer
 	permissions   *runPermissions
 	terminals     *runTerminals
 	liveTerminals map[string]*terminalStream
@@ -521,14 +523,29 @@ func (s *runStreamState) handle(event app.Event) bool {
 		if !ok || delta.Text == "" {
 			return false
 		}
+		emitText, replaced := s.text.apply(delta.Step, delta.Index, delta.Text, delta.Replace)
+		if emitText == "" {
+			return false
+		}
+		messageID := messageIDFor(s.assistantID, delta.Step)
+		if replaced {
+			s.server.notify("session/update", map[string]any{
+				"sessionId": s.sessionID,
+				"update": map[string]any{
+					"sessionUpdate": "agent_message",
+					"messageId":     messageID,
+					"content":       []map[string]any{},
+				},
+			})
+		}
 		s.server.notify("session/update", map[string]any{
 			"sessionId": s.sessionID,
 			"update": map[string]any{
 				"sessionUpdate": "agent_message_chunk",
-				"messageId":     messageIDFor(s.assistantID, delta.Step),
+				"messageId":     messageID,
 				"content": map[string]any{
 					"type": "text",
-					"text": delta.Text,
+					"text": emitText,
 				},
 			},
 		})
@@ -537,8 +554,12 @@ func (s *runStreamState) handle(event app.Event) bool {
 		if !ok || delta.Text == "" {
 			return false
 		}
+		emitText, replaced := s.thinking.apply(delta.Step, delta.Index, delta.Text, delta.Replace)
+		if emitText == "" {
+			return false
+		}
 		messageID := messageIDFor(s.thoughtID, delta.Step)
-		if delta.Replace {
+		if replaced {
 			s.server.notify("session/update", map[string]any{
 				"sessionId": s.sessionID,
 				"update": map[string]any{
@@ -555,7 +576,7 @@ func (s *runStreamState) handle(event app.Event) bool {
 				"messageId":     messageID,
 				"content": map[string]any{
 					"type": "text",
-					"text": delta.Text,
+					"text": emitText,
 				},
 			},
 		})

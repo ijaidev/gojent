@@ -42,11 +42,13 @@ func convertChatMessages(messages []llm.Message) ([]sdk.ChatCompletionMessagePar
 			}
 			out = append(out, converted...)
 		case llm.RoleAssistant:
-			converted, err := convertChatAssistantMessage(message)
+			converted, ok, err := convertChatAssistantMessage(message)
 			if err != nil {
 				return nil, fmt.Errorf("message %d: %w", index, err)
 			}
-			out = append(out, converted)
+			if ok {
+				out = append(out, converted)
+			}
 		default:
 			return nil, fmt.Errorf("%w: role %q", llm.ErrInvalidMessage, message.Role)
 		}
@@ -101,11 +103,12 @@ func convertChatUserMessage(message *llm.Message) ([]sdk.ChatCompletionMessagePa
 	return out, nil
 }
 
-func convertChatAssistantMessage(message *llm.Message) (sdk.ChatCompletionMessageParamUnion, error) {
+func convertChatAssistantMessage(message *llm.Message) (sdk.ChatCompletionMessageParamUnion, bool, error) {
 	var (
-		text      []string
-		refusals  []string
-		toolCalls []sdk.ChatCompletionMessageToolCallParam
+		text         []string
+		refusals     []string
+		toolCalls    []sdk.ChatCompletionMessageToolCallParam
+		hasReasoning bool
 	)
 
 	for partIndex, part := range message.Content {
@@ -116,17 +119,18 @@ func convertChatAssistantMessage(message *llm.Message) (sdk.ChatCompletionMessag
 			refusals = append(refusals, p.Text)
 		case *llm.ReasoningPart:
 			// Chat Completions has no reasoning input field.
+			hasReasoning = true
 			continue
 		case *llm.ToolCallPart:
 			switch p.EffectiveKind() {
 			case llm.ToolKindFunction, llm.ToolKindMCP:
 			default:
-				return sdk.ChatCompletionMessageParamUnion{}, fmt.Errorf(
+				return sdk.ChatCompletionMessageParamUnion{}, false, fmt.Errorf(
 					"%w: content[%d] tool kind %q", llm.ErrUnsupported, partIndex, p.EffectiveKind())
 			}
 			arguments, err := chatArguments(p.Input)
 			if err != nil {
-				return sdk.ChatCompletionMessageParamUnion{}, fmt.Errorf("content[%d]: %w", partIndex, err)
+				return sdk.ChatCompletionMessageParamUnion{}, false, fmt.Errorf("content[%d]: %w", partIndex, err)
 			}
 			toolCalls = append(toolCalls, sdk.ChatCompletionMessageToolCallParam{
 				ID: p.CallID,
@@ -136,13 +140,19 @@ func convertChatAssistantMessage(message *llm.Message) (sdk.ChatCompletionMessag
 				},
 			})
 		default:
-			return sdk.ChatCompletionMessageParamUnion{}, fmt.Errorf(
+			return sdk.ChatCompletionMessageParamUnion{}, false, fmt.Errorf(
 				"%w: assistant content[%d] is %T", llm.ErrUnsupportedPart, partIndex, part)
 		}
 	}
 
 	if len(text) == 0 && len(refusals) == 0 && len(toolCalls) == 0 {
-		return sdk.ChatCompletionMessageParamUnion{}, fmt.Errorf(
+		if hasReasoning {
+			// A reasoning-only truncated assistant message has no Chat
+			// Completions wire representation; omit it from replay so later
+			// turns on the same session remain valid.
+			return sdk.ChatCompletionMessageParamUnion{}, false, nil
+		}
+		return sdk.ChatCompletionMessageParamUnion{}, false, fmt.Errorf(
 			"%w: assistant message has no replayable content", llm.ErrUnsupportedPart)
 	}
 
@@ -153,7 +163,7 @@ func convertChatAssistantMessage(message *llm.Message) (sdk.ChatCompletionMessag
 	if len(refusals) > 0 {
 		assistant.Refusal = param.NewOpt(strings.Join(refusals, "\n"))
 	}
-	return sdk.ChatCompletionMessageParamUnion{OfAssistant: assistant}, nil
+	return sdk.ChatCompletionMessageParamUnion{OfAssistant: assistant}, true, nil
 }
 
 func convertChatToolResult(result *llm.ToolResult) (sdk.ChatCompletionMessageParamUnion, error) {

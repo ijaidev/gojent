@@ -225,6 +225,7 @@ func (s *streamState) applyChunk(resp *genai.GenerateContentResponse) error {
 	var slots []int
 	if len(ordinary) > 0 {
 		slots = s.assignSlots(ordinary)
+		s.classifyChunkMode(ordinary, slots)
 		for index := range ordinary {
 			if err := s.apply(ordinary[index], slots[index]); err != nil {
 				return err
@@ -509,6 +510,55 @@ func (s *streamState) apply(incoming incomingPart, slot int) error {
 	}
 }
 
+// classifyChunkMode inspects a whole chunk before applying individual parts so
+// an unchanged leading part in a multi-part cumulative snapshot (for example
+// [thought="plan", text="Hel"] followed by [thought="plan", text="Hello"]) does
+// not misclassify the stream as incremental before the extending part is seen.
+func (s *streamState) classifyChunkMode(ordinary []incomingPart, slots []int) {
+	if s.incremental || s.cumulative {
+		return
+	}
+	var (
+		unchangedStarted       int
+		hasCumulativeExtension bool
+		hasNonSnapshot         bool
+	)
+	for index := range ordinary {
+		inc := &ordinary[index]
+		slot := slots[index]
+		if slot < 0 || slot >= len(s.parts) {
+			continue
+		}
+		part := &s.parts[slot]
+		if !part.started {
+			continue
+		}
+		switch inc.kind {
+		case llm.PartTypeText, llm.PartTypeReasoning:
+			switch {
+			case inc.text == part.text:
+				if inc.text != "" {
+					unchangedStarted++
+				}
+			case len(inc.text) > len(part.text) && strings.HasPrefix(inc.text, part.text):
+				if len(part.text) >= 2 && strings.TrimSpace(part.text) != "" {
+					hasCumulativeExtension = true
+				}
+			default:
+				hasNonSnapshot = true
+			}
+		case llm.PartTypeToolCall, llm.PartTypeFile:
+			unchangedStarted++
+		}
+	}
+	if hasNonSnapshot {
+		return
+	}
+	if hasCumulativeExtension || (len(ordinary) > 1 && unchangedStarted > 0) {
+		s.cumulative = true
+	}
+}
+
 func (s *streamState) applyText(part *streamPart, slot int, incoming incomingPart) error {
 	if !part.started {
 		part.started = true
@@ -527,17 +577,14 @@ func (s *streamState) applyText(part *streamPart, slot int, incoming incomingPar
 		Provider: providerDataFor(partProviderState{ThoughtSignature: incoming.signature}),
 	}
 	switch {
-	case !s.incremental && len(part.text) >= 2 && strings.TrimSpace(part.text) != "" &&
+	case (s.cumulative || (!s.incremental && len(part.text) >= 2 && strings.TrimSpace(part.text) != "")) &&
 		len(incoming.text) > len(part.text) && strings.HasPrefix(incoming.text, part.text):
 		s.cumulative = true
 		event.Replace = true
 		event.Text = incoming.text
 		part.text = incoming.text
 	case incoming.text == part.text:
-		if s.cumulative || incoming.text == "" || (!s.incremental && len(incoming.signature) > 0) {
-			if !s.incremental && len(incoming.signature) > 0 {
-				s.cumulative = true
-			}
+		if s.cumulative || incoming.text == "" || len(incoming.signature) > 0 {
 			// Duplicate cumulative snapshot, empty delta, or signature-carrying repeat.
 		} else {
 			s.incremental = true

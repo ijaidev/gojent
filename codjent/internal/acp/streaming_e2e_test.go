@@ -23,6 +23,15 @@ import (
 )
 
 func TestPromptStreamsChatCompletionsReasoningEndToEnd(t *testing.T) {
+	firstThoughtObserved := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-firstThoughtObserved:
+		default:
+			close(firstThoughtObserved)
+		}
+	})
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/chat/completions" {
 			http.NotFound(w, r)
@@ -37,10 +46,21 @@ func TestPromptStreamsChatCompletionsReasoningEndToEnd(t *testing.T) {
 			`{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"opencode-reasoner","choices":[{"index":0,"delta":{"content":"it."},"finish_reason":"stop"}]}`,
 			`{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"opencode-reasoner","choices":[],"usage":{"prompt_tokens":12,"completion_tokens":18,"total_tokens":30,"completion_tokens_details":{"reasoning_tokens":7}}}`,
 		}
-		for _, chunk := range chunks {
+		for i, chunk := range chunks {
 			_, _ = fmt.Fprintf(w, "data: %s\n\n", chunk)
 			if flusher != nil {
 				flusher.Flush()
+			}
+			if i == 0 {
+				// Hold the provider stream open until ACP delivers the first
+				// reasoning chunk live to the client.
+				select {
+				case <-firstThoughtObserved:
+				case <-r.Context().Done():
+					return
+				case <-time.After(5 * time.Second):
+					return
+				}
 			}
 		}
 		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
@@ -67,10 +87,11 @@ func TestPromptStreamsChatCompletionsReasoningEndToEnd(t *testing.T) {
 	})
 
 	var (
-		order   []string
-		thought strings.Builder
-		text    strings.Builder
-		sawIdle bool
+		order            []string
+		thought          strings.Builder
+		text             strings.Builder
+		sawIdle          bool
+		releasedFirstMid bool
 	)
 	for !sawIdle {
 		update := h.nextUpdate("")
@@ -80,6 +101,10 @@ func TestPromptStreamsChatCompletionsReasoningEndToEnd(t *testing.T) {
 			chunk, _ := content["text"].(string)
 			thought.WriteString(chunk)
 			order = append(order, "thought")
+			if !releasedFirstMid && chunk == "First, " {
+				releasedFirstMid = true
+				close(firstThoughtObserved)
+			}
 		case "agent_message_chunk":
 			content, _ := update["content"].(map[string]any)
 			chunk, _ := content["text"].(string)
@@ -97,6 +122,9 @@ func TestPromptStreamsChatCompletionsReasoningEndToEnd(t *testing.T) {
 				}
 			}
 		}
+	}
+	if !releasedFirstMid {
+		t.Fatal("first reasoning chunk was not observed live before stream completion")
 	}
 
 	if thought.String() != "First, analyze the bug." {
@@ -128,6 +156,15 @@ func TestPromptStreamsChatCompletionsReasoningEndToEnd(t *testing.T) {
 }
 
 func TestPromptStreamsOpenAIResponsesReasoningSummaryEndToEnd(t *testing.T) {
+	firstSummaryObserved := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-firstSummaryObserved:
+		default:
+			close(firstSummaryObserved)
+		}
+	})
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/responses" {
 			http.NotFound(w, r)
@@ -235,11 +272,22 @@ func TestPromptStreamsOpenAIResponsesReasoningSummaryEndToEnd(t *testing.T) {
 				},
 			},
 		}
-		for _, ev := range events {
+		for i, ev := range events {
 			raw, _ := json.Marshal(ev)
 			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev["type"], raw)
 			if flusher != nil {
 				flusher.Flush()
+			}
+			if i == 2 {
+				// Hold the provider stream open after the first summary delta
+				// until ACP delivers it live to the client.
+				select {
+				case <-firstSummaryObserved:
+				case <-r.Context().Done():
+					return
+				case <-time.After(5 * time.Second):
+					return
+				}
 			}
 		}
 	}))
@@ -265,9 +313,10 @@ func TestPromptStreamsOpenAIResponsesReasoningSummaryEndToEnd(t *testing.T) {
 	})
 
 	var (
-		thought strings.Builder
-		text    strings.Builder
-		sawIdle bool
+		thought          strings.Builder
+		text             strings.Builder
+		sawIdle          bool
+		releasedFirstMid bool
 	)
 	for !sawIdle {
 		update := h.nextUpdate("")
@@ -276,6 +325,10 @@ func TestPromptStreamsOpenAIResponsesReasoningSummaryEndToEnd(t *testing.T) {
 			content, _ := update["content"].(map[string]any)
 			chunk, _ := content["text"].(string)
 			thought.WriteString(chunk)
+			if !releasedFirstMid && chunk == "Step " {
+				releasedFirstMid = true
+				close(firstSummaryObserved)
+			}
 		case "agent_message_chunk":
 			content, _ := update["content"].(map[string]any)
 			chunk, _ := content["text"].(string)
@@ -285,6 +338,9 @@ func TestPromptStreamsOpenAIResponsesReasoningSummaryEndToEnd(t *testing.T) {
 				sawIdle = true
 			}
 		}
+	}
+	if !releasedFirstMid {
+		t.Fatal("first summary chunk was not observed live before stream completion")
 	}
 
 	if thought.String() != "Step one." {
@@ -322,6 +378,15 @@ func TestPromptStreamsOpenAIResponsesReasoningSummaryEndToEnd(t *testing.T) {
 }
 
 func TestPromptStreamsRefusalLiveEndToEnd(t *testing.T) {
+	firstRefusalObserved := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-firstRefusalObserved:
+		default:
+			close(firstRefusalObserved)
+		}
+	})
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/chat/completions" {
 			http.NotFound(w, r)
@@ -333,10 +398,21 @@ func TestPromptStreamsRefusalLiveEndToEnd(t *testing.T) {
 			`{"id":"chatcmpl-ref","object":"chat.completion.chunk","created":1,"model":"opencode-model","choices":[{"index":0,"delta":{"role":"assistant","refusal":"Cannot "},"finish_reason":null}]}`,
 			`{"id":"chatcmpl-ref","object":"chat.completion.chunk","created":1,"model":"opencode-model","choices":[{"index":0,"delta":{"refusal":"comply."},"finish_reason":"content_filter"}]}`,
 		}
-		for _, chunk := range chunks {
+		for i, chunk := range chunks {
 			_, _ = fmt.Fprintf(w, "data: %s\n\n", chunk)
 			if flusher != nil {
 				flusher.Flush()
+			}
+			if i == 0 {
+				// Hold the provider stream open until ACP delivers the first
+				// refusal chunk live to the client.
+				select {
+				case <-firstRefusalObserved:
+				case <-r.Context().Done():
+					return
+				case <-time.After(5 * time.Second):
+					return
+				}
 			}
 		}
 		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
@@ -363,9 +439,10 @@ func TestPromptStreamsRefusalLiveEndToEnd(t *testing.T) {
 	})
 
 	var (
-		text       strings.Builder
-		stopReason string
-		sawIdle    bool
+		text             strings.Builder
+		stopReason       string
+		sawIdle          bool
+		releasedFirstMid bool
 	)
 	for !sawIdle {
 		update := h.nextUpdate("")
@@ -374,12 +451,19 @@ func TestPromptStreamsRefusalLiveEndToEnd(t *testing.T) {
 			content, _ := update["content"].(map[string]any)
 			chunk, _ := content["text"].(string)
 			text.WriteString(chunk)
+			if !releasedFirstMid && chunk == "Cannot " {
+				releasedFirstMid = true
+				close(firstRefusalObserved)
+			}
 		case "state_update":
 			if update["state"] == "idle" {
 				sawIdle = true
 				stopReason, _ = update["stopReason"].(string)
 			}
 		}
+	}
+	if !releasedFirstMid {
+		t.Fatal("first refusal chunk was not observed live before stream completion")
 	}
 
 	if text.String() != "Cannot comply." {
@@ -517,11 +601,13 @@ func TestPromptReplacesThoughtWhenFinalSummaryDiffersFromStreamedText(t *testing
 	})
 
 	var (
-		thought  strings.Builder
-		sawReset bool
-		sawIdle  bool
-		resetID  string
-		chunkID  string
+		thought      strings.Builder
+		preResetText strings.Builder
+		sawReset     bool
+		sawIdle      bool
+		preResetID   string
+		resetID      string
+		postResetID  string
 	)
 	for !sawIdle {
 		update := h.nextUpdate("")
@@ -531,9 +617,15 @@ func TestPromptReplacesThoughtWhenFinalSummaryDiffersFromStreamedText(t *testing
 			resetID, _ = update["messageId"].(string)
 			thought.Reset()
 		case "agent_thought_chunk":
-			chunkID, _ = update["messageId"].(string)
+			id, _ := update["messageId"].(string)
 			content, _ := update["content"].(map[string]any)
 			chunk, _ := content["text"].(string)
+			if !sawReset {
+				preResetID = id
+				preResetText.WriteString(chunk)
+			} else {
+				postResetID = id
+			}
 			thought.WriteString(chunk)
 		case "state_update":
 			if update["state"] == "idle" {
@@ -542,14 +634,156 @@ func TestPromptReplacesThoughtWhenFinalSummaryDiffersFromStreamedText(t *testing
 		}
 	}
 
+	if preResetText.String() != "Long raw chain of thought." {
+		t.Fatalf("provisional thought before reset = %q, want %q", preResetText.String(), "Long raw chain of thought.")
+	}
 	if !sawReset {
 		t.Fatal("expected agent_thought reset before replacement summary chunk")
 	}
-	if resetID == "" || resetID != chunkID {
-		t.Fatalf("reset messageId = %q, chunk messageId = %q", resetID, chunkID)
+	if resetID == "" || preResetID != resetID || postResetID != resetID {
+		t.Fatalf("messageIds pre=%q reset=%q post=%q, want all equal and non-empty", preResetID, resetID, postResetID)
 	}
 	if thought.String() != "Concise final summary." {
 		t.Fatalf("final displayed thought = %q, want %q", thought.String(), "Concise final summary.")
+	}
+}
+
+func TestStreamTextReducerPreservesSiblingPartsOnReplace(t *testing.T) {
+	var r streamTextReducer
+
+	if got, reset := r.apply(1, 0, "First thought. ", false); got != "First thought. " || reset {
+		t.Fatalf("part 0 initial = (%q, %v), want (%q, false)", got, reset, "First thought. ")
+	}
+	if got, reset := r.apply(1, 1, "Draft.", false); got != "Draft." || reset {
+		t.Fatalf("part 1 initial = (%q, %v), want (%q, false)", got, reset, "Draft.")
+	}
+	if got, reset := r.apply(1, 1, "Final.", true); got != "First thought. Final." || !reset {
+		t.Fatalf("part 1 replace = (%q, %v), want (%q, true)", got, reset, "First thought. Final.")
+	}
+	if got, reset := r.apply(1, 0, "First thought (edited). ", true); got != "First thought (edited). Final." || !reset {
+		t.Fatalf("part 0 replace = (%q, %v), want (%q, true)", got, reset, "First thought (edited). Final.")
+	}
+}
+
+func TestPromptReplacesTextAndMultiPartThoughtEndToEnd(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/responses" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+
+		reasoning0 := map[string]any{
+			"id":                "rs_0",
+			"type":              "reasoning",
+			"status":            "completed",
+			"encrypted_content": "enc_0",
+			"summary":           []map[string]any{{"type": "summary_text", "text": "Part one. "}},
+		}
+		reasoning1 := map[string]any{
+			"id":                "rs_1",
+			"type":              "reasoning",
+			"status":            "completed",
+			"encrypted_content": "enc_1",
+			"summary":           []map[string]any{{"type": "summary_text", "text": "Part two final."}},
+		}
+		msgItem := map[string]any{
+			"id":     "msg_ref",
+			"type":   "message",
+			"role":   "assistant",
+			"status": "completed",
+			"content": []map[string]any{
+				{"type": "refusal", "refusal": "Authoritative refusal."},
+			},
+		}
+		events := []map[string]any{
+			{"type": "response.created", "sequence_number": 0, "response": map[string]any{"id": "resp_m", "model": "o4-mini", "status": "in_progress", "output": []any{}}},
+			{"type": "response.output_item.added", "sequence_number": 1, "output_index": 0, "item": map[string]any{"id": "rs_0", "type": "reasoning", "summary": []any{}}},
+			{"type": "response.reasoning_summary_text.delta", "sequence_number": 2, "item_id": "rs_0", "output_index": 0, "summary_index": 0, "delta": "Part one. "},
+			{"type": "response.output_item.done", "sequence_number": 3, "output_index": 0, "item": reasoning0},
+			{"type": "response.output_item.added", "sequence_number": 4, "output_index": 1, "item": map[string]any{"id": "rs_1", "type": "reasoning", "summary": []any{}}},
+			{"type": "response.reasoning_text.delta", "sequence_number": 5, "item_id": "rs_1", "output_index": 1, "delta": "Provisional raw part two."},
+			{"type": "response.output_item.done", "sequence_number": 6, "output_index": 1, "item": reasoning1},
+			{"type": "response.output_item.added", "sequence_number": 7, "output_index": 2, "item": map[string]any{"id": "msg_ref", "type": "message", "role": "assistant", "content": []any{}}},
+			{"type": "response.content_part.added", "sequence_number": 8, "item_id": "msg_ref", "output_index": 2, "content_index": 0, "part": map[string]any{"type": "refusal", "refusal": ""}},
+			{"type": "response.refusal.delta", "sequence_number": 9, "item_id": "msg_ref", "output_index": 2, "content_index": 0, "delta": "Draft refusal."},
+			{"type": "response.refusal.done", "sequence_number": 10, "item_id": "msg_ref", "output_index": 2, "content_index": 0, "refusal": "Authoritative refusal."},
+			{"type": "response.content_part.done", "sequence_number": 11, "item_id": "msg_ref", "output_index": 2, "content_index": 0, "part": map[string]any{"type": "refusal", "refusal": "Authoritative refusal."}},
+			{"type": "response.output_item.done", "sequence_number": 12, "output_index": 2, "item": msgItem},
+			{"type": "response.completed", "sequence_number": 13, "response": map[string]any{"id": "resp_m", "model": "o4-mini", "status": "completed", "output": []any{reasoning0, reasoning1, msgItem}}},
+		}
+		for _, ev := range events {
+			raw, _ := json.Marshal(ev)
+			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev["type"], raw)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}))
+	defer srv.Close()
+
+	h := newHarness(t, func() llm.Model {
+		model, err := openai.New(context.Background(), openai.Config{
+			Model:   "o4-mini",
+			APIKey:  "test-key",
+			BaseURL: srv.URL,
+		})
+		if err != nil {
+			t.Fatalf("openai.New: %v", err)
+		}
+		return model
+	})
+	initializeHarness(t, h)
+	sessionID := createSession(t, h, 2, t.TempDir(), nil)
+
+	_, _ = h.call(3, "session/prompt", map[string]any{
+		"sessionId": sessionID,
+		"prompt":    []any{map[string]any{"type": "text", "text": "test multi-part replace"}},
+	})
+
+	var (
+		thought         strings.Builder
+		message         strings.Builder
+		sawThoughtReset bool
+		sawMessageReset bool
+		sawIdle         bool
+	)
+	for !sawIdle {
+		update := h.nextUpdate("")
+		switch update["sessionUpdate"] {
+		case "agent_thought":
+			sawThoughtReset = true
+			thought.Reset()
+		case "agent_thought_chunk":
+			content, _ := update["content"].(map[string]any)
+			chunk, _ := content["text"].(string)
+			thought.WriteString(chunk)
+		case "agent_message":
+			sawMessageReset = true
+			message.Reset()
+		case "agent_message_chunk":
+			content, _ := update["content"].(map[string]any)
+			chunk, _ := content["text"].(string)
+			message.WriteString(chunk)
+		case "state_update":
+			if update["state"] == "idle" {
+				sawIdle = true
+			}
+		}
+	}
+
+	if !sawThoughtReset {
+		t.Fatal("expected agent_thought reset when second reasoning item replaced provisional text")
+	}
+	if thought.String() != "Part one. Part two final." {
+		t.Fatalf("displayed thought = %q, want %q", thought.String(), "Part one. Part two final.")
+	}
+	if !sawMessageReset {
+		t.Fatal("expected agent_message reset when refusal.done replaced provisional refusal")
+	}
+	if message.String() != "Authoritative refusal." {
+		t.Fatalf("displayed message = %q, want %q", message.String(), "Authoritative refusal.")
 	}
 }
 
@@ -560,6 +794,7 @@ func TestPromptDetectsEvictedEventGapOnSlowSubscriber(t *testing.T) {
 	// detect the sequence gap and fail with an overflow error rather than
 	// silently completing with missing output.
 	const totalDeltas = 22_000
+	firstDeltaGate := make(chan struct{})
 	firstBlocked := make(chan struct{})
 	releaseWriter := make(chan struct{})
 	probeReady := make(chan struct{})
@@ -576,7 +811,11 @@ func TestPromptDetectsEvictedEventGapOnSlowSubscriber(t *testing.T) {
 			Models:       []provider.ModelInfo{{ID: "mock-1", Name: "Mock One"}},
 		},
 		newModel: func() llm.Model {
-			return &gatedDeltaModel{totalDeltas: totalDeltas, probeReady: probeReady}
+			return &gatedDeltaModel{
+				totalDeltas:    totalDeltas,
+				firstDeltaGate: firstDeltaGate,
+				probeReady:     probeReady,
+			}
 		},
 	})
 	if err != nil {
@@ -642,10 +881,12 @@ func TestPromptDetectsEvictedEventGapOnSlowSubscriber(t *testing.T) {
 		}
 	}()
 	t.Cleanup(func() {
-		select {
-		case <-releaseWriter:
-		default:
-			close(releaseWriter)
+		for _, ch := range []chan struct{}{firstDeltaGate, probeReady, releaseWriter} {
+			select {
+			case <-ch:
+			default:
+				close(ch)
+			}
 		}
 		if err := h.stop(); err != nil {
 			t.Errorf("harness.stop: %v", err)
@@ -665,6 +906,10 @@ func TestPromptDetectsEvictedEventGapOnSlowSubscriber(t *testing.T) {
 		"prompt":    []any{map[string]any{"type": "text", "text": "evict"}},
 	})
 	_ = resultOf(t, resp)
+
+	// Open the first-delta gate only after session/prompt has returned its RPC
+	// response so slowChunkWriter cannot block writeMu before h.call finishes.
+	close(firstDeltaGate)
 
 	select {
 	case <-firstBlocked:

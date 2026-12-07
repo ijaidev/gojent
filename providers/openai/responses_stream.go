@@ -177,6 +177,9 @@ func (s *streamState) apply(event responses.ResponseStreamEventUnion) error {
 		return fmt.Errorf("%w: openai audio output", llm.ErrUnsupported)
 
 	default:
+		if event.Type == "" {
+			return fmt.Errorf("%w: openai stream event has no type", llm.ErrInvalidMessage)
+		}
 		if strings.HasPrefix(event.Type, "response.audio.") {
 			return fmt.Errorf("%w: openai audio output", llm.ErrUnsupported)
 		}

@@ -767,8 +767,13 @@ func (s *Service) execute(r *run) {
 	for event := range execution.Events() {
 		switch typed := event.(type) {
 		case agent.TextDelta:
-			if delta := text.delta(typed.Step, typed.Index, typed.Text, typed.Replace); delta != "" {
-				r.emit(EventTextDelta, TextDeltaEvent{Step: typed.Step, Index: typed.Index, Text: delta})
+			if delta, replaced := text.apply(typed.Step, typed.Index, typed.Text, typed.Replace); delta != "" {
+				r.emit(EventTextDelta, TextDeltaEvent{
+					Step:    typed.Step,
+					Index:   typed.Index,
+					Text:    delta,
+					Replace: replaced,
+				})
 			}
 		case agent.ThinkingDelta:
 			if delta, replaced := thinking.apply(typed.Step, typed.Index, typed.Text, typed.Replace); delta != "" {

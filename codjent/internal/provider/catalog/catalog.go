@@ -772,13 +772,24 @@ func resolveContextWindow(config provider.Config, modelID string) int {
 		}
 	}
 
+	formatResolved := 0
 	for index := range catalog.Providers {
 		p := &catalog.Providers[index]
-		if p.Format == config.Format {
-			if cw := presetModelContextWindow(p, modelID); cw > 0 {
-				return cw
-			}
+		if p.Format != config.Format {
+			continue
 		}
+		cw := presetModelContextWindow(p, modelID)
+		if cw <= 0 {
+			continue
+		}
+		if formatResolved == 0 {
+			formatResolved = cw
+		} else if formatResolved != cw {
+			return 0
+		}
+	}
+	if formatResolved > 0 {
+		return formatResolved
 	}
 
 	resolved := 0

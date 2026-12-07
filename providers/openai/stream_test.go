@@ -574,6 +574,21 @@ func TestStreamRejectsUnknownEvent(t *testing.T) {
 	}
 
 	// Audio output and malformed payloads must still fail closed.
+	t.Run("missing event type fails closed", func(t *testing.T) {
+		err := streamErrorForEvents(t,
+			responseCreatedEvent(responseFixture(nil, "in_progress")),
+			map[string]any{},
+			outputItemAddedEvent(2, 0, messageItem("msg_1", "")),
+			contentPartAddedEvent(3, 0, 0, "msg_1", ""),
+			textDeltaEvent(4, 0, 0, "msg_1", "hello"),
+			outputItemDoneEvent(5, 0, message),
+			responseCompletedEvent(response),
+		)
+		if !errors.Is(err, llm.ErrInvalidMessage) {
+			t.Fatalf("missing type: err = %v, want ErrInvalidMessage", err)
+		}
+	})
+
 	t.Run("audio output fails closed", func(t *testing.T) {
 		for _, eventType := range []string{"response.audio.delta", "response.audio.future"} {
 			err := streamErrorForEvents(t,

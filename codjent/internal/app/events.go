@@ -39,11 +39,14 @@ type RunStartedEvent struct {
 }
 
 // TextDeltaEvent is a chunk of assistant text. Index is the canonical part
-// index; Step identifies the model exchange it belongs to.
+// index; Step identifies the model exchange it belongs to. Replace is true when
+// Text replaces previously streamed text for that part rather than appending to
+// it.
 type TextDeltaEvent struct {
-	Step  int    `json:"step"`
-	Index int    `json:"index"`
-	Text  string `json:"text"`
+	Step    int    `json:"step"`
+	Index   int    `json:"index"`
+	Text    string `json:"text"`
+	Replace bool   `json:"replace,omitempty"`
 }
 
 // ThinkingDeltaEvent is a chunk of model reasoning. Index is the canonical part

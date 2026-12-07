@@ -38,6 +38,7 @@ type streamState struct {
 	ended     map[int]bool
 
 	messageStarted bool
+	messageStopped bool
 	stopReason     anthropic.StopReason
 	stopDetails    anthropic.RefusalStopDetails
 	usage          llm.Usage
@@ -65,6 +66,10 @@ func (s *streamState) emit(event llm.StreamEvent) error {
 
 // apply consumes one SDK stream event.
 func (s *streamState) apply(event anthropic.MessageStreamEventUnion) error {
+	if s.messageStopped {
+		return fmt.Errorf("%w: anthropic stream event %q after message_stop", llm.ErrInvalidMessage, event.Type)
+	}
+
 	switch event.Type {
 	case "message_start":
 		return s.startMessage(event.Message)
@@ -85,12 +90,16 @@ func (s *streamState) apply(event anthropic.MessageStreamEventUnion) error {
 		return nil
 
 	case "message_stop":
+		s.messageStopped = true
 		return nil
 
 	case "ping":
 		return nil
 
 	default:
+		if event.Type == "" {
+			return fmt.Errorf("%w: anthropic stream event has no type", llm.ErrInvalidMessage)
+		}
 		return s.emitProviderEvent(event.RawJSON())
 	}
 }
@@ -272,6 +281,9 @@ func (s *streamState) applyDelta(blockIndex int64, delta anthropic.MessageStream
 		return s.emitProviderEvent(rawEvent)
 
 	default:
+		if delta.Type == "" {
+			return fmt.Errorf("%w: anthropic content block delta has no type", llm.ErrInvalidMessage)
+		}
 		return s.emitProviderEvent(rawEvent)
 	}
 }
