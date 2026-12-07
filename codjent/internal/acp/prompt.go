@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -343,9 +344,31 @@ func (s *Server) streamRun(ctx context.Context, sess *session, runID string, per
 	}
 
 	failWithGap := func() {
-		// Cancel the underlying app run before reporting idle and clearing
-		// activeRunID so an active run cannot keep generating unobserved.
+		// Cancel the underlying app run and wait briefly for it to release
+		// thread ownership before reporting idle and clearing activeRunID.
 		_ = s.service.CancelRun(runID)
+		if cancel != nil {
+			cancel()
+			cancel = nil
+		}
+		if _, waitLive, waitCancel, subErr := s.service.Subscribe(runID, math.MaxInt64); subErr == nil {
+			timer := time.NewTimer(2 * time.Second)
+			defer timer.Stop()
+			defer waitCancel()
+		waitLoop:
+			for {
+				select {
+				case _, open := <-waitLive:
+					if !open {
+						break waitLoop
+					}
+				case <-ctx.Done():
+					break waitLoop
+				case <-timer.C:
+					break waitLoop
+				}
+			}
+		}
 		state.fail("run event stream overflowed: missed events")
 	}
 

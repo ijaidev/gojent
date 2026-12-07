@@ -1032,20 +1032,20 @@ func TestPromptDetectsEvictedEventGapOnSlowSubscriber(t *testing.T) {
 		t.Fatalf("error message = %q, want overflow diagnostic", errMsg)
 	}
 
-	// Verify the active app run was canceled instead of continuing in background.
-	cancelDeadline := time.After(5 * time.Second)
-	for {
-		info, infoErr := service.GetRun(runID)
-		if infoErr != nil {
-			t.Fatalf("GetRun: %v", infoErr)
-		}
-		if info.Status == app.RunCanceled || info.Status == app.RunFailed {
-			break
-		}
-		select {
-		case <-cancelDeadline:
-			t.Fatalf("expected app run %s to be canceled after gap, got status=%s", runID, info.Status)
-		case <-time.After(10 * time.Millisecond):
-		}
+	// Verify the active app run already reached terminal state and released
+	// thread ownership before idle was reported.
+	info, infoErr := service.GetRun(runID)
+	if infoErr != nil {
+		t.Fatalf("GetRun: %v", infoErr)
+	}
+	if info.Status != app.RunCanceled && info.Status != app.RunFailed {
+		t.Fatalf("expected app run %s to be terminal before idle, got status=%s", runID, info.Status)
+	}
+	afterDetail, err := service.GetThread(context.Background(), sessionID)
+	if err != nil {
+		t.Fatalf("GetThread after gap: %v", err)
+	}
+	if afterDetail.ActiveRun != nil {
+		t.Fatalf("expected thread active run cleared before idle, got %+v", afterDetail.ActiveRun)
 	}
 }

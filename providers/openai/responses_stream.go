@@ -772,7 +772,7 @@ func (s *streamState) emitReasoning(state *streamOutputItem, item *responses.Res
 		state.index = s.reservePart()
 	}
 	state.emitted = true
-	if state.reasoningStreamed {
+	if state.reasoningStreamed && (len(part.Summary) > 0 || part.Text != "") {
 		if err := s.emit(llm.PartDelta{
 			Index:   state.index,
 			Kind:    llm.PartTypeReasoning,

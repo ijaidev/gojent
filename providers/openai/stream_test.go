@@ -785,6 +785,64 @@ func TestStreamReasoningFromTerminal(t *testing.T) {
 	}
 }
 
+func TestStreamReasoningTextPreservedWhenFinalSummaryEmpty(t *testing.T) {
+	finalReasoning := map[string]any{
+		"id":                "rs_empty_summary",
+		"type":              "reasoning",
+		"status":            "completed",
+		"encrypted_content": "enc_keep_text",
+		"summary":           []any{},
+	}
+	finalMessage := messageItem("msg_1", "done")
+	response := responseFixture([]any{finalReasoning, finalMessage}, "completed")
+
+	model := newTestModel(t, func(w http.ResponseWriter, r *http.Request) {
+		writeSSE(t, w,
+			responseCreatedEvent(responseFixture(nil, "in_progress")),
+			outputItemAddedEvent(1, 0, map[string]any{"id": "rs_empty_summary", "type": "reasoning", "summary": []any{}}),
+			map[string]any{
+				"type":            "response.reasoning_text.delta",
+				"sequence_number": 2,
+				"output_index":    0,
+				"delta":           "streamed raw thought",
+			},
+			outputItemDoneEvent(3, 0, finalReasoning),
+			outputItemAddedEvent(4, 1, messageItem("msg_1", "")),
+			contentPartAddedEvent(5, 1, 0, "msg_1", ""),
+			textDeltaEvent(6, 1, 0, "msg_1", "done"),
+			textDoneEvent(7, 1, 0, "msg_1", "done"),
+			contentPartDoneEvent(8, 1, 0, "msg_1", "done"),
+			outputItemDoneEvent(9, 1, finalMessage),
+			responseCompletedEvent(response),
+		)
+	})
+
+	stream, err := model.Stream(context.Background(), &llm.Request{
+		Messages: []llm.Message{llm.UserMessage("hi")},
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	assembled := llmtest.Collect(t, stream)
+	if len(assembled.Message.Content) != 2 {
+		t.Fatalf("content = %+v, want 2 parts", assembled.Message.Content)
+	}
+	reasoning, ok := assembled.Message.Content[0].(*llm.ReasoningPart)
+	if !ok {
+		t.Fatalf("part 0 = %T, want *llm.ReasoningPart", assembled.Message.Content[0])
+	}
+	if reasoning.Text != "streamed raw thought" {
+		t.Fatalf("reasoning.Text = %q, want %q", reasoning.Text, "streamed raw thought")
+	}
+	state, err := stateOf(reasoning)
+	if err != nil {
+		t.Fatalf("stateOf: %v", err)
+	}
+	if state.ItemID != "rs_empty_summary" || state.EncryptedContent != "enc_keep_text" {
+		t.Fatalf("state = %+v", state)
+	}
+}
+
 func TestStreamFunctionCallProviderStatus(t *testing.T) {
 	final := functionCallItem("fc_1", "call_1", "lookup", `{}`, "completed")
 	response := responseFixture([]any{final}, "completed")
