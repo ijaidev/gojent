@@ -6,6 +6,7 @@ permissions:
 concurrency:
   group: release-publish
   cancel-in-progress: false
+  queue: max
 
 on:
   workflow_run:

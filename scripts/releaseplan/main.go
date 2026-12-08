@@ -526,7 +526,8 @@ func parseChangelog(file, content string) (*changelogDoc, []violation) {
 	seenVersions := map[string]int{}
 
 	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
-	inFence := false
+	var fenceChar byte
+	fenceLen := 0
 	currentIdx := -1
 	var bodyLines []string
 
@@ -541,15 +542,19 @@ func parseChangelog(file, content string) (*changelogDoc, []violation) {
 
 	for i, line := range lines {
 		lineNo := i + 1
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
-			inFence = !inFence
+		if fenceLen > 0 {
 			if currentIdx >= 0 {
 				bodyLines = append(bodyLines, line)
 			}
+			if isClosingFence(line, fenceChar, fenceLen) {
+				fenceChar = 0
+				fenceLen = 0
+			}
 			continue
 		}
-		if inFence {
+		if ch, n := openingFence(line); n > 0 {
+			fenceChar = ch
+			fenceLen = n
 			if currentIdx >= 0 {
 				bodyLines = append(bodyLines, line)
 			}
@@ -675,6 +680,41 @@ func parseChangelog(file, content string) (*changelogDoc, []violation) {
 	}
 
 	return doc, violations
+}
+
+func openingFence(line string) (fenceChar byte, fenceLen int) {
+	trimmed := strings.TrimLeft(line, " \t")
+	if len(trimmed) < 3 {
+		return 0, 0
+	}
+	ch := trimmed[0]
+	if ch != '`' && ch != '~' {
+		return 0, 0
+	}
+	n := 0
+	for n < len(trimmed) && trimmed[n] == ch {
+		n++
+	}
+	if n < 3 {
+		return 0, 0
+	}
+	// CommonMark: backtick info strings cannot contain backticks.
+	if ch == '`' && strings.ContainsRune(trimmed[n:], '`') {
+		return 0, 0
+	}
+	return ch, n
+}
+
+func isClosingFence(line string, fenceChar byte, minLen int) bool {
+	trimmed := strings.TrimLeft(line, " \t")
+	n := 0
+	for n < len(trimmed) && trimmed[n] == fenceChar {
+		n++
+	}
+	if n < minLen {
+		return false
+	}
+	return strings.TrimSpace(trimmed[n:]) == ""
 }
 
 func tagFor(dir, version string) string {

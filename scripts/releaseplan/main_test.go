@@ -385,3 +385,17 @@ func TestIsLatestStableRootTag(t *testing.T) {
 		}
 	}
 }
+
+func TestParseChangelogNestedFences(t *testing.T) {
+	content := "# Changelog\n\n## [Unreleased]\n\n## [0.6.0] - 2026-12-09\n\n````markdown\n```go\nfmt.Println(\"hi\")\n```\n## [0.0.1] - 2026-01-01\n````\n\n## [0.5.0] - 2026-12-08\n\n- Previous.\n"
+	doc, violations := parseChangelog("CHANGELOG.md", content)
+	if len(violations) != 0 {
+		t.Fatalf("unexpected violations: %v", violations)
+	}
+	if len(doc.sections) != 2 {
+		t.Fatalf("got %d sections, want 2", len(doc.sections))
+	}
+	if doc.sections[0].versionRaw != "0.6.0" || doc.sections[1].versionRaw != "0.5.0" {
+		t.Fatalf("sections = %+v", doc.sections)
+	}
+}
