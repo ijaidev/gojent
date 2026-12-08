@@ -75,7 +75,7 @@ Every run emits typed values implementing the sealed `agent.Event` interface:
 
 Sinks must not block indefinitely in `Emit`; forward to a buffered channel or asynchronous queue when doing slow I/O. Because the runner isolates panics per sink, a panicking user sink never stops the internal `Run.Events()` stream from receiving `RunEnd`.
 
-In `StepEnd.Usage` and `Response.Usage`, `CachedTokens` (cache reads) and `CacheWriteTokens` (cache writes) accumulate across steps as subsets of `PromptTokens` without being double-counted into `PromptTokens` or `TotalTokens`.
+In `StepEnd.Usage` (one model call) and `Response.Usage` (accumulated across steps), `CachedTokens` (cache reads) and `CacheWriteTokens` (cache writes) are reported as subsets of `PromptTokens` without being double-counted into `PromptTokens` or `TotalTokens`.
 
 ## Wrapping seams for metrics
 
