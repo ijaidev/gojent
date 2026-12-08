@@ -99,7 +99,7 @@ func TestStreamThinkingAndText(t *testing.T) {
 		t.Fatalf("part 1 = %+v", response.Message.Content[1])
 	}
 
-	wantUsage := llm.Usage{PromptTokens: 15, CompletionTokens: 5, TotalTokens: 20, ReasoningTokens: 1, CachedTokens: 3}
+	wantUsage := llm.Usage{PromptTokens: 15, CompletionTokens: 5, TotalTokens: 20, ReasoningTokens: 1, CachedTokens: 3, CacheWriteTokens: 2}
 	if response.Usage != wantUsage {
 		t.Fatalf("usage = %+v, want %+v", response.Usage, wantUsage)
 	}

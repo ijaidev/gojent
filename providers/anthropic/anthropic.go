@@ -71,17 +71,21 @@ type Config struct {
 	// Reasoning optionally configures provider-level default reasoning
 	// settings. Request-level settings take precedence.
 	Reasoning *llm.ReasoningConfig
+	// PromptCache optionally configures provider-level default prompt caching
+	// settings. Request-level settings take precedence.
+	PromptCache *llm.PromptCacheConfig
 }
 
 // Model implements the llm.Model and llm.Streamer interfaces using the
 // Anthropic Messages API.
 type Model struct {
-	modelID    string
-	client     anthropic.Client
-	headers    http.Header
-	headerFunc func(ctx context.Context) (http.Header, error)
-	maxTokens  int
-	reasoning  *llm.ReasoningConfig
+	modelID     string
+	client      anthropic.Client
+	headers     http.Header
+	headerFunc  func(ctx context.Context) (http.Header, error)
+	maxTokens   int
+	reasoning   *llm.ReasoningConfig
+	promptCache *llm.PromptCacheConfig
 }
 
 var (
@@ -122,12 +126,13 @@ func New(_ context.Context, cfg Config) (*Model, error) {
 	}
 
 	return &Model{
-		modelID:    cfg.Model,
-		client:     client,
-		headers:    headers,
-		headerFunc: cfg.HeaderFunc,
-		maxTokens:  maxTokens,
-		reasoning:  cfg.Reasoning.Clone(),
+		modelID:     cfg.Model,
+		client:      client,
+		headers:     headers,
+		headerFunc:  cfg.HeaderFunc,
+		maxTokens:   maxTokens,
+		reasoning:   cfg.Reasoning.Clone(),
+		promptCache: cfg.PromptCache.Clone(),
 	}, nil
 }
 
@@ -180,7 +185,9 @@ func (m *Model) Info() llm.Info {
 			AudioOut:           false,
 			Video:              false,
 			Documents:          true,
-			PromptCaching:      llm.CacheModeNone,
+			PromptCaching:      llm.CacheModeExplicit,
+			PromptCacheTTL:     true,
+			PromptCacheKey:     false,
 			Citations:          false,
 		},
 	}
@@ -237,4 +244,12 @@ func (m *Model) resolveReasoning(req *llm.Request) *llm.ReasoningConfig {
 		return req.Reasoning
 	}
 	return m.reasoning
+}
+
+// resolvePromptCache merges request-level prompt caching with provider defaults.
+func (m *Model) resolvePromptCache(req *llm.Request) *llm.PromptCacheConfig {
+	if req != nil && req.PromptCache != nil {
+		return req.PromptCache
+	}
+	return m.promptCache
 }

@@ -229,5 +229,6 @@ func usageFromValues(input, output, cacheWrite, cacheRead, thinking int64) llm.U
 		TotalTokens:      int(prompt + output),
 		ReasoningTokens:  int(thinking),
 		CachedTokens:     int(cacheRead),
+		CacheWriteTokens: int(cacheWrite),
 	}
 }

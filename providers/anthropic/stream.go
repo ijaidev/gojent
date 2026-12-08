@@ -413,10 +413,17 @@ func (s *streamState) finish() error {
 
 // applyDeltaUsage overlays the cumulative usage snapshot from message_delta.
 func applyDeltaUsage(current *llm.Usage, usage anthropic.MessageDeltaUsage) {
+	freshInput := current.PromptTokens - current.CacheWriteTokens - current.CachedTokens
 	if usage.JSON.InputTokens.Valid() {
-		current.PromptTokens = int(usage.InputTokens + usage.CacheCreationInputTokens + usage.CacheReadInputTokens)
+		freshInput = int(usage.InputTokens)
+	}
+	if usage.JSON.CacheCreationInputTokens.Valid() {
+		current.CacheWriteTokens = int(usage.CacheCreationInputTokens)
+	}
+	if usage.JSON.CacheReadInputTokens.Valid() {
 		current.CachedTokens = int(usage.CacheReadInputTokens)
 	}
+	current.PromptTokens = freshInput + current.CacheWriteTokens + current.CachedTokens
 	if usage.JSON.OutputTokens.Valid() {
 		current.CompletionTokens = int(usage.OutputTokens)
 	}
