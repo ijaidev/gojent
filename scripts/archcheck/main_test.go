@@ -21,6 +21,8 @@ func TestAreaFor(t *testing.T) {
 		{name: "shared provider helper", path: "providers/internal/httpheader/httpheader.go", want: "providers/internal"},
 		{name: "external provider", path: "providers/anthropic/anthropic.go", want: "provider:anthropic"},
 		{name: "store", path: "stores/sqlite/sqlite.go", want: "store:sqlite"},
+		{name: "telemetry", path: "telemetry/telemetry.go", want: "telemetry"},
+		{name: "telemetry subpackage", path: "telemetry/internal/conv.go", want: "telemetry"},
 		{name: "codjent app", path: "codjent/internal/app/app.go", want: "codjent/app"},
 		{name: "codjent acp", path: "codjent/internal/acp/server.go", want: "codjent/acp"},
 		{name: "codjent tui", path: "codjent/internal/tui/tui.go", want: "codjent/tui"},
@@ -55,6 +57,8 @@ func TestImportArea(t *testing.T) {
 		{name: "shared provider helper", importPath: "github.com/ijaidev/gojent/providers/internal/httpheader", want: "providers/internal", wantOK: true},
 		{name: "store", importPath: "github.com/ijaidev/gojent/stores/sqlite", want: "store:sqlite", wantOK: true},
 		{name: "tools", importPath: "github.com/ijaidev/gojent/tools/fs", want: "tools", wantOK: true},
+		{name: "telemetry", importPath: "github.com/ijaidev/gojent/telemetry", want: "telemetry", wantOK: true},
+		{name: "telemetry subpackage", importPath: "github.com/ijaidev/gojent/telemetry/internal", want: "telemetry", wantOK: true},
 		{name: "codjent app", importPath: "github.com/ijaidev/gojent/codjent/internal/app", want: "codjent/app", wantOK: true},
 		{name: "codjent acp", importPath: "github.com/ijaidev/gojent/codjent/internal/acp", want: "codjent/acp", wantOK: true},
 		{name: "codjent command", importPath: "github.com/ijaidev/gojent/codjent/cmd/codjent", want: "codjent/cmd", wantOK: true},
@@ -93,6 +97,17 @@ func TestAllowed(t *testing.T) {
 		{name: "store may import core", from: "store:sqlite", to: "core", want: true},
 		{name: "store may not import another store", from: "store:sqlite", to: "store:postgres", want: false},
 		{name: "shared helpers may import core", from: "providers/internal", to: "core", want: true},
+		{name: "telemetry may import core", from: "telemetry", to: "core", want: true},
+		{name: "telemetry may import itself", from: "telemetry", to: "telemetry", want: true},
+		{name: "telemetry may not import a provider", from: "telemetry", to: "provider:openai", want: false},
+		{name: "telemetry may not import a store", from: "telemetry", to: "store:sqlite", want: false},
+		{name: "telemetry may not import tools", from: "telemetry", to: "tools", want: false},
+		{name: "telemetry may not import mcp", from: "telemetry", to: "mcp", want: false},
+		{name: "core may not import telemetry", from: "core", to: "telemetry", want: false},
+		{name: "tools may not import telemetry", from: "tools", to: "telemetry", want: false},
+		{name: "mcp may not import telemetry", from: "mcp", to: "telemetry", want: false},
+		{name: "provider may not import telemetry", from: "provider:openai", to: "telemetry", want: false},
+		{name: "store may not import telemetry", from: "store:sqlite", to: "telemetry", want: false},
 		{name: "app may not import tui", from: "codjent/app", to: "codjent/tui", want: false},
 		{name: "app may import provider", from: "codjent/app", to: "codjent/provider", want: true},
 		{name: "app may import tools", from: "codjent/app", to: "tools", want: true},
@@ -135,6 +150,7 @@ func TestStdlibOnly(t *testing.T) {
 		{name: "root mock provider", area: "provider:mockllm", want: true},
 		{name: "external provider", area: "provider:openai", want: false},
 		{name: "store", area: "store:sqlite", want: false},
+		{name: "telemetry", area: "telemetry", want: false},
 		{name: "codjent app", area: "codjent/app", want: false},
 		{name: "codjent acp", area: "codjent/acp", want: true},
 		{name: "example", area: "example", want: false},
@@ -263,6 +279,15 @@ import (
 `)
 	writeFile(t, root, "examples/google/main.go", `package main
 import _ "github.com/ijaidev/gojent/providers/google"
+`)
+	writeFile(t, root, "telemetry/telemetry.go", `package telemetry
+import (
+	_ "github.com/ijaidev/gojent/core/agent"
+	_ "go.opentelemetry.io/otel"
+)
+`)
+	writeFile(t, root, "telemetry/telemetry_test.go", `package telemetry
+import _ "go.opentelemetry.io/otel/sdk/trace"
 `)
 
 	violations, err := run(root)
@@ -690,6 +715,70 @@ func TestRunForbidsGoModReplace(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestRunTelemetryRestrictions(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	writeFile(t, root, "go.mod", "module github.com/ijaidev/gojent\n\ngo 1.25.5\n")
+	writeFile(t, root, "telemetry/ok.go", `package telemetry
+import (
+	_ "github.com/ijaidev/gojent/core/agent"
+	_ "go.opentelemetry.io/otel"
+	_ "go.opentelemetry.io/otel/metric"
+	_ "go.opentelemetry.io/otel/trace"
+)
+`)
+	writeFile(t, root, "telemetry/ok_test.go", `package telemetry
+import (
+	_ "go.opentelemetry.io/otel/sdk/metric"
+	_ "go.opentelemetry.io/otel/sdk/trace"
+)
+`)
+	writeFile(t, root, "telemetry/bad_sdk.go", `package telemetry
+import (
+	_ "go.opentelemetry.io/otel/sdk"
+	_ "go.opentelemetry.io/otel/sdk/trace"
+)
+`)
+	writeFile(t, root, "telemetry/bad_exporters.go", `package telemetry
+import (
+	_ "go.opentelemetry.io/otel/exporters"
+	_ "go.opentelemetry.io/otel/exporters/otlp/otlptrace"
+)
+`)
+	writeFile(t, root, "telemetry/bad_dep.go", `package telemetry
+import _ "github.com/ijaidev/gojent/providers/openai"
+`)
+	writeFile(t, root, "core/agent/bad.go", `package agent
+import _ "github.com/ijaidev/gojent/telemetry"
+`)
+	writeFile(t, root, "mcp/bad.go", `package mcp
+import _ "github.com/ijaidev/gojent/telemetry"
+`)
+
+	violations, err := run(root)
+	if err != nil {
+		t.Fatalf("run() error = %v", err)
+	}
+	if len(violations) != 7 {
+		t.Fatalf("run() violations = %d, want 7:\n%s", len(violations), joinViolations(violations))
+	}
+	joined := joinViolations(violations)
+	for _, want := range []string{
+		`telemetry/bad_sdk.go:3: telemetry imports "go.opentelemetry.io/otel/sdk"`,
+		`telemetry/bad_sdk.go:4: telemetry imports "go.opentelemetry.io/otel/sdk/trace"`,
+		`telemetry/bad_exporters.go:3: telemetry imports "go.opentelemetry.io/otel/exporters"`,
+		`telemetry/bad_exporters.go:4: telemetry imports "go.opentelemetry.io/otel/exporters/otlp/otlptrace"`,
+		`telemetry/bad_dep.go:2: telemetry imports "github.com/ijaidev/gojent/providers/openai"`,
+		`core/agent/bad.go:2: core imports "github.com/ijaidev/gojent/telemetry"`,
+		`mcp/bad.go:2: mcp imports "github.com/ijaidev/gojent/telemetry"`,
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("violations missing %q:\n%s", want, joined)
+		}
+	}
 }
 
 func writeFile(t *testing.T, root, rel, content string) {

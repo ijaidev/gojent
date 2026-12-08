@@ -33,7 +33,7 @@ Go 1.25.5 or newer is required.
 go get github.com/ijaidev/gojent@latest
 ```
 
-Optional providers, durable stores, and the MCP client are separate modules:
+Optional providers, durable stores, the MCP client, and OpenTelemetry instrumentation are separate modules:
 
 ```bash
 go get github.com/ijaidev/gojent/providers/anthropic
@@ -42,6 +42,7 @@ go get github.com/ijaidev/gojent/providers/openai
 go get github.com/ijaidev/gojent/stores/sqlite
 go get github.com/ijaidev/gojent/stores/postgres
 go get github.com/ijaidev/gojent/mcp
+go get github.com/ijaidev/gojent/telemetry
 ```
 
 ## Quickstart
@@ -98,6 +99,7 @@ tools and a real model provider, or explore runnable programs in [`examples/`](e
 | Model providers | [Model Providers](https://gojent.com/docs/modules/providers) | [`google`](https://pkg.go.dev/github.com/ijaidev/gojent/providers/google) · [`openai`](https://pkg.go.dev/github.com/ijaidev/gojent/providers/openai) · [`anthropic`](https://pkg.go.dev/github.com/ijaidev/gojent/providers/anthropic) · [`mockllm`](https://pkg.go.dev/github.com/ijaidev/gojent/providers/mockllm) |
 | Durable session stores | [Session Stores](https://gojent.com/docs/modules/stores) | [`stores/sqlite`](https://pkg.go.dev/github.com/ijaidev/gojent/stores/sqlite) · [`stores/postgres`](https://pkg.go.dev/github.com/ijaidev/gojent/stores/postgres) |
 | MCP client | [MCP Client](https://gojent.com/docs/modules/mcp) | [`mcp`](https://pkg.go.dev/github.com/ijaidev/gojent/mcp) |
+| Telemetry | [OpenTelemetry](https://gojent.com/docs/modules/telemetry) | [`telemetry`](https://pkg.go.dev/github.com/ijaidev/gojent/telemetry) |
 | Extending & development | [Extending Gojent](https://gojent.com/docs/guides/extending) · [Development & Releases](https://gojent.com/docs/guides/development) | [`llmtest`](https://pkg.go.dev/github.com/ijaidev/gojent/core/llm/llmtest) · [`sessiontest`](https://pkg.go.dev/github.com/ijaidev/gojent/core/session/sessiontest) |
 
 ## Reference app: codjent
