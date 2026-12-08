@@ -80,6 +80,8 @@ type Features struct {
 	Video              bool      `json:"video"`
 	Documents          bool      `json:"documents"`
 	PromptCaching      CacheMode `json:"prompt_caching"`
+	PromptCacheTTL     bool      `json:"prompt_cache_ttl,omitempty"`
+	PromptCacheKey     bool      `json:"prompt_cache_key,omitempty"`
 	Citations          bool      `json:"citations"`
 }
 

@@ -31,6 +31,13 @@ func WithReasoning(reasoning llm.ReasoningConfig) Option {
 	}
 }
 
+// WithPromptCache overrides prompt caching configuration for one run.
+func WithPromptCache(cache llm.PromptCacheConfig) Option {
+	return func(cfg *RunOptions) {
+		cfg.PromptCache = cache.Clone()
+	}
+}
+
 // WithResponseFormat constrains output for one run.
 func WithResponseFormat(format *llm.ResponseFormat) Option {
 	return func(cfg *RunOptions) {

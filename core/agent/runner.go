@@ -350,6 +350,7 @@ func (r *runner) request(conversation []llm.Message) *llm.Request {
 		Tools:          r.tools.definitions(),
 		ToolChoice:     r.opts.ToolChoice,
 		Reasoning:      r.opts.Reasoning.Clone(),
+		PromptCache:    r.opts.PromptCache.Clone(),
 		ResponseFormat: r.opts.ResponseFormat.Clone(),
 		Temperature:    cloneFloat(r.opts.Temperature),
 		MaxTokens:      cloneInt(r.opts.MaxTokens),
@@ -409,6 +410,7 @@ func addUsage(total, call llm.Usage) llm.Usage {
 		TotalTokens:      total.TotalTokens + call.TotalTokens,
 		ReasoningTokens:  total.ReasoningTokens + call.ReasoningTokens,
 		CachedTokens:     total.CachedTokens + call.CachedTokens,
+		CacheWriteTokens: total.CacheWriteTokens + call.CacheWriteTokens,
 	}
 }
 

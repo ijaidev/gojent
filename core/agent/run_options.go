@@ -58,6 +58,9 @@ type RunOptions struct {
 	// Reasoning overrides reasoning configuration. The agent default is used
 	// when nil.
 	Reasoning *llm.ReasoningConfig
+	// PromptCache overrides prompt caching configuration. The agent default is
+	// used when nil.
+	PromptCache *llm.PromptCacheConfig
 	// ResponseFormat constrains structured output. The agent default is used
 	// when nil.
 	ResponseFormat *llm.ResponseFormat
@@ -98,6 +101,7 @@ func (o RunOptions) snapshot() RunOptions {
 	o.Session = cloneSession(o.Session)
 	o.Tools = slices.Clone(o.Tools)
 	o.Reasoning = o.Reasoning.Clone()
+	o.PromptCache = o.PromptCache.Clone()
 	o.ResponseFormat = o.ResponseFormat.Clone()
 	o.Temperature = cloneFloat(o.Temperature)
 	o.MaxTokens = cloneInt(o.MaxTokens)

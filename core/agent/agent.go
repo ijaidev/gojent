@@ -33,6 +33,7 @@ type Agent struct {
 	maxParallelTools int
 	maxSubagentDepth int
 	reasoning        *llm.ReasoningConfig
+	promptCache      *llm.PromptCacheConfig
 	responseFormat   *llm.ResponseFormat
 	temperature      *float64
 	maxTokens        *int
@@ -81,6 +82,8 @@ type Config struct {
 
 	// Reasoning configures reasoning.
 	Reasoning *llm.ReasoningConfig
+	// PromptCache configures prompt caching.
+	PromptCache *llm.PromptCacheConfig
 	// ResponseFormat constrains structured output.
 	ResponseFormat *llm.ResponseFormat
 	// Temperature sets sampling temperature.
@@ -125,6 +128,7 @@ func New(cfg Config) (*Agent, error) {
 		maxParallelTools: cfg.MaxParallelTools,
 		maxSubagentDepth: cfg.MaxSubagentDepth,
 		reasoning:        cfg.Reasoning.Clone(),
+		promptCache:      cfg.PromptCache.Clone(),
 		responseFormat:   cfg.ResponseFormat.Clone(),
 		temperature:      cloneFloat(cfg.Temperature),
 		maxTokens:        cloneInt(cfg.MaxTokens),
