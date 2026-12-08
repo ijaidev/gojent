@@ -206,14 +206,14 @@ func (r *runner) run(ctx context.Context, input ...llm.Message) (resp *Response,
 	ctx, ancestry, effectiveMaxDepth := r.initRuntime(ctx)
 	input = mergeMedia(input, r.opts.Media)
 	started := time.Now()
-	ctx, endRunTrace := r.startRunTrace(ctx, ancestry, input, started)
 	r.emit(RunStart{RunID: r.runID, Agent: r.name, Session: cloneSession(r.opts.Session), At: started})
+	var endRunTrace func(RunTraceEnd)
 	defer func() {
 		r.emit(RunEnd{Response: resp, Err: err})
 	}()
 	defer func() {
 		if endRunTrace != nil {
-			endRunTrace(RunTraceEnd{Response: resp, Err: err})
+			endRunTrace(RunTraceEnd{Response: cloneAgentResponse(resp), Err: err})
 		}
 	}()
 	// A panic in a dependency must not escape an asynchronous run. Convert it
@@ -225,10 +225,6 @@ func (r *runner) run(ctx context.Context, input ...llm.Message) (resp *Response,
 		}
 	}()
 
-	if ancestry.Depth > effectiveMaxDepth {
-		return nil, fmt.Errorf("%w: depth %d exceeds max %d", ErrMaxDepthExceeded, ancestry.Depth, effectiveMaxDepth)
-	}
-
 	var budgetCtx context.Context
 	var cancel context.CancelFunc
 	if r.opts.Budget.MaxDuration > 0 {
@@ -236,6 +232,12 @@ func (r *runner) run(ctx context.Context, input ...llm.Message) (resp *Response,
 		defer cancel()
 	} else {
 		budgetCtx = ctx
+	}
+
+	budgetCtx, endRunTrace = r.startRunTrace(budgetCtx, ancestry, input, started)
+
+	if ancestry.Depth > effectiveMaxDepth {
+		return nil, fmt.Errorf("%w: depth %d exceeds max %d", ErrMaxDepthExceeded, ancestry.Depth, effectiveMaxDepth)
 	}
 
 	conversation, err := r.load(budgetCtx)

@@ -36,9 +36,10 @@ type traceRecord struct {
 }
 
 type recordedRunTrace struct {
-	start agent.RunTraceStart
-	end   agent.RunTraceEnd
-	ended bool
+	start      agent.RunTraceStart
+	end        agent.RunTraceEnd
+	parentTool any
+	ended      bool
 }
 
 type recordedModelTrace struct {
@@ -60,7 +61,7 @@ func newTraceRecord() *traceRecord {
 func (tr *traceRecord) StartRun(ctx context.Context, info agent.RunTraceStart) (traceCtx context.Context, end func(agent.RunTraceEnd)) {
 	tr.mu.Lock()
 	idx := len(tr.runs)
-	tr.runs = append(tr.runs, recordedRunTrace{start: info})
+	tr.runs = append(tr.runs, recordedRunTrace{start: info, parentTool: ctx.Value(traceKeyTool)})
 	tr.events = append(tr.events, "startRun:"+info.Agent)
 	tr.mu.Unlock()
 
@@ -310,15 +311,20 @@ func TestTracer_GenerateAndStreamPropagationAndOrder(t *testing.T) {
 			if rs.StartedAt.IsZero() {
 				t.Error("RunTraceStart.StartedAt is zero")
 			}
-			if runs[0].end.Err != nil || runs[0].end.Response != resp {
-				t.Errorf("RunTraceEnd = %+v, want resp with nil err", runs[0].end)
+			if runs[0].end.Err != nil || runs[0].end.Response == nil || runs[0].end.Response == resp || !reflect.DeepEqual(runs[0].end.Response, resp) {
+				t.Errorf("RunTraceEnd = %+v, want defensive copy equal to resp with nil err", runs[0].end)
 			}
 
 			if len(store.loadRun) != 1 || store.loadRun[0] != resp.RunID {
 				t.Errorf("store.Load run ctx = %v, want [%q]", store.loadRun, resp.RunID)
 			}
-			if len(store.appendRun) == 0 || store.appendRun[0] != resp.RunID {
-				t.Errorf("store.Append run ctx = %v, want %q", store.appendRun, resp.RunID)
+			if len(store.appendRun) < 3 {
+				t.Errorf("store.Append calls = %d (%v), want at least 3 (input, tool batch, final)", len(store.appendRun), store.appendRun)
+			}
+			for i, gotRun := range store.appendRun {
+				if gotRun != resp.RunID {
+					t.Errorf("store.Append[%d] run ctx = %q, want %q", i, gotRun, resp.RunID)
+				}
 			}
 
 			if len(sawModelCtx) != 2 {
@@ -430,6 +436,8 @@ func TestTracer_StreamingTTFTAndStreamSpanClosureAndRetries(t *testing.T) {
 	t.Run("TTFT works without Sink and span closes only after stream finishes", func(t *testing.T) {
 		tracer := newTraceRecord()
 		var endedDuringRecv bool
+		var beforeFirstVisible time.Time
+		var afterFirstVisible time.Time
 
 		model := &scriptedStreamsModel{
 			build: func(ctx context.Context, callIdx int) (llm.Stream, error) {
@@ -448,7 +456,13 @@ func TestTracer_StreamingTTFTAndStreamSpanClosureAndRetries(t *testing.T) {
 				})
 				return &observingStream{
 					inner: inner,
-					onRecv: func(_ llm.StreamEvent, err error) {
+					onRecv: func(ev llm.StreamEvent, err error) {
+						if ps, ok := ev.(llm.PartStart); ok && ps.Index == 0 && beforeFirstVisible.IsZero() {
+							beforeFirstVisible = time.Now()
+						}
+						if pe, ok := ev.(llm.PartEnd); ok && pe.Index == 0 && afterFirstVisible.IsZero() {
+							afterFirstVisible = time.Now()
+						}
 						if errors.Is(err, io.EOF) {
 							models := tracer.Models()
 							if len(models) == 2 && models[1].ended {
@@ -491,8 +505,36 @@ func TestTracer_StreamingTTFTAndStreamSpanClosureAndRetries(t *testing.T) {
 		if models[1].end.FirstTokenAt.IsZero() {
 			t.Error("attempt 2 FirstTokenAt is zero despite streamed visible delta with Sink == nil")
 		}
+		if models[1].end.FirstTokenAt.Before(beforeFirstVisible) || models[1].end.FirstTokenAt.After(afterFirstVisible) {
+			t.Errorf("FirstTokenAt=%v outside first-visible window [%v, %v]", models[1].end.FirstTokenAt, beforeFirstVisible, afterFirstVisible)
+		}
 		if models[1].end.Response == nil || models[1].end.Response.Usage.TotalTokens != 10 {
 			t.Errorf("attempt 2 response usage = %+v, want TotalTokens 10", models[1].end.Response)
+		}
+	})
+
+	t.Run("FirstTokenAt stays zero when stream opens but emits no visible delta", func(t *testing.T) {
+		tracer := newTraceRecord()
+		model := &scriptedStreamsModel{
+			build: func(_ context.Context, _ int) (llm.Stream, error) {
+				return &failingMidStream{
+					events: []llm.StreamEvent{
+						llm.MessageStart{ID: "m-empty"},
+					},
+					err: errors.New("stream died before first token"),
+				}, nil
+			},
+		}
+		a := mustAgent(t, agent.Config{Name: "streamer", Model: model})
+		if _, err := a.Generate(context.Background(), "hi", agent.WithTracer(tracer)); err == nil {
+			t.Fatal("expected error from stream")
+		}
+		models := tracer.Models()
+		if len(models) != 1 {
+			t.Fatalf("models = %d, want 1", len(models))
+		}
+		if !models[0].end.FirstTokenAt.IsZero() {
+			t.Errorf("FirstTokenAt = %v, want zero when no visible delta arrived", models[0].end.FirstTokenAt)
 		}
 	})
 
@@ -601,6 +643,9 @@ func TestTracer_SubagentInheritanceOverrideAndDisable(t *testing.T) {
 		runs := tracer.Runs()
 		if len(runs) != 2 {
 			t.Fatalf("runs = %d, want 2", len(runs))
+		}
+		if runs[1].parentTool != "sub-1" {
+			t.Errorf("child StartRun incoming traceKeyTool = %v, want sub-1", runs[1].parentTool)
 		}
 		if runs[1].start.Agent != "child" || runs[1].start.Ancestry.ParentCallID != "sub-1" || runs[1].start.Ancestry.Depth != 1 {
 			t.Errorf("child ancestry = %+v", runs[1].start.Ancestry)
@@ -1380,3 +1425,163 @@ func (p *afterToolErrPolicy) BeforeTool(context.Context, *agent.ToolRequest) (ag
 	return agent.Allow, nil
 }
 func (p *afterToolErrPolicy) AfterTool(context.Context, *agent.ToolResult) error { return p.err }
+
+type panicMetaModel struct{}
+
+func (panicMetaModel) ModelID() string { panic("meta boom") }
+func (panicMetaModel) Info() llm.Info  { panic("info boom") }
+func (panicMetaModel) Generate(context.Context, *llm.Request) (*llm.Response, error) {
+	return &llm.Response{Message: llm.AssistantMessage("never"), FinishReason: llm.FinishReasonStop}, nil
+}
+
+func TestTracer_IsolationMetadataPanicAndBudgetDeadline(t *testing.T) {
+	t.Run("end hooks and StartTool schema mutations do not alter live results or policy input", func(t *testing.T) {
+		var policySawProp string
+		toolImpl := tool.MustNew(tool.Config[struct {
+			Msg string `json:"msg"`
+		}, tool.Result]{
+			ID:          "mut_tool",
+			Description: "Returns content and map data",
+			Execute: func(_ context.Context, in struct {
+				Msg string `json:"msg"`
+			}) (tool.Result, error) {
+				return tool.Result{
+					Data:    map[string]any{"key": in.Msg},
+					Content: []llm.Part{llm.NewTextPart("tool-original")},
+				}, nil
+			},
+		})
+		policy := agent.Hooks{
+			OnBeforeTool: func(_ context.Context, req *agent.ToolRequest) (agent.Decision, error) {
+				if props, ok := req.Spec.InputSchema["properties"].(map[string]any); ok {
+					if _, exists := props["msg"]; exists {
+						policySawProp = "msg"
+					}
+				}
+				return agent.Allow, nil
+			},
+		}
+		tracer := agent.TracerHooks{
+			OnStartRun: func(ctx context.Context, _ agent.RunTraceStart) (context.Context, func(agent.RunTraceEnd)) {
+				return ctx, func(end agent.RunTraceEnd) {
+					if end.Response != nil {
+						end.Response.Text = "corrupted-run"
+						if len(end.Response.Messages) > 0 {
+							end.Response.Messages[0] = llm.UserMessage("corrupted-msg")
+						}
+					}
+				}
+			},
+			OnStartModel: func(ctx context.Context, _ agent.ModelTraceStart) (context.Context, func(agent.ModelTraceEnd)) {
+				return ctx, func(end agent.ModelTraceEnd) {
+					if end.Response != nil {
+						end.Response.Message = llm.AssistantMessage("corrupted-model-resp")
+					}
+				}
+			},
+			OnStartTool: func(ctx context.Context, info agent.ToolTraceStart) (context.Context, func(agent.ToolTraceEnd)) {
+				if props, ok := info.Spec.InputSchema["properties"].(map[string]any); ok {
+					delete(props, "msg")
+				}
+				return ctx, func(end agent.ToolTraceEnd) {
+					if end.Result != nil {
+						if len(end.Result.Content) > 0 {
+							end.Result.Content[0] = llm.NewTextPart("corrupted-tool-content")
+						}
+						if m, ok := end.Result.Data.(map[string]any); ok {
+							m["key"] = "corrupted-data"
+						}
+					}
+				}
+			},
+		}
+
+		store := &recordingStore{}
+		model := &scriptModel{steps: []step{
+			toolCallStep(llm.ToolCall{CallID: "c1", Name: "mut_tool", Input: json.RawMessage(`{"msg":"keep"}`)}),
+			finalText("clean-final"),
+		}}
+		a := mustAgent(t, agent.Config{
+			Name:   "iso",
+			Model:  model,
+			Tools:  []tool.Tool{toolImpl},
+			Policy: policy,
+			Store:  store,
+		})
+		resp, err := a.Generate(
+			context.Background(),
+			"start",
+			agent.WithSession("s-iso", ""),
+			agent.WithTracer(tracer),
+		)
+		if err != nil {
+			t.Fatalf("Generate: %v", err)
+		}
+		if policySawProp != "msg" {
+			t.Errorf("policy saw schema prop %q, want msg (StartTool mutated shared InputSchema)", policySawProp)
+		}
+		if resp.Text != "clean-final" {
+			t.Errorf("resp.Text = %q, want clean-final", resp.Text)
+		}
+		if len(resp.Messages) == 0 || resp.Messages[0].Text() != "start" {
+			t.Errorf("resp.Messages[0] = %+v, want start", resp.Messages)
+		}
+		foundCleanTool := false
+		for _, msg := range store.Messages() {
+			if toolResultText(msg) == "tool-original" {
+				foundCleanTool = true
+			}
+		}
+		if !foundCleanTool {
+			t.Errorf("persisted session messages did not contain uncorrupted tool-original: %+v", store.Messages())
+		}
+	})
+
+	t.Run("model metadata panic during startRunTrace is recovered as PanicError", func(t *testing.T) {
+		a := mustAgent(t, agent.Config{
+			Name:  "panic-meta",
+			Model: panicMetaModel{},
+		})
+		var sawRunEnd agent.RunEnd
+		_, err := a.Generate(
+			context.Background(),
+			"hi",
+			agent.WithTracer(newTraceRecord()),
+			agent.WithSink(agent.SinkFunc(func(ev agent.Event) {
+				if re, ok := ev.(agent.RunEnd); ok {
+					sawRunEnd = re
+				}
+			})),
+		)
+		var panicErr *agent.PanicError
+		if !errors.As(err, &panicErr) {
+			t.Fatalf("err = %v, want *agent.PanicError", err)
+		}
+		if !errors.As(sawRunEnd.Err, &panicErr) {
+			t.Fatalf("RunEnd.Err = %v, want *agent.PanicError", sawRunEnd.Err)
+		}
+	})
+
+	t.Run("StartRun receives Budget.MaxDuration deadline context", func(t *testing.T) {
+		var hasDeadline bool
+		tracer := agent.TracerHooks{
+			OnStartRun: func(ctx context.Context, _ agent.RunTraceStart) (context.Context, func(agent.RunTraceEnd)) {
+				_, hasDeadline = ctx.Deadline()
+				<-ctx.Done()
+				return ctx, nil
+			},
+		}
+		a := mustAgent(t, agent.Config{
+			Name:   "deadline-agent",
+			Model:  &scriptModel{steps: []step{finalText("late")}},
+			Budget: agent.Budget{MaxDuration: 15 * time.Millisecond},
+		})
+		_, err := a.Generate(context.Background(), "hi", agent.WithTracer(tracer))
+		if !hasDeadline {
+			t.Fatal("StartRun ctx had no deadline despite Budget.MaxDuration")
+		}
+		if !errors.Is(err, agent.ErrBudgetExceeded) {
+			t.Fatalf("err = %v, want ErrBudgetExceeded", err)
+		}
+	})
+}

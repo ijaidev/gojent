@@ -108,7 +108,7 @@ func (r *runner) callModelOnce(ctx context.Context, request *llm.Request, step, 
 	defer func() {
 		if endModel != nil {
 			endModel(ModelTraceEnd{
-				Response:     response,
+				Response:     cloneLLMResponse(response),
 				Err:          err,
 				FirstTokenAt: firstTokenAt,
 			})

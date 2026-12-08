@@ -187,3 +187,80 @@ func safeEndTrace[End any](end func(End)) func(End) {
 		})
 	}
 }
+
+func cloneAgentResponse(r *Response) *Response {
+	if r == nil {
+		return nil
+	}
+	out := *r
+	if len(r.ToolCalls) > 0 {
+		out.ToolCalls = make([]llm.ToolCall, len(r.ToolCalls))
+		for i, c := range r.ToolCalls {
+			c.Input = append([]byte(nil), c.Input...)
+			out.ToolCalls[i] = c
+		}
+	}
+	out.Messages = llm.CloneMessages(r.Messages)
+	return &out
+}
+
+func cloneLLMResponse(r *llm.Response) *llm.Response {
+	if r == nil {
+		return nil
+	}
+	out := *r
+	out.Message = r.Message.Clone()
+	out.Provider = r.Provider.Clone()
+	return &out
+}
+
+func cloneToolResult(r *tool.Result) *tool.Result {
+	if r == nil {
+		return nil
+	}
+	out := *r
+	out.Content = llm.CloneParts(r.Content)
+	out.Data = cloneJSONValue(r.Data)
+	return &out
+}
+
+func cloneToolSpec(spec tool.Spec) tool.Spec {
+	spec.InputSchema = cloneJSONMap(spec.InputSchema)
+	return spec
+}
+
+func cloneJSONMap(in map[string]any) map[string]any {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		out[k] = cloneJSONValue(v)
+	}
+	return out
+}
+
+func cloneJSONValue(v any) any {
+	switch val := v.(type) {
+	case map[string]any:
+		return cloneJSONMap(val)
+	case []any:
+		if val == nil {
+			return nil
+		}
+		out := make([]any, len(val))
+		for i, elem := range val {
+			out[i] = cloneJSONValue(elem)
+		}
+		return out
+	case []string:
+		if val == nil {
+			return nil
+		}
+		out := make([]string, len(val))
+		copy(out, val)
+		return out
+	default:
+		return v
+	}
+}

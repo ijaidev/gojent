@@ -227,7 +227,7 @@ func (r *runner) startToolTrace(ctx context.Context, step int, call tool.Call, s
 	return safeStartTool(ctx, r.opts.Tracer, ToolTraceStart{
 		Step:      step,
 		Call:      call,
-		Spec:      spec,
+		Spec:      cloneToolSpec(spec),
 		StartedAt: time.Now(),
 	})
 }
@@ -243,7 +243,7 @@ func (r *runner) runToolCall(ctx context.Context, impl tool.Tool, found bool, ca
 		if endTool != nil {
 			endTool(ToolTraceEnd{
 				Outcome: outcomeKind,
-				Result:  outcome.raw,
+				Result:  cloneToolResult(outcome.raw),
 				Err:     outcome.err,
 			})
 		}
