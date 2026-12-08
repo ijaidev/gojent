@@ -94,7 +94,7 @@ Prompt caching is explicit opt-in (the zero value leaves caching unconfigured). 
 Adapter behavior:
 
 - **Anthropic Messages (`providers/anthropic`):** Advertises `PromptCaching: llm.CacheModeExplicit`, `PromptCacheTTL: true`, and `PromptCacheKey: false`. Accepts `Config.PromptCache` defaults and attaches up to three block-level ephemeral `cache_control` breakpoints (last tool, last system block, and last non-empty, non-reasoning cacheable message block) using default, `5m`, or `1h` TTL, with matching `CacheWriteTokens` and `CachedTokens` reporting in `Generate` and `Stream`.
-- **OpenAI Responses & Chat Completions (`providers/openai`):** Advertises `PromptCaching: llm.CacheModeAutomatic`, `PromptCacheTTL: false`, and endpoint-detected `PromptCacheKey` (`true` for the default `https://api.openai.com` endpoint, `false` for custom `BaseURL` unless `EnablePromptCacheKey` is set). Accepts `Config.PromptCache` and `ChatCompletionConfig.PromptCache`, and forwards `prompt_cache_key` in both APIs.
+- **OpenAI Responses & Chat Completions (`providers/openai`):** Advertises `PromptCaching: llm.CacheModeAutomatic`, `PromptCacheTTL: false`, and endpoint-detected `PromptCacheKey` (`true` for the default `https://api.openai.com` endpoint, `false` for custom `BaseURL` or pre-configured `Client` instances unless `EnablePromptCacheKey` is set). Accepts `Config.PromptCache` and `ChatCompletionConfig.PromptCache`, and forwards `prompt_cache_key` in both APIs.
 - **Google Gemini (`providers/google`):** Advertises `PromptCaching: llm.CacheModeAutomatic`, `PromptCacheTTL: false`, and `PromptCacheKey: false`. Accepts `Config.PromptCache` defaults for automatic implicit caching and fails closed with `llm.ErrUnsupported` when `TTL` or `Key` is set.
 
 ```go
