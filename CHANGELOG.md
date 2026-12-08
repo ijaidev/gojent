@@ -15,6 +15,27 @@ under a new `## [x.y.z] - YYYY-MM-DD` heading.
 
 ### Added
 
+- Provider-neutral prompt caching contract in `core/llm`:
+  - `llm.CacheTTL` (`CacheTTLDefault`, `CacheTTL5m`, `CacheTTL1h`),
+    `llm.PromptCacheConfig` (`Enabled`, `TTL`, `Key`, `Validate`, `Clone`,
+    `Active`), and `llm.Request.PromptCache` (`prompt_cache,omitempty`).
+  - `llm.Features` prompt-caching capability fields (`PromptCaching` of type
+    `llm.CacheMode`, `PromptCacheTTL`, and `PromptCacheKey`) and
+    `llm.Usage.CacheWriteTokens` (`cache_write_tokens,omitempty`, reported
+    alongside `CachedTokens` as subsets of `PromptTokens` without
+    double-counting into `PromptTokens` or `TotalTokens`).
+- Opt-in prompt caching configuration, capability gating, and usage roll-up in
+  `core/agent`:
+  - `Config.PromptCache`, `RunOptions.PromptCache`, and
+    `WithPromptCache(llm.PromptCacheConfig)` (zero-value off; run options
+    override agent defaults including explicit disable via
+    `&llm.PromptCacheConfig{Enabled: false}`; never implicitly inherited across
+    subagent boundaries).
+  - Pre-flight capability checks returning `llm.ErrUnsupported` when
+    `Info().Features` cannot honor caching, `TTL`, or `Key`, plus cross-step
+    and parent-child budget roll-up for `CachedTokens` and `CacheWriteTokens`.
+- `providers/mockllm`: `DefaultFeatures()` now advertises prompt caching
+  support (`CacheModeAutomatic`, `PromptCacheTTL: true`, `PromptCacheKey: true`).
 - Bounded parallel tool execution in `core/agent`: contiguous
   `tool.ExecutionParallel` calls in the same assistant step run concurrently
   up to `Config.MaxParallelTools` / `RunOptions.MaxParallelTools`
