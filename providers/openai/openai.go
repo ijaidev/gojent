@@ -19,8 +19,10 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
+	"strings"
 
 	"github.com/ijaidev/gojent/core/llm"
 	"github.com/ijaidev/gojent/providers/internal/httpheader"
@@ -62,16 +64,26 @@ type Config struct {
 	// Reasoning optionally configures provider-level default reasoning
 	// settings. Request-level settings take precedence.
 	Reasoning *llm.ReasoningConfig
+	// PromptCache optionally configures provider-level default prompt caching
+	// settings. Request-level settings take precedence.
+	PromptCache *llm.PromptCacheConfig
+	// EnablePromptCacheKey controls whether prompt_cache_key routing keys are
+	// supported for this endpoint. When nil, support is auto-detected from the
+	// resolved base URL (enabled for the default OpenAI endpoint and disabled
+	// for custom base URLs or pre-configured Clients whose endpoint is unknown).
+	EnablePromptCacheKey *bool
 }
 
 // Model implements the llm.Model and llm.Streamer interfaces using the OpenAI
 // Responses API.
 type Model struct {
-	modelID    string
-	client     sdk.Client
-	headers    http.Header
-	headerFunc func(ctx context.Context) (http.Header, error)
-	reasoning  *llm.ReasoningConfig
+	modelID                 string
+	client                  sdk.Client
+	headers                 http.Header
+	headerFunc              func(ctx context.Context) (http.Header, error)
+	reasoning               *llm.ReasoningConfig
+	promptCache             *llm.PromptCacheConfig
+	promptCacheKeySupported bool
 }
 
 var (
@@ -89,6 +101,7 @@ func New(_ context.Context, cfg Config) (*Model, error) {
 		return nil, fmt.Errorf("openai: %w", err)
 	}
 
+	baseURL := resolveBaseURL(cfg)
 	var client sdk.Client
 	if cfg.Client != nil {
 		client = *cfg.Client
@@ -97,18 +110,20 @@ func New(_ context.Context, cfg Config) (*Model, error) {
 		if key := resolveAPIKey(cfg); key != "" {
 			opts = append(opts, option.WithAPIKey(key))
 		}
-		if baseURL := resolveBaseURL(cfg); baseURL != "" {
+		if baseURL != "" {
 			opts = append(opts, option.WithBaseURL(baseURL))
 		}
 		client = sdk.NewClient(opts...)
 	}
 
 	return &Model{
-		modelID:    cfg.Model,
-		client:     client,
-		headers:    headers,
-		headerFunc: cfg.HeaderFunc,
-		reasoning:  cfg.Reasoning.Clone(),
+		modelID:                 cfg.Model,
+		client:                  client,
+		headers:                 headers,
+		headerFunc:              cfg.HeaderFunc,
+		reasoning:               cfg.Reasoning.Clone(),
+		promptCache:             cfg.PromptCache.Clone(),
+		promptCacheKeySupported: supportsPromptCacheKey(baseURL, cfg.Client != nil, cfg.EnablePromptCacheKey),
 	}, nil
 }
 
@@ -137,6 +152,8 @@ func (m *Model) Info() llm.Info {
 			Video:              false,
 			Documents:          true,
 			PromptCaching:      llm.CacheModeAutomatic,
+			PromptCacheTTL:     false,
+			PromptCacheKey:     m.promptCacheKeySupported,
 			Citations:          false,
 		},
 	}
@@ -269,6 +286,59 @@ func (m *Model) resolveReasoning(req *llm.Request) *llm.ReasoningConfig {
 		return req.Reasoning
 	}
 	return m.reasoning
+}
+
+// resolvePromptCache merges request-level prompt caching with provider defaults.
+func (m *Model) resolvePromptCache(req *llm.Request) *llm.PromptCacheConfig {
+	if req != nil && req.PromptCache != nil {
+		return req.PromptCache
+	}
+	return m.promptCache
+}
+
+// supportsPromptCacheKey reports whether prompt_cache_key is supported for the
+// resolved endpoint. When a pre-configured SDK client is supplied without an
+// explicit override, the endpoint is unknown so cache-key support defaults to
+// false (fail closed).
+func supportsPromptCacheKey(baseURL string, customClient bool, override *bool) bool {
+	if override != nil {
+		return *override
+	}
+	if customClient {
+		return false
+	}
+	trimmed := strings.TrimSpace(baseURL)
+	if trimmed == "" {
+		return true
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Scheme, "https") &&
+		strings.EqualFold(u.Hostname(), "api.openai.com") &&
+		(u.Port() == "" || u.Port() == "443")
+}
+
+// resolvePromptCacheKey validates prompt-cache settings and returns any
+// provider prompt_cache_key to serialize.
+func resolvePromptCacheKey(cache *llm.PromptCacheConfig, keySupported bool) (string, error) {
+	if err := cache.Validate(); err != nil {
+		return "", err
+	}
+	if !cache.Active() {
+		return "", nil
+	}
+	if cache.TTL != "" {
+		return "", fmt.Errorf("%w: openai does not support prompt cache ttl %q", llm.ErrUnsupported, cache.TTL)
+	}
+	if cache.Key != "" {
+		if !keySupported {
+			return "", fmt.Errorf("%w: openai prompt cache key is not supported for this endpoint", llm.ErrUnsupported)
+		}
+		return cache.Key, nil
+	}
+	return "", nil
 }
 
 func resolveAPIKey(cfg Config) string {

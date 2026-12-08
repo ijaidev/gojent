@@ -3,7 +3,7 @@ module github.com/ijaidev/gojent/providers/openai
 go 1.25.5
 
 require (
-	github.com/ijaidev/gojent v0.1.0
+	github.com/ijaidev/gojent v0.4.0
 	github.com/openai/openai-go v1.12.0
 )
 

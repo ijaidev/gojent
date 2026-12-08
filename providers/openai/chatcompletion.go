@@ -48,16 +48,26 @@ type ChatCompletionConfig struct {
 	// Reasoning optionally configures provider-level default reasoning
 	// settings. Request-level settings take precedence.
 	Reasoning *llm.ReasoningConfig
+	// PromptCache optionally configures provider-level default prompt caching
+	// settings. Request-level settings take precedence.
+	PromptCache *llm.PromptCacheConfig
+	// EnablePromptCacheKey controls whether prompt_cache_key routing keys are
+	// supported for this endpoint. When nil, support is auto-detected from the
+	// resolved base URL (enabled for the default OpenAI endpoint and disabled
+	// for custom base URLs or pre-configured Clients whose endpoint is unknown).
+	EnablePromptCacheKey *bool
 }
 
 // ChatCompletionModel implements llm.Model and llm.Streamer using the OpenAI
 // Chat Completions API.
 type ChatCompletionModel struct {
-	modelID    string
-	client     sdk.Client
-	headers    http.Header
-	headerFunc func(ctx context.Context) (http.Header, error)
-	reasoning  *llm.ReasoningConfig
+	modelID                 string
+	client                  sdk.Client
+	headers                 http.Header
+	headerFunc              func(ctx context.Context) (http.Header, error)
+	reasoning               *llm.ReasoningConfig
+	promptCache             *llm.PromptCacheConfig
+	promptCacheKeySupported bool
 }
 
 var (
@@ -75,6 +85,7 @@ func NewChatCompletion(_ context.Context, cfg ChatCompletionConfig) (*ChatComple
 		return nil, fmt.Errorf("openai: %w", err)
 	}
 
+	baseURL := resolveBaseURL(Config{BaseURL: cfg.BaseURL})
 	var client sdk.Client
 	if cfg.Client != nil {
 		client = *cfg.Client
@@ -83,18 +94,20 @@ func NewChatCompletion(_ context.Context, cfg ChatCompletionConfig) (*ChatComple
 		if key := resolveAPIKey(Config{APIKey: cfg.APIKey}); key != "" {
 			opts = append(opts, option.WithAPIKey(key))
 		}
-		if baseURL := resolveBaseURL(Config{BaseURL: cfg.BaseURL}); baseURL != "" {
+		if baseURL != "" {
 			opts = append(opts, option.WithBaseURL(baseURL))
 		}
 		client = sdk.NewClient(opts...)
 	}
 
 	return &ChatCompletionModel{
-		modelID:    cfg.Model,
-		client:     client,
-		headers:    headers,
-		headerFunc: cfg.HeaderFunc,
-		reasoning:  cfg.Reasoning.Clone(),
+		modelID:                 cfg.Model,
+		client:                  client,
+		headers:                 headers,
+		headerFunc:              cfg.HeaderFunc,
+		reasoning:               cfg.Reasoning.Clone(),
+		promptCache:             cfg.PromptCache.Clone(),
+		promptCacheKeySupported: supportsPromptCacheKey(baseURL, cfg.Client != nil, cfg.EnablePromptCacheKey),
 	}, nil
 }
 
@@ -113,6 +126,8 @@ func (m *ChatCompletionModel) Info() llm.Info {
 			StrictJSONSchema:  true,
 			Vision:            true,
 			PromptCaching:     llm.CacheModeAutomatic,
+			PromptCacheTTL:    false,
+			PromptCacheKey:    m.promptCacheKeySupported,
 			Reasoning:         true,
 		},
 	}
@@ -273,7 +288,22 @@ func (m *ChatCompletionModel) requestParams(req *llm.Request) (sdk.ChatCompletio
 	if len(req.Stop) > 0 {
 		params.Stop.OfStringArray = append([]string(nil), req.Stop...)
 	}
+	cacheKey, err := resolvePromptCacheKey(m.resolvePromptCache(req), m.promptCacheKeySupported)
+	if err != nil {
+		return sdk.ChatCompletionNewParams{}, err
+	}
+	if cacheKey != "" {
+		params.PromptCacheKey = param.NewOpt(cacheKey)
+	}
 	return params, nil
+}
+
+// resolvePromptCache merges request-level prompt caching with provider defaults.
+func (m *ChatCompletionModel) resolvePromptCache(req *llm.Request) *llm.PromptCacheConfig {
+	if req != nil && req.PromptCache != nil {
+		return req.PromptCache
+	}
+	return m.promptCache
 }
 
 // validateChatState rejects server-managed state: Chat Completions is stateless.

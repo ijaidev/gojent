@@ -38,6 +38,12 @@ func (m *Model) requestParams(req *llm.Request) (anthropic.MessageNewParams, err
 		return anthropic.MessageNewParams{}, err
 	}
 
+	cache := m.resolvePromptCache(req)
+	cc, cacheActive, err := promptCacheControl(cache)
+	if err != nil {
+		return anthropic.MessageNewParams{}, err
+	}
+
 	messages, system, err := convertMessages(req.Messages)
 	if err != nil {
 		return anthropic.MessageNewParams{}, err
@@ -79,6 +85,9 @@ func (m *Model) requestParams(req *llm.Request) (anthropic.MessageNewParams, err
 	}
 	if len(req.Stop) > 0 {
 		params.StopSequences = append([]string(nil), req.Stop...)
+	}
+	if cacheActive {
+		attachPromptCache(&params, cc)
 	}
 
 	return params, nil
@@ -199,6 +208,79 @@ func convertResponseFormat(format *llm.ResponseFormat) error {
 		return nil
 	}
 	return fmt.Errorf("%w: response format %q", llm.ErrUnsupported, format.Type)
+}
+
+func promptCacheControl(cache *llm.PromptCacheConfig) (anthropic.CacheControlEphemeralParam, bool, error) {
+	if err := cache.Validate(); err != nil {
+		return anthropic.CacheControlEphemeralParam{}, false, err
+	}
+	if !cache.Active() {
+		return anthropic.CacheControlEphemeralParam{}, false, nil
+	}
+	if cache.Key != "" {
+		return anthropic.CacheControlEphemeralParam{}, false, fmt.Errorf(
+			"%w: anthropic does not support prompt cache key", llm.ErrUnsupported)
+	}
+	cc := anthropic.NewCacheControlEphemeralParam()
+	switch cache.TTL {
+	case llm.CacheTTLDefault:
+	case llm.CacheTTL5m:
+		cc.TTL = anthropic.CacheControlEphemeralTTLTTL5m
+	case llm.CacheTTL1h:
+		cc.TTL = anthropic.CacheControlEphemeralTTLTTL1h
+	default:
+		return anthropic.CacheControlEphemeralParam{}, false, fmt.Errorf(
+			"%w: prompt cache ttl %q", llm.ErrUnsupported, cache.TTL)
+	}
+	return cc, true, nil
+}
+
+// attachPromptCache marks up to three explicit cache breakpoints on the request:
+// the last tool definition, the last system block, and the last cacheable
+// message content block.
+func attachPromptCache(params *anthropic.MessageNewParams, cc anthropic.CacheControlEphemeralParam) {
+	for i := len(params.Tools) - 1; i >= 0; i-- {
+		if params.Tools[i].OfTool != nil {
+			params.Tools[i].OfTool.CacheControl = cc
+			break
+		}
+	}
+	for i := len(params.System) - 1; i >= 0; i-- {
+		if params.System[i].Text != "" {
+			params.System[i].CacheControl = cc
+			break
+		}
+	}
+	for mi := len(params.Messages) - 1; mi >= 0; mi-- {
+		content := params.Messages[mi].Content
+		for bi := len(content) - 1; bi >= 0; bi-- {
+			if attachBlockCacheControl(&content[bi], cc) {
+				return
+			}
+		}
+	}
+}
+
+func attachBlockCacheControl(block *anthropic.ContentBlockParamUnion, cc anthropic.CacheControlEphemeralParam) bool {
+	switch {
+	case block.OfText != nil && block.OfText.Text != "":
+		block.OfText.CacheControl = cc
+		return true
+	case block.OfImage != nil:
+		block.OfImage.CacheControl = cc
+		return true
+	case block.OfDocument != nil:
+		block.OfDocument.CacheControl = cc
+		return true
+	case block.OfToolUse != nil:
+		block.OfToolUse.CacheControl = cc
+		return true
+	case block.OfToolResult != nil:
+		block.OfToolResult.CacheControl = cc
+		return true
+	default:
+		return false
+	}
 }
 
 // convertTools adds function tools and maps tool choice. Hosted tools are not

@@ -4,7 +4,7 @@ go 1.25.5
 
 require (
 	github.com/anthropics/anthropic-sdk-go v1.84.0
-	github.com/ijaidev/gojent v0.1.0
+	github.com/ijaidev/gojent v0.4.0
 )
 
 require (

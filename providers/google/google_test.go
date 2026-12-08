@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"reflect"
 	"testing"
 
 	"github.com/ijaidev/gojent/core/llm"
@@ -65,7 +66,8 @@ func TestInfo(t *testing.T) {
 	if features.PromptCaching != llm.CacheModeAutomatic {
 		t.Errorf("prompt caching = %q", features.PromptCaching)
 	}
-	if features.ServerState || features.HostedTools || features.MCP || features.AudioOut || features.ReasoningEncrypted {
+	if features.ServerState || features.HostedTools || features.MCP || features.AudioOut || features.ReasoningEncrypted ||
+		features.PromptCacheTTL || features.PromptCacheKey {
 		t.Errorf("unsupported features advertised: %+v", features)
 	}
 }
@@ -1764,6 +1766,187 @@ func TestStream_IncrementalAndCumulativePrefixHandling(t *testing.T) {
 		}
 		if got := assembled.Message.Text(); got != "ab" {
 			t.Errorf("text = %q, want ab", got)
+		}
+	})
+}
+
+func TestPromptCaching(t *testing.T) {
+	t.Run("unset and basic enabled produce identical request body", func(t *testing.T) {
+		var capturedBodies []map[string]any
+		m := newModel(t, func(w http.ResponseWriter, r *http.Request) {
+			capturedBodies = append(capturedBodies, readBody(t, r))
+			writeJSON(t, w, map[string]any{
+				"candidates": []map[string]any{{
+					"content":      map[string]any{"role": "model", "parts": []map[string]any{{"text": "ok"}}},
+					"finishReason": "STOP",
+				}},
+				"usageMetadata": usageBody(),
+			})
+		})
+
+		configs := []*llm.PromptCacheConfig{
+			nil,
+			{Enabled: false},
+			{Enabled: true},
+		}
+		for _, pc := range configs {
+			resp, err := m.Generate(context.Background(), &llm.Request{
+				Messages:    []llm.Message{llm.SystemMessage("sys"), llm.UserMessage("hi")},
+				PromptCache: pc,
+			})
+			if err != nil {
+				t.Fatalf("Generate(%+v): %v", pc, err)
+			}
+			if resp.Usage.CachedTokens != 1 {
+				t.Errorf("CachedTokens = %d, want 1", resp.Usage.CachedTokens)
+			}
+		}
+
+		if len(capturedBodies) != 3 {
+			t.Fatalf("captured %d requests, want 3", len(capturedBodies))
+		}
+		if _, hasCachedContent := capturedBodies[0]["cachedContent"]; hasCachedContent {
+			t.Errorf("unexpected cachedContent in unset request: %+v", capturedBodies[0])
+		}
+		for i := 1; i < len(capturedBodies); i++ {
+			if !reflect.DeepEqual(capturedBodies[0], capturedBodies[i]) {
+				t.Errorf("request %d body = %+v, want %+v", i, capturedBodies[i], capturedBodies[0])
+			}
+		}
+	})
+
+	t.Run("basic enabled succeeds on Stream and reports CachedTokens", func(t *testing.T) {
+		var captured map[string]any
+		m := newModel(t, func(w http.ResponseWriter, r *http.Request) {
+			captured = readBody(t, r)
+			writeSSE(t, w,
+				streamCandidate([]map[string]any{{"text": "hello "}}, "", nil),
+				streamCandidate([]map[string]any{{"text": "world"}}, "STOP", usageBody()),
+			)
+		})
+
+		stream, err := m.Stream(context.Background(), &llm.Request{
+			Messages:    []llm.Message{llm.UserMessage("hi")},
+			PromptCache: &llm.PromptCacheConfig{Enabled: true},
+		})
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		assembled := assembleEvents(t, collectStream(t, stream))
+		if assembled.Usage.CachedTokens != 1 {
+			t.Errorf("CachedTokens = %d, want 1", assembled.Usage.CachedTokens)
+		}
+		if _, hasCachedContent := captured["cachedContent"]; hasCachedContent {
+			t.Errorf("unexpected cachedContent in stream request: %+v", captured)
+		}
+	})
+
+	t.Run("unsupported options fail closed before HTTP on Generate and Stream", func(t *testing.T) {
+		tests := []struct {
+			name  string
+			cache *llm.PromptCacheConfig
+		}{
+			{name: "ttl 5m", cache: &llm.PromptCacheConfig{Enabled: true, TTL: llm.CacheTTL5m}},
+			{name: "ttl 1h", cache: &llm.PromptCacheConfig{Enabled: true, TTL: llm.CacheTTL1h}},
+			{name: "key", cache: &llm.PromptCacheConfig{Enabled: true, Key: "tenant-1"}},
+			{name: "ttl and key", cache: &llm.PromptCacheConfig{Enabled: true, TTL: llm.CacheTTL5m, Key: "tenant-1"}},
+			{name: "invalid ttl", cache: &llm.PromptCacheConfig{Enabled: true, TTL: llm.CacheTTL("24h")}},
+			{name: "disabled with ttl", cache: &llm.PromptCacheConfig{Enabled: false, TTL: llm.CacheTTL5m}},
+			{name: "disabled with key", cache: &llm.PromptCacheConfig{Enabled: false, Key: "tenant-1"}},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				m := newModel(t, func(_ http.ResponseWriter, _ *http.Request) {
+					t.Fatal("unexpected HTTP request")
+				})
+
+				req := &llm.Request{
+					Messages:    []llm.Message{llm.UserMessage("hi")},
+					PromptCache: tc.cache,
+				}
+				if _, err := m.Generate(context.Background(), req); !errors.Is(err, llm.ErrUnsupported) {
+					t.Errorf("Generate err = %v, want ErrUnsupported", err)
+				}
+				if _, err := m.Stream(context.Background(), req); !errors.Is(err, llm.ErrUnsupported) {
+					t.Errorf("Stream err = %v, want ErrUnsupported", err)
+				}
+			})
+		}
+	})
+
+	t.Run("provider default cloned and request overrides win", func(t *testing.T) {
+		defaultCfg := &llm.PromptCacheConfig{Enabled: true}
+		var calls int
+		m := newModelWithConfig(t, google.Config{
+			PromptCache: defaultCfg,
+		}, func(w http.ResponseWriter, _ *http.Request) {
+			calls++
+			writeJSON(t, w, map[string]any{
+				"candidates": []map[string]any{{
+					"content":      map[string]any{"role": "model", "parts": []map[string]any{{"text": "ok"}}},
+					"finishReason": "STOP",
+				}},
+				"usageMetadata": usageBody(),
+			})
+		})
+
+		// Mutate caller's struct after New; model must keep its cloned copy.
+		defaultCfg.TTL = llm.CacheTTL5m
+		defaultCfg.Key = "mutated"
+
+		resp, err := m.Generate(context.Background(), &llm.Request{
+			Messages: []llm.Message{llm.UserMessage("hi")},
+		})
+		if err != nil {
+			t.Fatalf("Generate with provider default: %v", err)
+		}
+		if resp.Usage.CachedTokens != 1 {
+			t.Errorf("CachedTokens = %d, want 1", resp.Usage.CachedTokens)
+		}
+
+		// Request override with explicit Enabled: false succeeds even over an
+		// unsupported provider default.
+		unsupportedDefaultModel := newModelWithConfig(t, google.Config{
+			PromptCache: &llm.PromptCacheConfig{Enabled: true, TTL: llm.CacheTTL5m},
+		}, func(w http.ResponseWriter, _ *http.Request) {
+			calls++
+			writeJSON(t, w, map[string]any{
+				"candidates": []map[string]any{{
+					"content":      map[string]any{"role": "model", "parts": []map[string]any{{"text": "ok"}}},
+					"finishReason": "STOP",
+				}},
+				"usageMetadata": usageBody(),
+			})
+		})
+
+		if _, err := unsupportedDefaultModel.Generate(context.Background(), &llm.Request{
+			Messages: []llm.Message{llm.UserMessage("hi")},
+		}); !errors.Is(err, llm.ErrUnsupported) {
+			t.Fatalf("Generate inheriting unsupported provider default err = %v, want ErrUnsupported", err)
+		}
+		if _, err := unsupportedDefaultModel.Stream(context.Background(), &llm.Request{
+			Messages: []llm.Message{llm.UserMessage("hi")},
+		}); !errors.Is(err, llm.ErrUnsupported) {
+			t.Fatalf("Stream inheriting unsupported provider default err = %v, want ErrUnsupported", err)
+		}
+
+		if _, err := unsupportedDefaultModel.Generate(context.Background(), &llm.Request{
+			Messages:    []llm.Message{llm.UserMessage("hi")},
+			PromptCache: &llm.PromptCacheConfig{Enabled: false},
+		}); err != nil {
+			t.Fatalf("Generate with explicit Enabled:false override: %v", err)
+		}
+
+		// Request override with unsupported TTL fails over a valid provider default.
+		if _, err := m.Generate(context.Background(), &llm.Request{
+			Messages:    []llm.Message{llm.UserMessage("hi")},
+			PromptCache: &llm.PromptCacheConfig{Enabled: true, TTL: llm.CacheTTL1h},
+		}); !errors.Is(err, llm.ErrUnsupported) {
+			t.Fatalf("Generate with unsupported override err = %v, want ErrUnsupported", err)
+		}
+		if calls != 2 {
+			t.Errorf("HTTP calls = %d, want 2", calls)
 		}
 	})
 }

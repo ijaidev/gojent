@@ -12,8 +12,17 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 Changes land here until a release. When cutting a version, move the entries
 under a new `## [x.y.z] - YYYY-MM-DD` heading.
 
+## [0.2.0] - 2026-12-08
+
 ### Added
 
+- Support `llm.PromptCacheConfig` (`PromptCache` on `Config` and
+  `ChatCompletionConfig`, plus per-request `Request.PromptCache` overrides) and
+  `EnablePromptCacheKey` endpoint auto-detection (`true` for default/official
+  `https://api.openai.com` endpoints, `false` for custom base URLs unless opted
+  in), wiring `prompt_cache_key` in both Responses and Chat Completions while
+  failing closed with `llm.ErrUnsupported` on explicit TTLs or unsupported
+  cache keys.
 - Extract non-standard reasoning fields (`reasoning_content` > `reasoning` >
   `reasoning_details`) in Chat Completions streaming and non-streaming responses
   and allow reasoning-only truncated turns.
@@ -48,6 +57,7 @@ under a new `## [x.y.z] - YYYY-MM-DD` heading.
   adapters with streaming, tool calls, reasoning replay, structured outputs,
   static and dynamic HTTP headers, and canonical `llm.Error` classification.
 
-[Unreleased]: https://github.com/ijaidev/gojent/compare/providers/openai/v0.1.1...HEAD
+[Unreleased]: https://github.com/ijaidev/gojent/compare/providers/openai/v0.2.0...HEAD
+[0.2.0]: https://github.com/ijaidev/gojent/releases/tag/providers/openai/v0.2.0
 [0.1.1]: https://github.com/ijaidev/gojent/releases/tag/providers/openai/v0.1.1
 [0.1.0]: https://github.com/ijaidev/gojent/releases/tag/providers/openai/v0.1.0

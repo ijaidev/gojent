@@ -92,16 +92,19 @@ type Config struct {
 	// ReasoningBudget optionally configures the thinking token budget (0 to
 	// disable thinking on supported models).
 	ReasoningBudget *int
+	// PromptCache optionally configures provider-level default prompt caching.
+	PromptCache *llm.PromptCacheConfig
 }
 
 // Model implements the llm.Model and llm.Streamer interfaces using Google's
 // Gen AI SDK.
 type Model struct {
-	modelID    string
-	client     *genai.Client
-	headers    http.Header
-	headerFunc func(ctx context.Context) (http.Header, error)
-	reasoning  *llm.ReasoningConfig
+	modelID     string
+	client      *genai.Client
+	headers     http.Header
+	headerFunc  func(ctx context.Context) (http.Header, error)
+	reasoning   *llm.ReasoningConfig
+	promptCache *llm.PromptCacheConfig
 }
 
 var (
@@ -154,11 +157,12 @@ func New(ctx context.Context, cfg Config) (*Model, error) {
 	}
 
 	return &Model{
-		modelID:    modelID,
-		client:     client,
-		headers:    headers,
-		headerFunc: cfg.HeaderFunc,
-		reasoning:  reasoning,
+		modelID:     modelID,
+		client:      client,
+		headers:     headers,
+		headerFunc:  cfg.HeaderFunc,
+		reasoning:   reasoning,
+		promptCache: cfg.PromptCache.Clone(),
 	}, nil
 }
 
@@ -250,4 +254,12 @@ func (m *Model) resolveReasoning(req *llm.Request) *llm.ReasoningConfig {
 		return req.Reasoning
 	}
 	return m.reasoning
+}
+
+// resolvePromptCache merges request-level prompt caching with provider defaults.
+func (m *Model) resolvePromptCache(req *llm.Request) *llm.PromptCacheConfig {
+	if req != nil && req.PromptCache != nil {
+		return req.PromptCache
+	}
+	return m.promptCache
 }

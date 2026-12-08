@@ -26,6 +26,19 @@ func (m *Model) convertConfig(req *llm.Request, systemInstruction *genai.Content
 		return nil, fmt.Errorf("%w: google generateContent does not support previous ids or stored responses", llm.ErrUnsupported)
 	}
 
+	cache := m.resolvePromptCache(req)
+	if err := cache.Validate(); err != nil {
+		return nil, err
+	}
+	if cache.Active() {
+		if cache.TTL != "" {
+			return nil, fmt.Errorf("%w: google does not support prompt cache ttl %q", llm.ErrUnsupported, cache.TTL)
+		}
+		if cache.Key != "" {
+			return nil, fmt.Errorf("%w: google does not support prompt cache key", llm.ErrUnsupported)
+		}
+	}
+
 	cfg := &genai.GenerateContentConfig{
 		SystemInstruction: systemInstruction,
 	}

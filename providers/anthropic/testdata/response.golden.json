@@ -34,6 +34,7 @@
   "raw_finish_reason": "tool_use",
   "status": "completed",
   "usage": {
+    "cache_write_tokens": 2,
     "cached_tokens": 3,
     "completion_tokens": 5,
     "prompt_tokens": 15,

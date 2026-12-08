@@ -79,9 +79,73 @@ Every provider adapter accepts static `Headers` and dynamic `HeaderFunc` on its 
 
 Capabilities are explicit rather than silently ignored:
 
-- **`llm.Info`:** Inspect `model.Info().Features` to check `Streaming`, `Tools`, `ParallelToolCalls`, `StrictJSONSchema`, `Reasoning`, `Vision`, `AudioIn`, `Video`, `Documents`, and `PromptCaching` before sending a request.
-- **`llm.ErrUnsupported`:** When a request asks for something an adapter cannot honor (for example `StrictJSONSchema` on Anthropic, stop sequences on OpenAI Responses, or server-state IDs on stateless adapters), the adapter returns `llm.ErrUnsupported`.
+- **`llm.Info`:** Inspect `model.Info().Features` to check `Streaming`, `Tools`, `ParallelToolCalls`, `StrictJSONSchema`, `Reasoning`, `Vision`, `AudioIn`, `Video`, `Documents`, `PromptCaching`, `PromptCacheTTL`, and `PromptCacheKey` before sending a request.
+- **`llm.ErrUnsupported`:** When a request asks for something an adapter cannot honor (for example `StrictJSONSchema` on Anthropic, stop sequences on OpenAI Responses, server-state IDs on stateless adapters, or unsupported prompt-cache TTLs/keys), the adapter returns `llm.ErrUnsupported`.
 - **`*llm.Error` and `llm.Kind`:** Provider failures are classified into `KindAuth`, `KindRateLimit`, `KindOverloaded`, `KindInvalid`, `KindContextOverflow`, `KindSafety`, `KindTimeout`, `KindCanceled`, or `KindProvider`. Check `llm.AsError(err)` or `err.Kind` instead of matching vendor error strings; `RetryPolicy` uses `(*llm.Error).Retryable()` automatically.
+
+## Prompt caching
+
+Prompt caching is explicit opt-in (the zero value leaves caching unconfigured). Configure defaults via `agent.Config.PromptCache` or per-call overrides via `agent.RunOptions.PromptCache`, `agent.WithPromptCache(llm.PromptCacheConfig)`, or `llm.Request.PromptCache` (`prompt_cache,omitempty`):
+
+- **`llm.PromptCacheConfig`:** Sets `Enabled`, `TTL` (`llm.CacheTTLDefault`, `llm.CacheTTL5m`, or `llm.CacheTTL1h`), and `Key`, with `Validate()`, `Clone()`, and `Active()` helpers. Run options override agent defaults—including `&llm.PromptCacheConfig{Enabled: false}` to disable explicit Gojent prompt-cache controls (such as Anthropic `cache_control` breakpoints and OpenAI `prompt_cache_key`) for one run, though providers with automatic implicit caching (OpenAI, Google) continue managing server-side automatic caching themselves—and do not implicitly inherit across subagent boundaries.
+- **Fail-closed capability checks:** Before calling a model, `core/agent` checks `model.Info().Features` (`PromptCaching` of type `llm.CacheMode`, `PromptCacheTTL`, and `PromptCacheKey`) and returns `llm.ErrUnsupported` if caching, a requested `TTL`, or a `Key` is not supported.
+- **Usage accounting:** `llm.Usage.CachedTokens` (cache reads) and `llm.Usage.CacheWriteTokens` (cache writes) are subsets of `PromptTokens` and are never double-counted into `PromptTokens` or `TotalTokens`.
+
+Adapter behavior:
+
+- **Anthropic Messages (`providers/anthropic`):** Advertises `PromptCaching: llm.CacheModeExplicit`, `PromptCacheTTL: true`, and `PromptCacheKey: false`. Accepts `Config.PromptCache` defaults and attaches up to three block-level ephemeral `cache_control` breakpoints (last tool, last system block, and last non-empty, non-reasoning cacheable message block) using default, `5m`, or `1h` TTL, with matching `CacheWriteTokens` and `CachedTokens` reporting in `Generate` and `Stream`.
+- **OpenAI Responses & Chat Completions (`providers/openai`):** Advertises `PromptCaching: llm.CacheModeAutomatic`, `PromptCacheTTL: false`, and endpoint-detected `PromptCacheKey` (`true` for the default `https://api.openai.com` endpoint, `false` for custom `BaseURL` or pre-configured `Client` instances unless `EnablePromptCacheKey` is set). Accepts `Config.PromptCache` and `ChatCompletionConfig.PromptCache`, and forwards `prompt_cache_key` in both APIs.
+- **Google Gemini (`providers/google`):** Advertises `PromptCaching: llm.CacheModeAutomatic`, `PromptCacheTTL: false`, and `PromptCacheKey: false`. Accepts `Config.PromptCache` defaults for automatic implicit caching and fails closed with `llm.ErrUnsupported` when `TTL` or `Key` is set.
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/ijaidev/gojent/core/agent"
+	"github.com/ijaidev/gojent/core/llm"
+	"github.com/ijaidev/gojent/providers/mockllm"
+)
+
+func main() {
+	model := mockllm.New("Cached response ready.").ApplyOptions(
+		mockllm.WithUsage(llm.Usage{
+			PromptTokens:     1200,
+			CompletionTokens: 24,
+			TotalTokens:      1224,
+			CachedTokens:     1000,
+			CacheWriteTokens: 200,
+		}),
+	)
+
+	assistant, err := agent.New(agent.Config{
+		Name:        "assistant",
+		Model:       model,
+		PromptCache: &llm.PromptCacheConfig{Enabled: true, TTL: llm.CacheTTL5m},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	resp, err := assistant.Generate(
+		context.Background(),
+		"Summarize the workspace conventions.",
+		agent.WithPromptCache(llm.PromptCacheConfig{
+			Enabled: true,
+			TTL:     llm.CacheTTL1h,
+			Key:     "session-1",
+		}),
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("read=%d write=%d prompt=%d\n",
+		resp.Usage.CachedTokens, resp.Usage.CacheWriteTokens, resp.Usage.PromptTokens)
+}
+```
 
 ## Reasoning and streaming behavior
 
