@@ -119,8 +119,8 @@ func (t *Tracer) StartRun(ctx context.Context, info agent.RunTraceStart) (traceC
 		if info.Instructions != "" {
 			attrs = append(attrs, semconv.GenAISystemInstructionsKey.String(truncateUTF8(info.Instructions, t.maxContentBytes)))
 		}
-		if inputText := extractMessagesText(info.Input...); inputText != "" {
-			attrs = append(attrs, semconv.GenAIInputMessagesKey.String(truncateUTF8(inputText, t.maxContentBytes)))
+		if inputJSON := extractMessagesJSON(t.maxContentBytes, info.Input...); inputJSON != "" {
+			attrs = append(attrs, semconv.GenAIInputMessagesKey.String(inputJSON))
 		}
 	}
 
@@ -142,13 +142,13 @@ func (t *Tracer) StartRun(ctx context.Context, info agent.RunTraceStart) (traceC
 				}
 				endAttrs = append(endAttrs, attribute.Int("gojent.agent.steps", endInfo.Response.Steps))
 				if t.captureContent {
-					if outputText := extractRunOutputText(endInfo.Response); outputText != "" {
-						endAttrs = append(endAttrs, semconv.GenAIOutputMessagesKey.String(truncateUTF8(outputText, t.maxContentBytes)))
+					if outputJSON := extractRunOutputJSON(t.maxContentBytes, endInfo.Response); outputJSON != "" {
+						endAttrs = append(endAttrs, semconv.GenAIOutputMessagesKey.String(outputJSON))
 					}
 				}
 			}
 
-			errType := recordSpanError(span, endInfo.Err, &endAttrs)
+			errType := recordSpanError(span, endInfo.Err, t.captureContent, t.maxContentBytes, &endAttrs)
 			if len(endAttrs) > 0 {
 				span.SetAttributes(endAttrs...)
 			}
@@ -222,8 +222,8 @@ func (t *Tracer) StartModel(ctx context.Context, info agent.ModelTraceStart) (tr
 			attrs = append(attrs, semconv.GenAIRequestTopP(*info.Request.TopP))
 		}
 		if t.captureContent {
-			if inputText := extractMessagesText(info.Request.Messages...); inputText != "" {
-				attrs = append(attrs, semconv.GenAIInputMessagesKey.String(truncateUTF8(inputText, t.maxContentBytes)))
+			if inputJSON := extractMessagesJSON(t.maxContentBytes, info.Request.Messages...); inputJSON != "" {
+				attrs = append(attrs, semconv.GenAIInputMessagesKey.String(inputJSON))
 			}
 		}
 	}
@@ -253,8 +253,8 @@ func (t *Tracer) StartModel(ctx context.Context, info agent.ModelTraceStart) (tr
 				}
 				endAttrs = appendUsageAttrs(endAttrs, endInfo.Response.Usage)
 				if t.captureContent {
-					if outputText := extractMessageText(endInfo.Response.Message); outputText != "" {
-						endAttrs = append(endAttrs, semconv.GenAIOutputMessagesKey.String(truncateUTF8(outputText, t.maxContentBytes)))
+					if outputJSON := extractMessagesJSON(t.maxContentBytes, endInfo.Response.Message); outputJSON != "" {
+						endAttrs = append(endAttrs, semconv.GenAIOutputMessagesKey.String(outputJSON))
 					}
 				}
 			}
@@ -266,7 +266,7 @@ func (t *Tracer) StartModel(ctx context.Context, info agent.ModelTraceStart) (tr
 				endAttrs = append(endAttrs, semconv.GenAIResponseTimeToFirstChunkKey.Float64(ttftSeconds))
 			}
 
-			errType := recordSpanError(span, endInfo.Err, &endAttrs)
+			errType := recordSpanError(span, endInfo.Err, t.captureContent, t.maxContentBytes, &endAttrs)
 			if len(endAttrs) > 0 {
 				span.SetAttributes(endAttrs...)
 			}
@@ -333,8 +333,8 @@ func (t *Tracer) StartTool(ctx context.Context, info agent.ToolTraceStart) (trac
 		attrs = append(attrs, semconv.GenAIToolDescription(info.Spec.Description))
 	}
 	if t.captureContent {
-		if args := extractToolCallArgs(info.Call.Arguments); args != "" {
-			attrs = append(attrs, semconv.GenAIToolCallArgumentsKey.String(truncateUTF8(args, t.maxContentBytes)))
+		if args := extractToolCallArgs(t.maxContentBytes, info.Call.Arguments); args != "" {
+			attrs = append(attrs, semconv.GenAIToolCallArgumentsKey.String(args))
 		}
 	}
 
@@ -353,12 +353,12 @@ func (t *Tracer) StartTool(ctx context.Context, info agent.ToolTraceStart) (trac
 				endAttrs = append(endAttrs, attribute.String("gojent.tool.outcome", string(endInfo.Outcome)))
 			}
 			if t.captureContent {
-				if resultText := extractToolResultText(endInfo.Result); resultText != "" {
-					endAttrs = append(endAttrs, semconv.GenAIToolCallResultKey.String(truncateUTF8(resultText, t.maxContentBytes)))
+				if resultText := extractToolResultText(t.maxContentBytes, endInfo.Result); resultText != "" {
+					endAttrs = append(endAttrs, semconv.GenAIToolCallResultKey.String(resultText))
 				}
 			}
 
-			errType := recordSpanError(span, endInfo.Err, &endAttrs)
+			errType := recordToolError(span, endInfo.Outcome, endInfo.Err, t.captureContent, t.maxContentBytes, &endAttrs)
 			if len(endAttrs) > 0 {
 				span.SetAttributes(endAttrs...)
 			}
@@ -420,15 +420,34 @@ func appendUsageAttrs(attrs []attribute.KeyValue, usage llm.Usage) []attribute.K
 	return attrs
 }
 
-func recordSpanError(span trace.Span, err error, attrs *[]attribute.KeyValue) string {
+func recordToolError(span trace.Span, outcome agent.ToolTraceOutcome, err error, captureContent bool, maxContentBytes int, attrs *[]attribute.KeyValue) string {
 	if err == nil {
 		return ""
 	}
-	span.RecordError(err)
-	span.SetStatus(codes.Error, err.Error())
 	errType := errorType(err)
+	if outcome == agent.ToolOutcomeNotFound && (errType == "" || errType == "*errors.errorString") {
+		errType = "tool_not_found"
+	}
+	return applySpanError(span, err, errType, captureContent, maxContentBytes, attrs)
+}
+
+func recordSpanError(span trace.Span, err error, captureContent bool, maxContentBytes int, attrs *[]attribute.KeyValue) string {
+	if err == nil {
+		return ""
+	}
+	return applySpanError(span, err, errorType(err), captureContent, maxContentBytes, attrs)
+}
+
+func applySpanError(span trace.Span, err error, errType string, captureContent bool, maxContentBytes int, attrs *[]attribute.KeyValue) string {
 	if errType != "" {
 		*attrs = append(*attrs, semconv.ErrorTypeKey.String(errType))
+	}
+	if captureContent {
+		msg := truncateUTF8(err.Error(), maxContentBytes)
+		span.RecordError(errors.New(msg))
+		span.SetStatus(codes.Error, msg)
+	} else {
+		span.SetStatus(codes.Error, errType)
 	}
 	return errType
 }

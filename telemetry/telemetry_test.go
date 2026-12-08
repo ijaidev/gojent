@@ -328,8 +328,11 @@ func TestTracer_S4_InvokeAgentSuccessAndFailure(t *testing.T) {
 		if runSpan.Status().Code != codes.Error {
 			t.Errorf("status code = %v, want Error", runSpan.Status().Code)
 		}
-		if len(runSpan.Events()) == 0 {
-			t.Error("expected recorded error event on failed invoke_agent span")
+		if runSpan.Status().Description != "auth" {
+			t.Errorf("status description = %q, want auth (fail-closed without raw error message)", runSpan.Status().Description)
+		}
+		if len(runSpan.Events()) != 0 {
+			t.Errorf("expected no raw error event when captureContent=false, got %d", len(runSpan.Events()))
 		}
 		attrs := attrMap(runSpan.Attributes())
 		assertAttrString(t, attrs, semconv.GenAIProviderNameKey, "anthropic")
@@ -569,12 +572,13 @@ func TestTracer_S6_ToolOutcomesAndSubagentNesting(t *testing.T) {
 			callID  string
 			outcome string
 			status  codes.Code
+			errType string
 			desc    string
 		}{
-			{name: "execute_tool blocked", callID: "c1", outcome: "denied", status: codes.Error},
-			{name: "execute_tool ghost", callID: "c2", outcome: "not_found", status: codes.Error},
+			{name: "execute_tool blocked", callID: "c1", outcome: "denied", status: codes.Error, errType: "tool_denied"},
+			{name: "execute_tool ghost", callID: "c2", outcome: "not_found", status: codes.Error, errType: "tool_not_found"},
 			{name: "execute_tool ping", callID: "c3", outcome: "completed", status: codes.Unset, desc: "Returns pong"},
-			{name: "execute_tool ping", callID: "c4", outcome: "budget_exceeded", status: codes.Error, desc: "Returns pong"},
+			{name: "execute_tool ping", callID: "c4", outcome: "budget_exceeded", status: codes.Error, errType: "budget_exceeded", desc: "Returns pong"},
 		}
 		for i, w := range want {
 			sp := toolSpans[i]
@@ -593,10 +597,8 @@ func TestTracer_S6_ToolOutcomesAndSubagentNesting(t *testing.T) {
 			if w.desc != "" {
 				assertAttrString(t, attrs, semconv.GenAIToolDescriptionKey, w.desc)
 			}
-			if w.status == codes.Error {
-				if _, ok := attrs[semconv.ErrorTypeKey]; !ok {
-					t.Errorf("tool[%d] missing error.type attribute", i)
-				}
+			if w.errType != "" {
+				assertAttrString(t, attrs, semconv.ErrorTypeKey, w.errType)
 			}
 		}
 	})
@@ -1006,9 +1008,8 @@ func TestTracer_S9_ContentCaptureFailClosedAndTruncation(t *testing.T) {
 				if !utf8.ValidString(s) {
 					t.Errorf("span %q attr %q is invalid UTF-8: %q", sp.Name(), k, s)
 				}
-				if !strings.HasSuffix(s, "...") && len(s) == maxBytes {
-					// Only check ellipsis when string was actually longer than maxBytes.
-					t.Logf("span %q attr %q exact fit: %q", sp.Name(), k, s)
+				if !strings.HasSuffix(s, "...") {
+					t.Errorf("span %q attr %q exceeded limit %d but lacked truncation ellipsis: %q", sp.Name(), k, maxBytes, s)
 				}
 			}
 		}
@@ -1016,7 +1017,7 @@ func TestTracer_S9_ContentCaptureFailClosedAndTruncation(t *testing.T) {
 			t.Fatal("expected content attributes when WithCaptureContent(true)")
 		}
 
-		// Verify all 5 content attribute keys were populated across run/model/tool spans.
+		// Verify all 5 content attribute keys were populated across run, model (chat), and tool spans.
 		runSpan, _ := findSpanByName(spans, "invoke_agent content-agent")
 		runAttrs := attrMap(runSpan.Attributes())
 		for _, k := range []attribute.Key{
@@ -1026,6 +1027,20 @@ func TestTracer_S9_ContentCaptureFailClosedAndTruncation(t *testing.T) {
 		} {
 			if _, ok := runAttrs[k]; !ok {
 				t.Errorf("invoke_agent span missing %q", k)
+			}
+		}
+
+		chatSpans := findSpansByOp(spans, "chat")
+		if len(chatSpans) == 0 {
+			t.Fatal("expected chat spans")
+		}
+		chatAttrs := attrMap(chatSpans[0].Attributes())
+		for _, k := range []attribute.Key{
+			semconv.GenAIInputMessagesKey,
+			semconv.GenAIOutputMessagesKey,
+		} {
+			if _, ok := chatAttrs[k]; !ok {
+				t.Errorf("chat span missing %q", k)
 			}
 		}
 
@@ -1039,6 +1054,40 @@ func TestTracer_S9_ContentCaptureFailClosedAndTruncation(t *testing.T) {
 		}
 		if _, ok := toolAttrs[semconv.GenAIToolCallResultKey]; !ok {
 			t.Error("execute_tool span missing gen_ai.tool.call.result")
+		}
+	})
+
+	t.Run("untruncated opt-in messages serialize as valid GenAI JSON preserving parts and tool calls", func(t *testing.T) {
+		spans := runWithContent(t,
+			telemetry.WithCaptureContent(true),
+			telemetry.WithMaxContentBytes(4096),
+		)
+		chatSpans := findSpansByOp(spans, "chat")
+		if len(chatSpans) < 2 {
+			t.Fatalf("chat spans = %d, want >= 2", len(chatSpans))
+		}
+		var parsedIn []map[string]any
+		inVal, ok := attrMap(chatSpans[0].Attributes())[semconv.GenAIInputMessagesKey]
+		if !ok {
+			t.Fatal("chat[0] missing gen_ai.input.messages")
+		}
+		if err := json.Unmarshal([]byte(inVal.AsString()), &parsedIn); err != nil {
+			t.Fatalf("chat[0] gen_ai.input.messages is not valid JSON: %v (%q)", err, inVal.AsString())
+		}
+		if len(parsedIn) == 0 {
+			t.Fatal("parsed gen_ai.input.messages is empty")
+		}
+		var parsedOut []map[string]any
+		outVal, ok := attrMap(chatSpans[0].Attributes())[semconv.GenAIOutputMessagesKey]
+		if !ok {
+			t.Fatal("chat[0] missing gen_ai.output.messages")
+		}
+		if err := json.Unmarshal([]byte(outVal.AsString()), &parsedOut); err != nil {
+			t.Fatalf("chat[0] gen_ai.output.messages is not valid JSON: %v (%q)", err, outVal.AsString())
+		}
+		parts, ok := parsedOut[0]["parts"].([]any)
+		if !ok || len(parts) == 0 {
+			t.Fatalf("chat[0] output message missing parts: %+v", parsedOut)
 		}
 	})
 }
@@ -1148,7 +1197,11 @@ func TestTracer_NilAndDirectCallsSafe(t *testing.T) {
 		t.Errorf("fallback span names = [%q, %q, %q]", spans[0].Name(), spans[1].Name(), spans[2].Name())
 	}
 	runAttrs := attrMap(spans[0].Attributes())
-	if v := runAttrs[semconv.GenAISystemInstructionsKey].AsString(); len(v) > 2 || !utf8.ValidString(v) {
+	instVal, ok := runAttrs[semconv.GenAISystemInstructionsKey]
+	if !ok || instVal.AsString() == "" {
+		t.Fatalf("expected non-empty gen_ai.system_instructions attribute, got ok=%v val=%q", ok, instVal.AsString())
+	}
+	if v := instVal.AsString(); len(v) > 2 || !utf8.ValidString(v) {
 		t.Errorf("tiny maxContentBytes instructions = %q (len=%d)", v, len(v))
 	}
 }

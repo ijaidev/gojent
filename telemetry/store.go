@@ -11,8 +11,10 @@ import (
 )
 
 type tracedStore struct {
-	store  session.Store
-	tracer trace.Tracer
+	store           session.Store
+	tracer          trace.Tracer
+	captureContent  bool
+	maxContentBytes int
 }
 
 // WrapStore wraps store so Load and Append emit child spans named
@@ -24,8 +26,10 @@ func WrapStore(store session.Store, opts ...Option) session.Store {
 	}
 	cfg := resolveConfig(opts...)
 	return &tracedStore{
-		store:  store,
-		tracer: newTraceTracer(cfg),
+		store:           store,
+		tracer:          newTraceTracer(cfg),
+		captureContent:  cfg.captureContent,
+		maxContentBytes: cfg.maxContentBytes,
 	}
 }
 
@@ -42,7 +46,7 @@ func (s *tracedStore) Load(ctx context.Context, sess session.Session) (messages 
 	messages, err = s.store.Load(spanCtx, sess)
 	if err != nil {
 		var errAttrs []attribute.KeyValue
-		recordSpanError(span, err, &errAttrs)
+		recordSpanError(span, err, s.captureContent, s.maxContentBytes, &errAttrs)
 		if len(errAttrs) > 0 {
 			span.SetAttributes(errAttrs...)
 		}
@@ -65,7 +69,7 @@ func (s *tracedStore) Append(ctx context.Context, sess session.Session, messages
 
 	if err := s.store.Append(spanCtx, sess, messages...); err != nil {
 		var errAttrs []attribute.KeyValue
-		recordSpanError(span, err, &errAttrs)
+		recordSpanError(span, err, s.captureContent, s.maxContentBytes, &errAttrs)
 		if len(errAttrs) > 0 {
 			span.SetAttributes(errAttrs...)
 		}
@@ -75,12 +79,8 @@ func (s *tracedStore) Append(ctx context.Context, sess session.Session, messages
 }
 
 func sessionAttrs(sess session.Session) []attribute.KeyValue {
-	attrs := make([]attribute.KeyValue, 0, 2)
-	if sess.ID != "" {
-		attrs = append(attrs, semconv.GenAIConversationID(sess.ID))
+	if sess.ID == "" {
+		return nil
 	}
-	if sess.ResourceID != "" {
-		attrs = append(attrs, attribute.String("gojent.session.resource_id", sess.ResourceID))
-	}
-	return attrs
+	return []attribute.KeyValue{semconv.GenAIConversationID(sess.ID)}
 }

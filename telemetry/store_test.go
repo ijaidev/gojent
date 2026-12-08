@@ -106,7 +106,9 @@ func TestWrapStore_SpansNestUnderInvokeAgentAndRecordErrors(t *testing.T) {
 			}
 			attrs := attrMap(sp.Attributes())
 			assertAttrString(t, attrs, semconv.GenAIConversationIDKey, "conv-99")
-			assertAttrString(t, attrs, attribute.Key("gojent.session.resource_id"), "org-7")
+			if _, exists := attrs[attribute.Key("gojent.session.resource_id")]; exists {
+				t.Errorf("%s unexpectedly leaked Session.ResourceID into span attributes", sp.Name())
+			}
 			if _, ok := attrs[attribute.Key("gojent.session.message_count")]; !ok {
 				t.Errorf("%s missing gojent.session.message_count", sp.Name())
 			}
@@ -117,16 +119,16 @@ func TestWrapStore_SpansNestUnderInvokeAgentAndRecordErrors(t *testing.T) {
 		assertAttrInt(t, attrMap(appendSpans[1].Attributes()), attribute.Key("gojent.session.message_count"), 1)
 	})
 
-	t.Run("error recording on load and append", func(t *testing.T) {
+	t.Run("error recording on load and append is fail-closed by default and captures on opt-in", func(t *testing.T) {
 		h := newTestHarness(t)
-		errLoad := errors.New("load failed")
-		errAppend := errors.New("append failed")
+		errLoad := errors.New("load failed: secret-payload")
+		errAppend := errors.New("append failed: secret-payload")
 		store := telemetry.WrapStore(
 			failingStore{loadErr: errLoad, appendErr: errAppend},
 			telemetry.WithTracerProvider(h.tp),
 		)
 
-		sess := session.Session{ID: "conv-err"}
+		sess := session.Session{ID: "conv-err", ResourceID: "secret-tenant"}
 		if _, err := store.Load(context.Background(), sess); !errors.Is(err, errLoad) {
 			t.Fatalf("Load err = %v, want %v", err, errLoad)
 		}
@@ -148,16 +150,34 @@ func TestWrapStore_SpansNestUnderInvokeAgentAndRecordErrors(t *testing.T) {
 			if sp.Status().Code != codes.Error {
 				t.Errorf("%s status = %v, want Error", sp.Name(), sp.Status().Code)
 			}
-			if len(sp.Events()) == 0 {
-				t.Errorf("%s expected recorded error event", sp.Name())
+			if sp.Status().Description == errLoad.Error() || sp.Status().Description == errAppend.Error() {
+				t.Errorf("%s leaked raw error message in status description: %q", sp.Name(), sp.Status().Description)
+			}
+			if len(sp.Events()) != 0 {
+				t.Errorf("%s emitted %d error events with captureContent=false, want 0", sp.Name(), len(sp.Events()))
 			}
 			attrs := attrMap(sp.Attributes())
 			if _, ok := attrs[semconv.ErrorTypeKey]; !ok {
 				t.Errorf("%s missing error.type", sp.Name())
 			}
 			if _, exists := attrs[attribute.Key("gojent.session.resource_id")]; exists {
-				t.Errorf("%s unexpectedly emitted gojent.session.resource_id when empty", sp.Name())
+				t.Errorf("%s unexpectedly emitted gojent.session.resource_id", sp.Name())
 			}
+		}
+
+		// Opt-in capture records bounded exception events.
+		hCap := newTestHarness(t)
+		capStore := telemetry.WrapStore(
+			failingStore{loadErr: errLoad},
+			telemetry.WithTracerProvider(hCap.tp),
+			telemetry.WithCaptureContent(true),
+		)
+		if _, err := capStore.Load(context.Background(), sess); !errors.Is(err, errLoad) {
+			t.Fatalf("Load err = %v, want %v", err, errLoad)
+		}
+		capSpans := hCap.recorder.Ended()
+		if len(capSpans) != 1 || len(capSpans[0].Events()) == 0 {
+			t.Errorf("expected recorded error event when captureContent=true, got %+v", capSpans)
 		}
 	})
 }
