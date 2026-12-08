@@ -156,6 +156,101 @@ printf '### Added\n\n- Last line.\n' >"$tmp/expected-eof"
 run_ok "section at EOF without final newline" "$tmp/expected-eof" \
     "$script" v0.2.0 "$eof"
 
+fenced="$tmp/fenced.md"
+cat >"$fenced" <<'EOF'
+# Changelog
+
+## [0.3.0] - 2026-12-09
+
+### Added
+
+- Example changelog format:
+
+```markdown
+## [0.0.1] - 2026-01-01
+
+[0.0.1]: https://example.test/releases/tag/v0.0.1
+```
+
+### Migration
+
+- Keep this trailing section.
+
+## [0.2.0] - 2026-11-01
+
+- Previous release.
+EOF
+
+cat >"$tmp/expected-fenced" <<'EOF'
+### Added
+
+- Example changelog format:
+
+```markdown
+## [0.0.1] - 2026-01-01
+
+[0.0.1]: https://example.test/releases/tag/v0.0.1
+```
+
+### Migration
+
+- Keep this trailing section.
+EOF
+
+run_ok "fenced headings and link refs do not truncate section" "$tmp/expected-fenced" \
+    "$script" v0.3.0 "$fenced"
+
+nested_fenced="$tmp/nested-fenced.md"
+cat >"$nested_fenced" <<'EOF'
+# Changelog
+
+## [0.4.0] - 2026-12-09
+
+### Added
+
+- Nested fence example:
+
+````markdown
+```go
+fmt.Println("hi")
+```
+## [0.0.1] - 2026-01-01
+````
+
+### Migration
+
+- Still inside 0.4.0.
+
+## [0.3.0] - 2026-12-08
+
+- Older release that must not be copied.
+EOF
+
+cat >"$tmp/expected-nested-fenced" <<'EOF'
+### Added
+
+- Nested fence example:
+
+````markdown
+```go
+fmt.Println("hi")
+```
+## [0.0.1] - 2026-01-01
+````
+
+### Migration
+
+- Still inside 0.4.0.
+EOF
+
+run_ok "four-backtick block containing triple-backticks stops at next section" "$tmp/expected-nested-fenced" \
+    "$script" v0.4.0 "$nested_fenced"
+
+crlf_fenced="$tmp/crlf-fenced.md"
+awk '{ printf "%s\r\n", $0 }' "$nested_fenced" >"$crlf_fenced"
+run_ok "CRLF fenced block stops at next section" "$tmp/expected-nested-fenced" \
+    "$script" v0.4.0 "$crlf_fenced"
+
 if [ "$failed" -ne 0 ]; then
     printf '\n%d passed, %d failed\n' "$passed" "$failed" >&2
     exit 1

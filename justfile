@@ -96,9 +96,13 @@ fmt-check:
     fi
     echo "Formatting check passed."
 
+# Validate per-module changelogs and pending release metadata
+release-check:
+    go run ./scripts/releaseplan
+
 # Test repository shell scripts
 scripts-test:
     bash scripts/release-notes-test.sh
 
-# Run all checks (formatting, tidy, vet, build, lint, architecture, tests, and scripts)
-check: fmt-check tidy-check vet build lint arch-check test scripts-test
+# Run all checks (formatting, tidy, vet, build, lint, architecture, release metadata, tests, and scripts)
+check: fmt-check tidy-check vet build lint arch-check release-check test scripts-test

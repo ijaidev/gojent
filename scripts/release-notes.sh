@@ -32,6 +32,49 @@ fi
 
 notes="$(
     awk -v version="$version" '
+        function fence_open(line,    trimmed, ch, len) {
+            trimmed = line
+            sub(/^[ \t]+/, "", trimmed)
+            if (substr(trimmed, 1, 3) == "```") {
+                ch = "`"
+            } else if (substr(trimmed, 1, 3) == "~~~") {
+                ch = "~"
+            } else {
+                return 0
+            }
+            len = 0
+            while (substr(trimmed, len + 1, 1) == ch) len++
+            if (ch == "`" && index(substr(trimmed, len + 1), "`") > 0) {
+                return 0
+            }
+            fence_char = ch
+            fence_len = len
+            return 1
+        }
+        function fence_close(line,    trimmed, len, rest) {
+            trimmed = line
+            sub(/^[ \t]+/, "", trimmed)
+            len = 0
+            while (substr(trimmed, len + 1, 1) == fence_char) len++
+            if (len < fence_len) return 0
+            rest = substr(trimmed, len + 1)
+            return rest ~ /^[ \t]*$/
+        }
+        { sub(/\r$/, "") }
+        in_fence {
+            if (found) print
+            if (fence_close($0)) {
+                in_fence = 0
+                fence_char = ""
+                fence_len = 0
+            }
+            next
+        }
+        fence_open($0) {
+            in_fence = 1
+            if (found) print
+            next
+        }
         index($0, "## [" version "]") == 1 { found = 1; next }
         found && (/^## \[/ || /^\[[^]]+\]:/) { exit }
         found { print }

@@ -11,7 +11,7 @@ Gojent is a public Apache-2.0 project. The root module is a small, standard-libr
 
 ## Checks
 
-- `just check` is the full local gate: formatting, tidy, vet, build, lint, architecture checks, race-enabled tests, and repository script tests. CI runs the same recipes.
+- `just check` is the full local gate: formatting, tidy, vet, build, lint, architecture checks, changelog/release metadata checks (`just release-check`), race-enabled tests, and repository script tests. CI runs the same recipes.
 - For a focused change, run the narrowest recipe that covers it, then the full gate before handoff.
 - PostgreSQL integration and conformance tests are opt-in:
 
@@ -54,22 +54,16 @@ Go modules are released by pushing semver tags; there is no build artifact to up
 - Optional modules require a released root version in their `go.mod`. When the core changes, bump and tidy that requirement before tagging the dependent module.
 - Until v1, minor versions may contain breaking changes; call them out in the changelog.
 
-### Cutting a core release
+### Cutting a core or submodule release (automated from `CHANGELOG.md`)
 
 1. Start from a clean `main` with green CI: `git switch main && git pull`.
-2. Pick the next version and move the `Unreleased` entries in `CHANGELOG.md` under `## [x.y.z] - YYYY-MM-DD`; add migration notes for breaking changes, then update the compare and version links at the bottom of the file.
-3. Run `just check`.
-4. Commit the release: `git commit -am "chore(release): vX.Y.Z"`.
-5. Tag and push: `git tag vX.Y.Z` then `git push origin main vX.Y.Z`. The tag push opens a draft GitHub Release populated from the matching `CHANGELOG.md` section.
-6. Review and publish the draft release. The tag is already live for Go modules even while the release is a draft.
-7. Verify the module resolves: `go list -m github.com/ijaidev/gojent@vX.Y.Z`. The module proxy may take a minute to see a new tag.
+2. For a submodule release, confirm every `github.com/ijaidev/gojent` (or sibling module) version required in its `go.mod` is already released.
+3. Move the module's `Unreleased` entries in `CHANGELOG.md` (or `<dir>/CHANGELOG.md`) under `## [x.y.z] - YYYY-MM-DD`, add migration notes for breaking changes, and update the `[Unreleased]` compare link and `[x.y.z]` tag link at the bottom of the file.
+4. Run `just release-check` (or `just check`). `scripts/releaseplan` validates semver ordering, dates, non-empty notes, reference links, and submodule `go.mod` requirements, and prints the pending tag(s).
+5. Open a PR (`chore(release): prepare vX.Y.Z changelog` or `chore(release): prepare <dir>/vX.Y.Z changelog`) and merge it into `main` once CI is green.
+6. After `CI` succeeds on `main`, `.github/workflows/release.yml` automatically creates the tag (`vX.Y.Z` or `<dir>/vX.Y.Z`) at the verified `main` commit, publishes the GitHub Release populated from the matching `CHANGELOG.md` section (marking only non-prerelease root releases as `Latest`), and warms `proxy.golang.org`.
+7. Verify the module resolves: `go list -m github.com/ijaidev/gojent@vX.Y.Z` (or `github.com/ijaidev/gojent/<dir>@vX.Y.Z`). The module proxy may take a minute to see a new tag.
 
-### Cutting a submodule release
+Manual fallback: pushing a signed tag directly still triggers the tag-push job in `.github/workflows/release.yml` to create a draft GitHub Release if one does not already exist (`examples/google` is a runnable example module and is not released).
 
-1. Confirm the core version it requires is already released.
-2. Move the module's `Unreleased` entries in `<dir>/CHANGELOG.md` under `## [x.y.z] - YYYY-MM-DD`, update the compare and version links at the bottom of the file, and run the module checks (for example `just --justfile providers/google/justfile test`).
-3. Commit the release prep: `git commit -am "chore(release): <dir>/vX.Y.Z"`.
-4. Tag with the directory prefix and push it: `git tag providers/google/vX.Y.Z` then `git push origin main providers/google/vX.Y.Z`. The tag push opens a draft GitHub Release populated from `<dir>/CHANGELOG.md` (`examples/google` is a runnable example module and is not released via this workflow).
-5. Review and publish the draft release, then verify the module resolves: `go list -m github.com/ijaidev/gojent/providers/google@vX.Y.Z`.
-
-Do not tag or publish a release unless asked. Keep release notes user-facing: what changed, why it matters, and any migration step. Every released module (`CHANGELOG.md`, `codjent/CHANGELOG.md`, `mcp/CHANGELOG.md`, `telemetry/CHANGELOG.md`, `providers/*/CHANGELOG.md`, `stores/*/CHANGELOG.md`) drives its draft GitHub Release automatically from its own changelog.
+Do not tag or publish a release unless asked. Keep release notes user-facing: what changed, why it matters, and any migration step. Every released module (`CHANGELOG.md`, `codjent/CHANGELOG.md`, `mcp/CHANGELOG.md`, `telemetry/CHANGELOG.md`, `providers/*/CHANGELOG.md`, `stores/*/CHANGELOG.md`) drives its GitHub Release automatically from its own changelog.

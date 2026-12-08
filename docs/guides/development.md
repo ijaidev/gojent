@@ -25,9 +25,10 @@ just vet             # go vet across all modules
 just build           # go build across all modules
 just lint            # golangci-lint across all modules
 just arch-check      # verify root stdlib-only and one-way module boundaries
+just release-check   # validate module changelogs and pending release metadata
 just doc-check       # compile all Go snippets in docs/ and README.md
 just tidy            # go mod tidy across all modules
-just check           # fmt-check, tidy-check, vet, build, lint, arch-check, test, scripts-test
+just check           # fmt-check, tidy-check, vet, build, lint, arch-check, release-check, test, scripts-test
 ```
 
 Run a single module's test suite during focused work:
@@ -62,5 +63,5 @@ Optional modules declare a released root module version in their `go.mod`. Whene
 
 ## Changelog and release automation
 
-- Maintain user-facing release notes under `## Unreleased` in the touched module's `CHANGELOG.md` (`CHANGELOG.md` for root, `mcp/CHANGELOG.md`, `telemetry/CHANGELOG.md`, `providers/*/CHANGELOG.md`, `stores/*/CHANGELOG.md`, `codjent/CHANGELOG.md`).
-- Tag pushes for released modules generate draft GitHub Releases from the matching changelog section—see [`CONTRIBUTING.md`](https://github.com/ijaidev/gojent/blob/main/CONTRIBUTING.md) for the complete release checklist.
+- Maintain user-facing release notes under `## [Unreleased]` in the touched module's `CHANGELOG.md` (`CHANGELOG.md` for root, `mcp/CHANGELOG.md`, `telemetry/CHANGELOG.md`, `providers/*/CHANGELOG.md`, `stores/*/CHANGELOG.md`, `codjent/CHANGELOG.md`).
+- To cut a release, move `## [Unreleased]` entries under `## [x.y.z] - YYYY-MM-DD`, update the compare and tag links at the bottom of that changelog, and merge the PR. CI validates release metadata with `just release-check`, and once `CI` passes on `main`, `.github/workflows/release.yml` automatically creates the module tag and publishes the GitHub Release—see [`CONTRIBUTING.md`](https://github.com/ijaidev/gojent/blob/main/CONTRIBUTING.md) for the complete release checklist.
