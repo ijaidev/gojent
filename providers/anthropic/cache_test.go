@@ -331,8 +331,14 @@ func TestPromptCacheSkipsNonCacheableBlocksAndMarksEachCacheableType(t *testing.
 		}
 		wire := decodeWireRequest(t, params)
 		blocks := wire["messages"].([]any)[0].(map[string]any)["content"].([]any)
+		if _, ok := blocks[0].(map[string]any)["cache_control"]; ok {
+			t.Fatal("preceding text block must not receive cache_control when document is last")
+		}
 		if _, ok := blocks[1].(map[string]any)["cache_control"]; !ok {
 			t.Fatal("document block missing cache_control")
+		}
+		if got := countCacheControl(wire); got != 1 {
+			t.Fatalf("cache_control count = %d, want 1", got)
 		}
 	})
 

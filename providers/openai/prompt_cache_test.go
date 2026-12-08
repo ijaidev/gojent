@@ -355,41 +355,95 @@ func TestPromptCacheWireBehavior(t *testing.T) {
 			})
 
 			t.Run("S7 custom base URLs guard prompt_cache_key", func(t *testing.T) {
-				for _, target := range []struct {
-					name        string
-					baseURL     string
-					useHTTPTest bool
-				}{
-					{name: "local httptest", useHTTPTest: true},
-					{name: "openrouter", baseURL: "https://openrouter.ai/api/v1"},
-				} {
-					t.Run(target.name, func(t *testing.T) {
-						ep := newRecordedPromptCacheEndpoint(t, api, target.baseURL, target.useHTTPTest, nil, nil)
-						if ep.model.Info().Features.PromptCacheKey {
+				t.Run("local httptest", func(t *testing.T) {
+					ep := newRecordedPromptCacheEndpoint(t, api, "", true, nil, nil)
+					if ep.model.Info().Features.PromptCacheKey {
+						t.Fatal("PromptCacheKey = true, want false")
+					}
+					// Enabled without key succeeds and omits prompt_cache_key.
+					if err := runBothPaths(t, ep.model, &llm.PromptCacheConfig{Enabled: true}); err != nil {
+						t.Fatalf("enabled without key: %v", err)
+					}
+					assertWireCacheKey(t, *ep.bodies, 2, "", false)
+
+					// Explicit key fails closed with llm.ErrUnsupported without sending HTTP requests.
+					req := &llm.Request{
+						Messages:    []llm.Message{llm.UserMessage("hello")},
+						PromptCache: &llm.PromptCacheConfig{Enabled: true, Key: "custom-key"},
+					}
+					if _, err := ep.model.Generate(context.Background(), req); !errors.Is(err, llm.ErrUnsupported) {
+						t.Fatalf("Generate err = %v, want ErrUnsupported", err)
+					}
+					if _, err := ep.model.Stream(context.Background(), req); !errors.Is(err, llm.ErrUnsupported) {
+						t.Fatalf("Stream err = %v, want ErrUnsupported", err)
+					}
+					if len(*ep.bodies) != 2 {
+						t.Fatalf("expected no additional HTTP requests on failure, got %d", len(*ep.bodies))
+					}
+				})
+
+				t.Run("openrouter custom base url without injected client", func(t *testing.T) {
+					t.Setenv("OPENAI_BASE_URL", "")
+					reqWithKey := &llm.Request{
+						Messages:    []llm.Message{llm.UserMessage("hello")},
+						PromptCache: &llm.PromptCacheConfig{Enabled: true, Key: "custom-key"},
+					}
+					reqNoKey := &llm.Request{
+						Messages:    []llm.Message{llm.UserMessage("hello")},
+						PromptCache: &llm.PromptCacheConfig{Enabled: true},
+					}
+					if api == "responses" {
+						m, err := New(context.Background(), Config{
+							Model:   "gpt-test",
+							APIKey:  "test-key",
+							BaseURL: "https://openrouter.ai/api/v1",
+						})
+						if err != nil {
+							t.Fatalf("New: %v", err)
+						}
+						if m.Info().Features.PromptCacheKey {
 							t.Fatal("PromptCacheKey = true, want false")
 						}
-						// Enabled without key succeeds and omits prompt_cache_key.
-						if err := runBothPaths(t, ep.model, &llm.PromptCacheConfig{Enabled: true}); err != nil {
-							t.Fatalf("enabled without key: %v", err)
+						params, err := m.requestParams(reqNoKey)
+						if err != nil {
+							t.Fatalf("requestParams(no key): %v", err)
 						}
-						assertWireCacheKey(t, *ep.bodies, 2, "", false)
-
-						// Explicit key fails closed with llm.ErrUnsupported without sending HTTP requests.
-						req := &llm.Request{
-							Messages:    []llm.Message{llm.UserMessage("hello")},
-							PromptCache: &llm.PromptCacheConfig{Enabled: true, Key: "custom-key"},
+						if params.PromptCacheKey.Valid() {
+							t.Fatalf("unexpected prompt_cache_key %q", params.PromptCacheKey.Value)
 						}
-						if _, err := ep.model.Generate(context.Background(), req); !errors.Is(err, llm.ErrUnsupported) {
+						if _, err := m.Generate(context.Background(), reqWithKey); !errors.Is(err, llm.ErrUnsupported) {
 							t.Fatalf("Generate err = %v, want ErrUnsupported", err)
 						}
-						if _, err := ep.model.Stream(context.Background(), req); !errors.Is(err, llm.ErrUnsupported) {
+						if _, err := m.Stream(context.Background(), reqWithKey); !errors.Is(err, llm.ErrUnsupported) {
 							t.Fatalf("Stream err = %v, want ErrUnsupported", err)
 						}
-						if len(*ep.bodies) != 2 {
-							t.Fatalf("expected no additional HTTP requests on failure, got %d", len(*ep.bodies))
+					} else {
+						m, err := NewChatCompletion(context.Background(), ChatCompletionConfig{
+							Model:   "gpt-test",
+							APIKey:  "test-key",
+							BaseURL: "https://openrouter.ai/api/v1",
+						})
+						if err != nil {
+							t.Fatalf("NewChatCompletion: %v", err)
 						}
-					})
-				}
+						if m.Info().Features.PromptCacheKey {
+							t.Fatal("PromptCacheKey = true, want false")
+						}
+						params, err := m.requestParams(reqNoKey)
+						if err != nil {
+							t.Fatalf("requestParams(no key): %v", err)
+						}
+						if params.PromptCacheKey.Valid() {
+							t.Fatalf("unexpected prompt_cache_key %q", params.PromptCacheKey.Value)
+						}
+						if _, err := m.Generate(context.Background(), reqWithKey); !errors.Is(err, llm.ErrUnsupported) {
+							t.Fatalf("Generate err = %v, want ErrUnsupported", err)
+						}
+						if _, err := m.Stream(context.Background(), reqWithKey); !errors.Is(err, llm.ErrUnsupported) {
+							t.Fatalf("Stream err = %v, want ErrUnsupported", err)
+						}
+					}
+				})
 			})
 
 			t.Run("explicit EnablePromptCacheKey overrides", func(t *testing.T) {
