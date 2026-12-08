@@ -12,6 +12,20 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 Changes land here until a release. When cutting a version, move the entries
 under a new `## [x.y.z] - YYYY-MM-DD` heading.
 
+### Added
+
+- Support explicit prompt caching via `Config.PromptCache` and
+  `Request.PromptCache` (`default`, `5m`, and `1h` TTLs), placing up to three
+  block-level `cache_control` breakpoints on the last tool, last system block,
+  and last cacheable message content block while failing closed with
+  `llm.ErrUnsupported` on cache keys or invalid TTLs.
+- Report `Info().Features.PromptCaching` as `llm.CacheModeExplicit` with
+  `PromptCacheTTL: true` and `PromptCacheKey: false`.
+- Populate `Usage.CacheWriteTokens` from `cache_creation_input_tokens` in both
+  `Generate` and `Stream` without double-counting `PromptTokens` or
+  `TotalTokens`, preserving cache token counts across partial `message_delta`
+  usage updates.
+
 ### Changed
 
 - Handle `ping` stream events as no-ops and forward `citations_delta` and

@@ -74,7 +74,7 @@ func TestCanonicalResponseThinkingTextAndTool(t *testing.T) {
 		t.Fatalf("call = %+v", call.ToolCall)
 	}
 
-	wantUsage := llm.Usage{PromptTokens: 15, CompletionTokens: 5, TotalTokens: 20, ReasoningTokens: 1, CachedTokens: 3}
+	wantUsage := llm.Usage{PromptTokens: 15, CompletionTokens: 5, TotalTokens: 20, ReasoningTokens: 1, CachedTokens: 3, CacheWriteTokens: 2}
 	if response.Usage != wantUsage {
 		t.Fatalf("usage = %+v, want %+v", response.Usage, wantUsage)
 	}
@@ -215,7 +215,7 @@ func TestMapStopReason(t *testing.T) {
 
 func TestUsageFromValuesSumsCacheTokens(t *testing.T) {
 	usage := usageFromValues(10, 5, 2, 3, 1)
-	if usage.PromptTokens != 15 || usage.TotalTokens != 20 || usage.CachedTokens != 3 || usage.ReasoningTokens != 1 {
+	if usage.PromptTokens != 15 || usage.TotalTokens != 20 || usage.CachedTokens != 3 || usage.CacheWriteTokens != 2 || usage.ReasoningTokens != 1 {
 		t.Fatalf("usage = %+v", usage)
 	}
 }

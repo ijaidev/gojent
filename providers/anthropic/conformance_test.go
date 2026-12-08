@@ -40,7 +40,7 @@ func messagesHandler(t *testing.T, response map[string]any, events ...map[string
 // TestConformance_TextReasoningTool proves Generate and Stream agree on a turn
 // that interleaves thinking, text, and a client tool call.
 func TestConformance_TextReasoningTool(t *testing.T) {
-	usage := llm.Usage{PromptTokens: 15, CompletionTokens: 5, TotalTokens: 20, ReasoningTokens: 1, CachedTokens: 3}
+	usage := llm.Usage{PromptTokens: 15, CompletionTokens: 5, TotalTokens: 20, ReasoningTokens: 1, CachedTokens: 3, CacheWriteTokens: 2}
 	response := messageFixture([]any{
 		map[string]any{"type": "thinking", "thinking": "considering", "signature": "sig-1"},
 		map[string]any{"type": "text", "text": "checking the weather"},
@@ -98,7 +98,7 @@ func TestConformance_TextReasoningTool(t *testing.T) {
 // TestConformance_ToolErrorRequest replays a failed function call and checks
 // that both paths return the follow-up text.
 func TestConformance_ToolErrorRequest(t *testing.T) {
-	usage := llm.Usage{PromptTokens: 15, CompletionTokens: 5, TotalTokens: 20, ReasoningTokens: 1, CachedTokens: 3}
+	usage := llm.Usage{PromptTokens: 15, CompletionTokens: 5, TotalTokens: 20, ReasoningTokens: 1, CachedTokens: 3, CacheWriteTokens: 2}
 	transcript := []llm.Message{
 		llm.UserMessage("how is the weather?"),
 		llm.AssistantMessageWithParts(llm.NewToolCallPart(llm.ToolCall{
@@ -147,7 +147,7 @@ func TestConformance_ToolErrorRequest(t *testing.T) {
 // recorded result on the server call and produces the same canonical turn in
 // both paths.
 func TestConformance_HostedSearch(t *testing.T) {
-	usage := llm.Usage{PromptTokens: 15, CompletionTokens: 5, TotalTokens: 20, ReasoningTokens: 1, CachedTokens: 3}
+	usage := llm.Usage{PromptTokens: 15, CompletionTokens: 5, TotalTokens: 20, ReasoningTokens: 1, CachedTokens: 3, CacheWriteTokens: 2}
 	hostedResult := map[string]any{
 		"type":        "web_search_tool_result",
 		"tool_use_id": "srvtoolu_1",
@@ -206,7 +206,7 @@ func TestConformance_HostedSearch(t *testing.T) {
 
 // TestConformance_Refusal checks a classifier refusal in both paths.
 func TestConformance_Refusal(t *testing.T) {
-	usage := llm.Usage{PromptTokens: 15, CompletionTokens: 5, TotalTokens: 20, ReasoningTokens: 1, CachedTokens: 3}
+	usage := llm.Usage{PromptTokens: 15, CompletionTokens: 5, TotalTokens: 20, ReasoningTokens: 1, CachedTokens: 3, CacheWriteTokens: 2}
 	response := messageFixture(nil, "refusal")
 	response["stop_details"] = map[string]any{
 		"category":    "general_harms",
@@ -244,7 +244,7 @@ func TestConformance_Refusal(t *testing.T) {
 // TestConformance_ImageInput checks that an image part is sent and that both
 // paths return the same canonical turn.
 func TestConformance_ImageInput(t *testing.T) {
-	usage := llm.Usage{PromptTokens: 15, CompletionTokens: 5, TotalTokens: 20, ReasoningTokens: 1, CachedTokens: 3}
+	usage := llm.Usage{PromptTokens: 15, CompletionTokens: 5, TotalTokens: 20, ReasoningTokens: 1, CachedTokens: 3, CacheWriteTokens: 2}
 	transcript := []llm.Message{
 		llm.UserMessageWithParts(
 			llm.NewTextPart("describe this image"),
