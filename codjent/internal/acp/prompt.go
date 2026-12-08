@@ -880,5 +880,8 @@ func usageObject(usage llm.Usage) map[string]any {
 	if usage.CachedTokens > 0 {
 		object["cachedReadTokens"] = usage.CachedTokens
 	}
+	if usage.CacheWriteTokens > 0 {
+		object["cachedWriteTokens"] = usage.CacheWriteTokens
+	}
 	return object
 }
