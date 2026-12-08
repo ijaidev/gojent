@@ -639,6 +639,59 @@ func TestRunReportsMissingRootJustfileModules(t *testing.T) {
 	}
 }
 
+func TestRunForbidsGoModReplace(t *testing.T) {
+	t.Parallel()
+
+	t.Run("rejects single-line and block replace directives", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		writeFile(t, root, "go.mod", "module github.com/ijaidev/gojent\n\ngo 1.25.5\n\nreplace example.com/a => ./a\n")
+		writeFile(t, root, "codjent/go.mod", "module github.com/ijaidev/gojent/codjent\n\ngo 1.25.5\n\nreplace (\n\tgithub.com/ijaidev/gojent => ../\n)\n")
+		writeFile(t, root, "mcp/go.mod", "module github.com/ijaidev/gojent/mcp\n\ngo 1.25.5\n\nreplace(\n\tgithub.com/ijaidev/gojent => ../\n)\n")
+
+		violations, err := run(root)
+		if err != nil {
+			t.Fatalf("run() error = %v", err)
+		}
+		got := make(map[string]int)
+		for _, v := range violations {
+			if v.importPath == "replace" && strings.Contains(v.reason, "replace directives in go.mod are forbidden") {
+				got[v.file] = v.line
+			}
+		}
+		want := map[string]int{
+			"go.mod":         5,
+			"codjent/go.mod": 5,
+			"mcp/go.mod":     5,
+		}
+		for file, wantLine := range want {
+			if got[file] != wantLine {
+				t.Errorf("replace violation for %q = line %d, want line %d (all violations:\n%s)", file, got[file], wantLine, joinViolations(violations))
+			}
+		}
+		if len(got) != len(want) {
+			t.Errorf("replace violation count = %d, want %d (got=%v)", len(got), len(want), got)
+		}
+	})
+
+	t.Run("ignores comments and module paths containing replace", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		writeFile(t, root, "go.mod", "module github.com/ijaidev/gojent\n\ngo 1.25.5\n// replace is forbidden\n")
+		writeFile(t, root, "codjent/go.mod", "module github.com/ijaidev/gojent/codjent\n\ngo 1.25.5\n\n// do not use replace directives\nrequire github.com/example/replace-tool v1.0.0\n")
+
+		violations, err := run(root)
+		if err != nil {
+			t.Fatalf("run() error = %v", err)
+		}
+		for _, v := range violations {
+			if v.importPath == "replace" {
+				t.Errorf("unexpected replace violation: %s", v)
+			}
+		}
+	})
+}
+
 func writeFile(t *testing.T, root, rel, content string) {
 	t.Helper()
 	path := filepath.Join(root, filepath.FromSlash(rel))
