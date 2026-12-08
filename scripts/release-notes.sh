@@ -60,6 +60,7 @@ notes="$(
             rest = substr(trimmed, len + 1)
             return rest ~ /^[ \t]*$/
         }
+        { sub(/\r$/, "") }
         in_fence {
             if (found) print
             if (fence_close($0)) {

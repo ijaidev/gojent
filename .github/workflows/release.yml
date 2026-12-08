@@ -45,7 +45,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          git fetch --tags --force origin
+          git fetch --tags --force origin +refs/heads/main:refs/remotes/origin/main
+
+          target_sha="$(git rev-parse HEAD)"
+          main_sha="$(git rev-parse refs/remotes/origin/main)"
+          if [ "$target_sha" != "$main_sha" ]; then
+            echo "Commit $target_sha is no longer main HEAD ($main_sha); skipping superseded run."
+            exit 0
+          fi
 
           plan_file="$RUNNER_TEMP/release-plan.json"
           go run ./scripts/releaseplan -format json > "$plan_file"
@@ -56,7 +63,6 @@ jobs:
             exit 0
           fi
 
-          target_sha="$(git rev-parse HEAD)"
           echo "Found $count pending release(s) at $target_sha."
 
           while IFS= read -r item; do

@@ -246,6 +246,11 @@ EOF
 run_ok "four-backtick block containing triple-backticks stops at next section" "$tmp/expected-nested-fenced" \
     "$script" v0.4.0 "$nested_fenced"
 
+crlf_fenced="$tmp/crlf-fenced.md"
+awk '{ printf "%s\r\n", $0 }' "$nested_fenced" >"$crlf_fenced"
+run_ok "CRLF fenced block stops at next section" "$tmp/expected-nested-fenced" \
+    "$script" v0.4.0 "$crlf_fenced"
+
 if [ "$failed" -ne 0 ]; then
     printf '\n%d passed, %d failed\n' "$passed" "$failed" >&2
     exit 1
