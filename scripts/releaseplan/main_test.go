@@ -278,6 +278,25 @@ func TestRunRejectsInvalidChangelogsAndUnreleasedDeps(t *testing.T) {
 			},
 			wantSubstr: `invalid release date "2026-02-30"`,
 		},
+		{
+			name: "missing unreleased heading rejected",
+			setup: func(t *testing.T, root string) {
+				writeFile(t, root, "go.mod", "module github.com/ijaidev/gojent\n")
+				writeFile(t, root, "CHANGELOG.md", `# Changelog
+
+## [0.6.0] - 2026-12-09
+
+### Added
+
+- Missing unreleased heading.
+
+[Unreleased]: https://github.com/ijaidev/gojent/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/ijaidev/gojent/releases/tag/v0.6.0
+`)
+			},
+			tags:       []string{"v0.5.0"},
+			wantSubstr: "missing required ## [Unreleased] heading",
+		},
 	}
 
 	for _, tc := range tests {
@@ -311,6 +330,8 @@ func TestCompareSemver(t *testing.T) {
 		"0.1.0-alpha.1",
 		"0.1.0-alpha.2",
 		"0.1.0-alpha.10",
+		"0.1.0-alpha.99999999999999999999999999999",
+		"0.1.0-alpha.100000000000000000000000000000",
 		"0.1.0-alpha.beta",
 		"0.1.0-beta",
 		"0.1.0-rc.1",
@@ -318,6 +339,8 @@ func TestCompareSemver(t *testing.T) {
 		"0.1.1",
 		"0.2.0",
 		"1.0.0",
+		"99999999999999999999999999999.0.0",
+		"100000000000000000000000000000.0.0",
 	}
 	for i := 0; i < len(ordered); i++ {
 		a, err := parseSemver(ordered[i])
@@ -338,6 +361,27 @@ func TestCompareSemver(t *testing.T) {
 			if got := compareSemver(b, a); got <= 0 {
 				t.Fatalf("compareSemver(%s, %s) = %d, want > 0", b.raw, a.raw, got)
 			}
+		}
+	}
+}
+
+func TestIsLatestStableRootTag(t *testing.T) {
+	tags := []string{"v0.4.0", "v0.5.0", "v0.6.0-rc.1", "telemetry/v0.1.0", "codjent/v0.5.0"}
+	tests := []struct {
+		tag  string
+		want bool
+	}{
+		{tag: "v0.6.0", want: true},
+		{tag: "v0.5.0", want: true},
+		{tag: "v0.4.1", want: false},
+		{tag: "v0.6.0-rc.2", want: false},
+		{tag: "telemetry/v0.2.0", want: false},
+		{tag: "codjent/v0.6.0", want: false},
+		{tag: "invalid", want: false},
+	}
+	for _, tc := range tests {
+		if got := isLatestStableRootTag(tc.tag, tags); got != tc.want {
+			t.Errorf("isLatestStableRootTag(%q) = %v, want %v", tc.tag, got, tc.want)
 		}
 	}
 }

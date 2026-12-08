@@ -32,6 +32,15 @@ fi
 
 notes="$(
     awk -v version="$version" '
+        /^[[:space:]]*(```|~~~)/ {
+            in_fence = !in_fence
+            if (found) print
+            next
+        }
+        in_fence {
+            if (found) print
+            next
+        }
         index($0, "## [" version "]") == 1 { found = 1; next }
         found && (/^## \[/ || /^\[[^]]+\]:/) { exit }
         found { print }

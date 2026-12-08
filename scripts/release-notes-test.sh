@@ -156,6 +156,50 @@ printf '### Added\n\n- Last line.\n' >"$tmp/expected-eof"
 run_ok "section at EOF without final newline" "$tmp/expected-eof" \
     "$script" v0.2.0 "$eof"
 
+fenced="$tmp/fenced.md"
+cat >"$fenced" <<'EOF'
+# Changelog
+
+## [0.3.0] - 2026-12-09
+
+### Added
+
+- Example changelog format:
+
+```markdown
+## [0.0.1] - 2026-01-01
+
+[0.0.1]: https://example.test/releases/tag/v0.0.1
+```
+
+### Migration
+
+- Keep this trailing section.
+
+## [0.2.0] - 2026-11-01
+
+- Previous release.
+EOF
+
+cat >"$tmp/expected-fenced" <<'EOF'
+### Added
+
+- Example changelog format:
+
+```markdown
+## [0.0.1] - 2026-01-01
+
+[0.0.1]: https://example.test/releases/tag/v0.0.1
+```
+
+### Migration
+
+- Keep this trailing section.
+EOF
+
+run_ok "fenced headings and link refs do not truncate section" "$tmp/expected-fenced" \
+    "$script" v0.3.0 "$fenced"
+
 if [ "$failed" -ne 0 ]; then
     printf '\n%d passed, %d failed\n' "$passed" "$failed" >&2
     exit 1

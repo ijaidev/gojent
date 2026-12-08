@@ -3,6 +3,10 @@ name: Release
 permissions:
   contents: write
 
+concurrency:
+  group: release-publish
+  cancel-in-progress: false
+
 on:
   workflow_run:
     workflows: ["CI"]
@@ -16,24 +20,19 @@ on:
       - "providers/*/v[0-9]*"
       - "stores/*/v[0-9]*"
       - "telemetry/v[0-9]*"
-  workflow_dispatch:
 
 jobs:
   auto-release:
     name: Auto-tag and publish from CHANGELOG.md
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'workflow_run' &&
-       github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.event == 'push')
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push'
     runs-on: ubuntu-latest
-    concurrency:
-      group: release-auto
-      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || 'main' }}
+          ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 0
 
       - uses: actions/setup-go@v5
@@ -64,8 +63,9 @@ jobs:
             version="$(jq -r '.version' <<<"$item")"
             module_path="$(jq -r '.module_path' <<<"$item")"
             changelog="$(jq -r '.changelog' <<<"$item")"
-            latest="$(jq -r '.latest' <<<"$item")"
             prerelease="$(jq -r '.prerelease' <<<"$item")"
+
+            git fetch --tags --force origin
 
             if gh release view "$tag" >/dev/null 2>&1; then
               echo "Release $tag already exists; skipping."
@@ -78,14 +78,20 @@ jobs:
             flags=(--title "$tag" --notes-file "$notes_file")
             if [ "$prerelease" = "true" ]; then
               flags+=(--prerelease --latest=false)
-            elif [ "$latest" = "true" ]; then
+            elif [ "$(go run ./scripts/releaseplan -is-latest-root "$tag")" = "true" ]; then
               flags+=(--latest)
             else
               flags+=(--latest=false)
             fi
 
             if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
-              echo "Tag $tag already exists on origin; creating release for existing tag."
+              git fetch --force origin "refs/tags/$tag:refs/tags/$tag"
+              tag_commit="$(git rev-parse "${tag}^{commit}")"
+              if [ "$tag_commit" != "$target_sha" ]; then
+                echo "Tag $tag already exists at $tag_commit, expected verified commit $target_sha; aborting." >&2
+                exit 1
+              fi
+              echo "Tag $tag already exists at $target_sha; creating release for existing tag."
               gh release create "$tag" --verify-tag "${flags[@]}"
             else
               echo "Creating tag and release $tag at $target_sha."
@@ -101,6 +107,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
 
       - name: Extract release notes
         run: ./scripts/release-notes.sh "$GITHUB_REF_NAME" > "$RUNNER_TEMP/release-notes.md"
@@ -110,6 +122,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          git fetch --tags --force origin
+
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             echo "A release for $GITHUB_REF_NAME already exists; leaving it unchanged."
             exit 0
@@ -117,9 +131,16 @@ jobs:
 
           flags=(--verify-tag --draft --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/release-notes.md")
           case "$GITHUB_REF_NAME" in
-            *-*) flags+=(--prerelease --latest=false) ;;
-            */*) flags+=(--latest=false) ;;
-            *)   flags+=(--latest) ;;
+            *-*)
+              flags+=(--prerelease --latest=false)
+              ;;
+            *)
+              if [ "$(go run ./scripts/releaseplan -is-latest-root "$GITHUB_REF_NAME")" = "true" ]; then
+                flags+=(--latest)
+              else
+                flags+=(--latest=false)
+              fi
+              ;;
           esac
 
           gh release create "$GITHUB_REF_NAME" "${flags[@]}"

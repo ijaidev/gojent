@@ -20,7 +20,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -62,9 +61,9 @@ type moduleSpec struct {
 
 type semver struct {
 	raw        string
-	major      int
-	minor      int
-	patch      int
+	major      string
+	minor      string
+	patch      string
 	prerelease string
 }
 
@@ -100,6 +99,7 @@ func main() {
 	root := flag.String("root", ".", "repository root")
 	format := flag.String("format", "text", "output format: text or json")
 	tagsFlag := flag.String("tags", "", "optional comma-separated list of existing tags (defaults to git tag --list)")
+	latestRootTag := flag.String("is-latest-root", "", "print true if this tag is the highest stable root release among existing tags, else false")
 	flag.Parse()
 
 	if *format != "text" && *format != "json" {
@@ -119,6 +119,15 @@ func main() {
 			_, _ = fmt.Fprintf(os.Stderr, "releaseplan: %v\n", err)
 			os.Exit(2)
 		}
+	}
+
+	if *latestRootTag != "" {
+		if isLatestStableRootTag(*latestRootTag, tags) {
+			_, _ = fmt.Println("true")
+		} else {
+			_, _ = fmt.Println("false")
+		}
+		return
 	}
 
 	pending, violations, err := run(*root, tags)
@@ -264,7 +273,8 @@ func run(root string, existingTags []string) ([]pendingRelease, []violation, err
 				Reason: fmt.Sprintf("[Unreleased] reference link must be %q (got %q)", wantUnreleased, got),
 			})
 		}
-		for _, sec := range doc.sections {
+		for i := range doc.sections {
+			sec := &doc.sections[i]
 			secTag := tagFor(mod.dir, sec.versionRaw)
 			wantLink := fmt.Sprintf("%s/releases/tag/%s", repoURL, secTag)
 			if got := doc.links[sec.versionRaw]; got != wantLink {
@@ -277,7 +287,8 @@ func run(root string, existingTags []string) ([]pendingRelease, []violation, err
 		}
 
 		// Every older section below the top entry must already have a git tag.
-		for _, older := range doc.sections[1:] {
+		for i := 1; i < len(doc.sections); i++ {
+			older := &doc.sections[i]
 			olderTag := tagFor(mod.dir, older.versionRaw)
 			if !allTagSet[olderTag] {
 				hint := ""
@@ -644,7 +655,16 @@ func parseChangelog(file, content string) (*changelogDoc, []violation) {
 	}
 	flushSection()
 
-	for _, sec := range doc.sections {
+	if doc.unreleasedLine == 0 {
+		violations = append(violations, violation{
+			File:   file,
+			Line:   1,
+			Reason: "missing required ## [Unreleased] heading",
+		})
+	}
+
+	for i := range doc.sections {
+		sec := &doc.sections[i]
 		if sec.body == "" {
 			violations = append(violations, violation{
 				File:   file,
@@ -690,22 +710,29 @@ func moduleTagSemvers(dir string, tags []string) []semver {
 	return out
 }
 
+func isLatestStableRootTag(tag string, existingTags []string) bool {
+	if !strings.HasPrefix(tag, "v") || strings.Contains(tag, "/") {
+		return false
+	}
+	candidate, err := parseSemver(strings.TrimPrefix(tag, "v"))
+	if err != nil || candidate.prerelease != "" {
+		return false
+	}
+	for _, existing := range moduleTagSemvers(".", existingTags) {
+		if existing.prerelease != "" {
+			continue
+		}
+		if compareSemver(candidate, existing) < 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func parseSemver(raw string) (semver, error) {
 	m := semverRe.FindStringSubmatch(raw)
 	if m == nil {
 		return semver{}, errors.New("expected semver X.Y.Z or X.Y.Z-prerelease without leading v")
-	}
-	major, err := strconv.Atoi(m[1])
-	if err != nil {
-		return semver{}, err
-	}
-	minor, err := strconv.Atoi(m[2])
-	if err != nil {
-		return semver{}, err
-	}
-	patch, err := strconv.Atoi(m[3])
-	if err != nil {
-		return semver{}, err
 	}
 	if m[4] != "" {
 		for _, id := range strings.Split(m[4], ".") {
@@ -716,22 +743,22 @@ func parseSemver(raw string) (semver, error) {
 	}
 	return semver{
 		raw:        raw,
-		major:      major,
-		minor:      minor,
-		patch:      patch,
+		major:      m[1],
+		minor:      m[2],
+		patch:      m[3],
 		prerelease: m[4],
 	}, nil
 }
 
 func compareSemver(a, b semver) int {
-	if a.major != b.major {
-		return cmpInt(a.major, b.major)
+	if c := compareNumeric(a.major, b.major); c != 0 {
+		return c
 	}
-	if a.minor != b.minor {
-		return cmpInt(a.minor, b.minor)
+	if c := compareNumeric(a.minor, b.minor); c != 0 {
+		return c
 	}
-	if a.patch != b.patch {
-		return cmpInt(a.patch, b.patch)
+	if c := compareNumeric(a.patch, b.patch); c != 0 {
+		return c
 	}
 	if a.prerelease == b.prerelease {
 		return 0
@@ -752,9 +779,7 @@ func compareSemver(a, b semver) int {
 		bNum := numericIDRe.MatchString(bp[i])
 		switch {
 		case aNum && bNum:
-			ai, _ := strconv.Atoi(ap[i])
-			bi, _ := strconv.Atoi(bp[i])
-			return cmpInt(ai, bi)
+			return compareNumeric(ap[i], bp[i])
 		case aNum:
 			return -1
 		case bNum:
@@ -764,6 +789,13 @@ func compareSemver(a, b semver) int {
 		}
 	}
 	return cmpInt(len(ap), len(bp))
+}
+
+func compareNumeric(a, b string) int {
+	if len(a) != len(b) {
+		return cmpInt(len(a), len(b))
+	}
+	return strings.Compare(a, b)
 }
 
 func cmpInt(a, b int) int {
