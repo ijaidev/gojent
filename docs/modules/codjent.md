@@ -2,7 +2,7 @@
 title: Codjent Sample App
 description: Explore Codjent, the reference ACP v2 stdio coding agent and Bubble Tea provider manager built on Gojent.
 section: modules
-order: 5
+order: 6
 pkg: codjent
 ---
 

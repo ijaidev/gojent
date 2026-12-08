@@ -23,7 +23,7 @@ export const DOC_SECTIONS: readonly DocSectionMeta[] = [
   {
     id: 'modules',
     label: 'Modules',
-    description: 'Model providers, durable stores, ready-made tools, and MCP client adapters.',
+    description: 'Model providers, durable stores, ready-made tools, MCP client, and OpenTelemetry instrumentation.',
   },
   {
     id: 'guides',

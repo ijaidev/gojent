@@ -5,7 +5,7 @@ section: guides
 order: 2
 ---
 
-Gojent is structured as a multi-module Go repository with a standard-library-only root module and independent child modules for providers, durable stores, MCP, and `codjent`. Development relies on `just` recipes that delegate across every module and enforce formatting, tidiness, linting, dependency boundaries, and compiled documentation snippets.
+Gojent is structured as a multi-module Go repository with a standard-library-only root module and independent child modules for providers, durable stores, MCP, telemetry, and `codjent`. Development relies on `just` recipes that delegate across every module and enforce formatting, tidiness, linting, dependency boundaries, and compiled documentation snippets.
 
 ## Local workspace setup
 
@@ -53,6 +53,7 @@ The root module and every child module are versioned independently:
 - Tag the root module as `vX.Y.Z`.
 - Tag child modules with their directory prefix so `go get` resolves them cleanly:
   - `mcp/vX.Y.Z`
+  - `telemetry/vX.Y.Z`
   - `providers/google/vX.Y.Z`, `providers/openai/vX.Y.Z`, `providers/anthropic/vX.Y.Z`
   - `stores/sqlite/vX.Y.Z`, `stores/postgres/vX.Y.Z`
   - `codjent/vX.Y.Z`
@@ -61,5 +62,5 @@ Optional modules declare a released root module version in their `go.mod`. Whene
 
 ## Changelog and release automation
 
-- Maintain user-facing release notes under `## Unreleased` in the touched module's `CHANGELOG.md` (`CHANGELOG.md` for root, `mcp/CHANGELOG.md`, `providers/*/CHANGELOG.md`, `stores/*/CHANGELOG.md`, `codjent/CHANGELOG.md`).
+- Maintain user-facing release notes under `## Unreleased` in the touched module's `CHANGELOG.md` (`CHANGELOG.md` for root, `mcp/CHANGELOG.md`, `telemetry/CHANGELOG.md`, `providers/*/CHANGELOG.md`, `stores/*/CHANGELOG.md`, `codjent/CHANGELOG.md`).
 - Tag pushes for released modules generate draft GitHub Releases from the matching changelog section—see [`CONTRIBUTING.md`](https://github.com/ijaidev/gojent/blob/main/CONTRIBUTING.md) for the complete release checklist.

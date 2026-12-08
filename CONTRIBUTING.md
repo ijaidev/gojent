@@ -1,6 +1,6 @@
 # Contributing to Gojent
 
-Gojent is a public Apache-2.0 project. The root module is a small, standard-library-only agent runtime; `providers/*`, `stores/*`, `codjent`, and `examples/google` are independent modules. Read `AGENTS.md` before changing code; this file covers the contribution workflow.
+Gojent is a public Apache-2.0 project. The root module is a small, standard-library-only agent runtime; `providers/*`, `stores/*`, `mcp`, `telemetry`, `codjent`, and `examples/google` are independent modules. Read `AGENTS.md` before changing code; this file covers the contribution workflow.
 
 ## Development setup
 
@@ -50,7 +50,7 @@ Go modules are released by pushing semver tags; there is no build artifact to up
 
 ### Versioning
 
-- The root module uses `vX.Y.Z`; submodules use `<dir>/vX.Y.Z`, for example `providers/google/vX.Y.Z` or `mcp/vX.Y.Z`.
+- The root module uses `vX.Y.Z`; submodules use `<dir>/vX.Y.Z`, for example `providers/google/vX.Y.Z`, `mcp/vX.Y.Z`, or `telemetry/vX.Y.Z`.
 - Optional modules require a released root version in their `go.mod`. When the core changes, bump and tidy that requirement before tagging the dependent module.
 - Until v1, minor versions may contain breaking changes; call them out in the changelog.
 
@@ -72,4 +72,4 @@ Go modules are released by pushing semver tags; there is no build artifact to up
 4. Tag with the directory prefix and push it: `git tag providers/google/vX.Y.Z` then `git push origin main providers/google/vX.Y.Z`. The tag push opens a draft GitHub Release populated from `<dir>/CHANGELOG.md` (`examples/google` is a runnable example module and is not released via this workflow).
 5. Review and publish the draft release, then verify the module resolves: `go list -m github.com/ijaidev/gojent/providers/google@vX.Y.Z`.
 
-Do not tag or publish a release unless asked. Keep release notes user-facing: what changed, why it matters, and any migration step. Every released module (`CHANGELOG.md`, `codjent/CHANGELOG.md`, `mcp/CHANGELOG.md`, `providers/*/CHANGELOG.md`, `stores/*/CHANGELOG.md`) drives its draft GitHub Release automatically from its own changelog.
+Do not tag or publish a release unless asked. Keep release notes user-facing: what changed, why it matters, and any migration step. Every released module (`CHANGELOG.md`, `codjent/CHANGELOG.md`, `mcp/CHANGELOG.md`, `telemetry/CHANGELOG.md`, `providers/*/CHANGELOG.md`, `stores/*/CHANGELOG.md`) drives its draft GitHub Release automatically from its own changelog.

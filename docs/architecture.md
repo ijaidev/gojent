@@ -6,7 +6,7 @@ order: 2
 pkg: core/agent
 ---
 
-Gojent is an intentionally small Go agent runtime composed of four standard-library-only core packages (`core/agent`, `core/llm`, `core/tool`, `core/session`), ready-made `tools`, and optional child modules for providers, durable stores, and MCP. Rather than shipping a workflow engine or hidden global state, an agent is an immutable Go value, a run is a method call, and composition is ordinary Go code.
+Gojent is an intentionally small Go agent runtime composed of four standard-library-only core packages (`core/agent`, `core/llm`, `core/tool`, `core/session`), ready-made `tools`, and optional child modules for providers, durable stores, MCP, and OpenTelemetry instrumentation. Rather than shipping a workflow engine or hidden global state, an agent is an immutable Go value, a run is a method call, and composition is ordinary Go code.
 
 ## Interfaces only at the seams
 
@@ -56,6 +56,7 @@ Dependency direction is strictly one-way and enforced by `just arch-check`:
 | `providers/anthropic`, `google`, `openai` | Provider SDK adapters behind `llm.Model` | Separate `go.mod` modules |
 | `stores/sqlite`, `postgres` | Durable `session.Store` backends | Separate `go.mod` modules |
 | `mcp` | Client adapter for stdio and Streamable HTTP MCP servers | Separate `go.mod` module |
+| `telemetry` | OpenTelemetry GenAI Semantic Conventions tracer and store wrapper | Separate `go.mod` module |
 | `codjent` | Sample ACP v2 coding agent and provider manager TUI | Separate `go.mod` module |
 
 Root packages never import child modules, and sibling provider or store modules never import one another.

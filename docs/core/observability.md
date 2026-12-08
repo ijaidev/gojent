@@ -129,6 +129,8 @@ func main() {
 
 Returned contexts propagate into downstream `llm.Model`, `tool.Tool`, `session.Store`, and nested subagent calls. Like `Sink`, tracer callbacks are panic-isolated and returning a `nil` context retains the prior valid context without disrupting execution. Nested subagents inherit the parent's `Tracer` unless overridden with `agent.WithTracer` or disabled with `agent.WithDisableTracerInheritance(true)`.
 
+For turnkey OpenTelemetry GenAI Semantic Conventions instrumentation (`invoke_agent`, `chat`, and `execute_tool` spans, token/duration/TTFT histograms, and `telemetry.WrapStore`), use the [`telemetry`](/docs/modules/telemetry) module.
+
 ## Wrapping seams for metrics
 
 Policies decide, sinks observe events, and tracers propagate execution scopes via `context.Context`. For persistence latency histograms or custom provider metrics, you can also wrap `llm.Model`, `tool.Tool`, or `session.Store` directly—see [Extending Gojent](/docs/guides/extending) for a concrete wrapper pattern and [pkg.go.dev](https://pkg.go.dev/github.com/ijaidev/gojent/core/agent#Event) for all event and trace types.

@@ -18,7 +18,7 @@ Gojent requires **Go 1.25.5** or newer. Install the root module to get `core/age
 go get github.com/ijaidev/gojent@latest
 ```
 
-Optional providers, durable session stores, and the MCP client live in separate Go modules so the root module stays dependency-free:
+Optional providers, durable session stores, the MCP client, and OpenTelemetry instrumentation live in separate Go modules so the root module stays dependency-free:
 
 ```bash
 go get github.com/ijaidev/gojent/providers/google
@@ -27,6 +27,7 @@ go get github.com/ijaidev/gojent/providers/anthropic
 go get github.com/ijaidev/gojent/stores/sqlite
 go get github.com/ijaidev/gojent/stores/postgres
 go get github.com/ijaidev/gojent/mcp
+go get github.com/ijaidev/gojent/telemetry
 ```
 
 ## Run a key-free agent
