@@ -6,24 +6,13 @@ require (
 	github.com/charmbracelet/bubbles v1.0.1
 	github.com/charmbracelet/bubbletea v1.3.11
 	github.com/charmbracelet/lipgloss v1.1.1
-	github.com/ijaidev/gojent v0.3.0
+	github.com/ijaidev/gojent v0.3.1-0.20261207141149-5749b23d3404
 	github.com/ijaidev/gojent/mcp v0.2.0
-	github.com/ijaidev/gojent/providers/anthropic v0.1.1
-	github.com/ijaidev/gojent/providers/google v0.1.1
-	github.com/ijaidev/gojent/providers/openai v0.1.1
+	github.com/ijaidev/gojent/providers/anthropic v0.1.2-0.20261207141149-5749b23d3404
+	github.com/ijaidev/gojent/providers/google v0.1.2-0.20261207141149-5749b23d3404
+	github.com/ijaidev/gojent/providers/openai v0.1.2-0.20261207141149-5749b23d3404
 	google.golang.org/genai v1.75.0
 	modernc.org/sqlite v1.55.0
-)
-
-// Build codjent against this repository's local root and provider modules so
-// unreleased core, tool, and provider changes work in a clean checkout without
-// go.work. Downstream consumers ignore replace directives, so the published
-// module graph is unchanged.
-replace (
-	github.com/ijaidev/gojent => ../
-	github.com/ijaidev/gojent/providers/anthropic => ../providers/anthropic
-	github.com/ijaidev/gojent/providers/google => ../providers/google
-	github.com/ijaidev/gojent/providers/openai => ../providers/openai
 )
 
 require (

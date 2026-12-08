@@ -639,6 +639,51 @@ func TestRunReportsMissingRootJustfileModules(t *testing.T) {
 	}
 }
 
+func TestRunForbidsGoModReplace(t *testing.T) {
+	t.Parallel()
+
+	t.Run("rejects single-line and block replace directives", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		writeFile(t, root, "go.mod", "module github.com/ijaidev/gojent\n\ngo 1.25.5\n\nreplace example.com/a => ./a\n")
+		writeFile(t, root, "codjent/go.mod", "module github.com/ijaidev/gojent/codjent\n\ngo 1.25.5\n\nreplace (\n\tgithub.com/ijaidev/gojent => ../\n)\n")
+		writeFile(t, root, "mcp/go.mod", "module github.com/ijaidev/gojent/mcp\n\ngo 1.25.5\n\nreplace(\n\tgithub.com/ijaidev/gojent => ../\n)\n")
+
+		violations, err := run(root)
+		if err != nil {
+			t.Fatalf("run() error = %v", err)
+		}
+		joined := joinViolations(violations)
+		for _, want := range []string{
+			"go.mod:5:",
+			"codjent/go.mod:5:",
+			"mcp/go.mod:5:",
+			"replace directives in go.mod are forbidden",
+		} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("violations missing %q:\n%s", want, joined)
+			}
+		}
+	})
+
+	t.Run("ignores comments and module paths containing replace", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		writeFile(t, root, "go.mod", "module github.com/ijaidev/gojent\n\ngo 1.25.5\n// replace is forbidden\n")
+		writeFile(t, root, "codjent/go.mod", "module github.com/ijaidev/gojent/codjent\n\ngo 1.25.5\n\n// do not use replace directives\nrequire github.com/example/replace-tool v1.0.0\n")
+
+		violations, err := run(root)
+		if err != nil {
+			t.Fatalf("run() error = %v", err)
+		}
+		for _, v := range violations {
+			if v.importPath == "replace" {
+				t.Errorf("unexpected replace violation: %s", v)
+			}
+		}
+	})
+}
+
 func writeFile(t *testing.T, root, rel, content string) {
 	t.Helper()
 	path := filepath.Join(root, filepath.FromSlash(rel))

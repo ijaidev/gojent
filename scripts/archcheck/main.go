@@ -184,6 +184,17 @@ func run(root string) ([]violation, error) {
 					reason:     "testify is forbidden; use standard library testing",
 				})
 			}
+			if line, found, err := goModContainsReplace(path); err != nil {
+				return err
+			} else if found {
+				violations = append(violations, violation{
+					file:       rel,
+					line:       line,
+					from:       areaFor(rel),
+					importPath: "replace",
+					reason:     "replace directives in go.mod are forbidden; require released module versions instead",
+				})
+			}
 			return nil
 		}
 
@@ -584,6 +595,24 @@ func goModContainsTestify(path string) (line int, found bool, err error) {
 	for i, raw := range strings.Split(string(data), "\n") {
 		code, _, _ := strings.Cut(raw, "//")
 		if strings.Contains(code, "github.com/stretchr/testify") {
+			return i + 1, true, nil
+		}
+	}
+	return 0, false, nil
+}
+
+func goModContainsReplace(path string) (line int, found bool, err error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, false, fmt.Errorf("read %s: %w", path, err)
+	}
+	for i, raw := range strings.Split(string(data), "\n") {
+		code, _, _ := strings.Cut(raw, "//")
+		trimmed := strings.TrimSpace(code)
+		if trimmed == "replace" ||
+			strings.HasPrefix(trimmed, "replace ") ||
+			strings.HasPrefix(trimmed, "replace\t") ||
+			strings.HasPrefix(trimmed, "replace(") {
 			return i + 1, true, nil
 		}
 	}
