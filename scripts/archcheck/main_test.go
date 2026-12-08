@@ -653,16 +653,24 @@ func TestRunForbidsGoModReplace(t *testing.T) {
 		if err != nil {
 			t.Fatalf("run() error = %v", err)
 		}
-		joined := joinViolations(violations)
-		for _, want := range []string{
-			"go.mod:5:",
-			"codjent/go.mod:5:",
-			"mcp/go.mod:5:",
-			"replace directives in go.mod are forbidden",
-		} {
-			if !strings.Contains(joined, want) {
-				t.Errorf("violations missing %q:\n%s", want, joined)
+		got := make(map[string]int)
+		for _, v := range violations {
+			if v.importPath == "replace" && strings.Contains(v.reason, "replace directives in go.mod are forbidden") {
+				got[v.file] = v.line
 			}
+		}
+		want := map[string]int{
+			"go.mod":         5,
+			"codjent/go.mod": 5,
+			"mcp/go.mod":     5,
+		}
+		for file, wantLine := range want {
+			if got[file] != wantLine {
+				t.Errorf("replace violation for %q = line %d, want line %d (all violations:\n%s)", file, got[file], wantLine, joinViolations(violations))
+			}
+		}
+		if len(got) != len(want) {
+			t.Errorf("replace violation count = %d, want %d (got=%v)", len(got), len(want), got)
 		}
 	})
 
