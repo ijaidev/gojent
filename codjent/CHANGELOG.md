@@ -9,6 +9,8 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-08
+
 ### Added
 
 - Automatic capability-gated prompt caching (`promptCacheForModel`) across parent runs and child subagents (binding the thread or child session ID as `PromptCacheConfig.Key` when `Features.PromptCacheKey` is supported, and omitting unsupported options), deterministic sorted MCP server instruction and tool ordering for cross-step prefix stability, and `cachedWriteTokens` reporting in ACP terminal `usage` payloads without inflating `usage_update` context counts.
@@ -132,7 +134,8 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
   persistence, runtime provider settings catalog, HTTP/SSE API, image
   attachments, and workspace tools.
 
-[Unreleased]: https://github.com/ijaidev/gojent/compare/codjent/v0.4.0...HEAD
+[Unreleased]: https://github.com/ijaidev/gojent/compare/codjent/v0.5.0...HEAD
+[0.5.0]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.5.0
 [0.4.0]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.4.0
 [0.3.0]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.3.0
 [0.2.0]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.2.0

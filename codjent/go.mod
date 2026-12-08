@@ -6,11 +6,11 @@ require (
 	github.com/charmbracelet/bubbles v1.0.1
 	github.com/charmbracelet/bubbletea v1.3.11
 	github.com/charmbracelet/lipgloss v1.1.1
-	github.com/ijaidev/gojent v0.3.1-0.20261207141149-5749b23d3404
+	github.com/ijaidev/gojent v0.4.0
 	github.com/ijaidev/gojent/mcp v0.2.0
-	github.com/ijaidev/gojent/providers/anthropic v0.1.2-0.20261207141149-5749b23d3404
-	github.com/ijaidev/gojent/providers/google v0.1.2-0.20261207141149-5749b23d3404
-	github.com/ijaidev/gojent/providers/openai v0.1.2-0.20261207141149-5749b23d3404
+	github.com/ijaidev/gojent/providers/anthropic v0.2.0
+	github.com/ijaidev/gojent/providers/google v0.2.0
+	github.com/ijaidev/gojent/providers/openai v0.2.0
 	google.golang.org/genai v1.75.0
 	modernc.org/sqlite v1.55.0
 )
