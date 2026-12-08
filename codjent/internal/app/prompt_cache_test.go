@@ -13,11 +13,34 @@ import (
 
 	"github.com/ijaidev/gojent/codjent/internal/provider"
 	"github.com/ijaidev/gojent/core/llm"
+	"github.com/ijaidev/gojent/core/session"
 	anthropic "github.com/ijaidev/gojent/providers/anthropic"
 	google "github.com/ijaidev/gojent/providers/google"
 	openai "github.com/ijaidev/gojent/providers/openai"
 	"google.golang.org/genai"
 )
+
+type promptCacheRecordingStreamer struct {
+	inner llm.Streamer
+	onReq func(context.Context, *llm.Request)
+}
+
+func (r *promptCacheRecordingStreamer) ModelID() string { return r.inner.ModelID() }
+func (r *promptCacheRecordingStreamer) Info() llm.Info  { return r.inner.Info() }
+
+func (r *promptCacheRecordingStreamer) Generate(ctx context.Context, req *llm.Request) (*llm.Response, error) {
+	if r.onReq != nil {
+		r.onReq(ctx, req)
+	}
+	return r.inner.Generate(ctx, req)
+}
+
+func (r *promptCacheRecordingStreamer) Stream(ctx context.Context, req *llm.Request) (llm.Stream, error) {
+	if r.onReq != nil {
+		r.onReq(ctx, req)
+	}
+	return r.inner.Stream(ctx, req)
+}
 
 type featureModelStub struct {
 	info     llm.Info
@@ -645,13 +668,50 @@ func TestPromptCache_S9_ParentAndSubagentAcrossProviders(t *testing.T) {
 		if cfg := promptCacheForModel(model, "th_google"); cfg == nil || !cfg.Enabled || cfg.TTL != "" || cfg.Key != "" {
 			t.Fatalf("Google promptCacheForModel = %+v, want enabled without TTL or key", cfg)
 		}
-		_, _, events := runParentAndChildTurn(t, "google", "gemini-2.5-flash", model)
+		var (
+			recMu    sync.Mutex
+			recorded []struct {
+				sessionID string
+				cache     *llm.PromptCacheConfig
+			}
+		)
+		wrapped := &promptCacheRecordingStreamer{
+			inner: model,
+			onReq: func(ctx context.Context, req *llm.Request) {
+				sess, _ := session.FromContext(ctx)
+				recMu.Lock()
+				recorded = append(recorded, struct {
+					sessionID string
+					cache     *llm.PromptCacheConfig
+				}{
+					sessionID: sess.ID,
+					cache:     req.PromptCache.Clone(),
+				})
+				recMu.Unlock()
+			},
+		}
+		parentID, childID, events := runParentAndChildTurn(t, "google", "gemini-2.5-flash", wrapped)
 		completed := assertEvent(t, events, EventRunCompleted).Data.(RunCompletedEvent)
 		if completed.Usage.CachedTokens == 0 {
 			t.Fatalf("expected Google CachedTokens > 0, got %+v", completed.Usage)
 		}
 		if count < 3 {
 			t.Fatalf("Google request count = %d, want >= 3 (parent spawn, child, parent final)", count)
+		}
+		var parentCalls, childCalls int
+		for i, rec := range recorded {
+			if rec.cache == nil || !rec.cache.Enabled || rec.cache.TTL != "" || rec.cache.Key != "" {
+				t.Fatalf("Google model req[%d] (session=%q) PromptCache = %+v, want enabled without TTL or key", i, rec.sessionID, rec.cache)
+			}
+			switch rec.sessionID {
+			case parentID:
+				parentCalls++
+			case childID:
+				childCalls++
+			}
+		}
+		if parentCalls < 2 || childCalls < 1 {
+			t.Fatalf("Google recorded calls parent=%d child=%d, want parent>=2 and child>=1", parentCalls, childCalls)
 		}
 	})
 
