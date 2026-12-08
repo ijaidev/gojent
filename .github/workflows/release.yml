@@ -4,6 +4,10 @@ permissions:
   contents: write
 
 on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
   push:
     tags:
       - "v[0-9]*"
@@ -12,10 +16,88 @@ on:
       - "providers/*/v[0-9]*"
       - "stores/*/v[0-9]*"
       - "telemetry/v[0-9]*"
+  workflow_dispatch:
 
 jobs:
+  auto-release:
+    name: Auto-tag and publish from CHANGELOG.md
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-auto
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || 'main' }}
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+
+      - name: Plan and publish pending releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force origin
+
+          plan_file="$RUNNER_TEMP/release-plan.json"
+          go run ./scripts/releaseplan -format json > "$plan_file"
+
+          count="$(jq 'length' "$plan_file")"
+          if [ "$count" -eq 0 ]; then
+            echo "No pending releases found in module changelogs."
+            exit 0
+          fi
+
+          target_sha="$(git rev-parse HEAD)"
+          echo "Found $count pending release(s) at $target_sha."
+
+          while IFS= read -r item; do
+            tag="$(jq -r '.tag' <<<"$item")"
+            version="$(jq -r '.version' <<<"$item")"
+            module_path="$(jq -r '.module_path' <<<"$item")"
+            changelog="$(jq -r '.changelog' <<<"$item")"
+            latest="$(jq -r '.latest' <<<"$item")"
+            prerelease="$(jq -r '.prerelease' <<<"$item")"
+
+            if gh release view "$tag" >/dev/null 2>&1; then
+              echo "Release $tag already exists; skipping."
+              continue
+            fi
+
+            notes_file="$RUNNER_TEMP/release-notes.md"
+            ./scripts/release-notes.sh "$tag" "$changelog" > "$notes_file"
+
+            flags=(--title "$tag" --notes-file "$notes_file")
+            if [ "$prerelease" = "true" ]; then
+              flags+=(--prerelease --latest=false)
+            elif [ "$latest" = "true" ]; then
+              flags+=(--latest)
+            else
+              flags+=(--latest=false)
+            fi
+
+            if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+              echo "Tag $tag already exists on origin; creating release for existing tag."
+              gh release create "$tag" --verify-tag "${flags[@]}"
+            else
+              echo "Creating tag and release $tag at $target_sha."
+              gh release create "$tag" --target "$target_sha" "${flags[@]}"
+            fi
+
+            curl -fsS "https://proxy.golang.org/${module_path}/@v/v${version}.info" >/dev/null 2>&1 || true
+          done < <(jq -c '.[]' "$plan_file")
+
   release:
     name: Draft GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -32,8 +114,12 @@ jobs:
             echo "A release for $GITHUB_REF_NAME already exists; leaving it unchanged."
             exit 0
           fi
-          gh release create "$GITHUB_REF_NAME" \
-            --verify-tag \
-            --draft \
-            --title "$GITHUB_REF_NAME" \
-            --notes-file "$RUNNER_TEMP/release-notes.md"
+
+          flags=(--verify-tag --draft --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/release-notes.md")
+          case "$GITHUB_REF_NAME" in
+            *-*) flags+=(--prerelease --latest=false) ;;
+            */*) flags+=(--latest=false) ;;
+            *)   flags+=(--latest) ;;
+          esac
+
+          gh release create "$GITHUB_REF_NAME" "${flags[@]}"

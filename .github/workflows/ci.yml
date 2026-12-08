@@ -113,6 +113,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-go@v5
         with:
@@ -127,6 +129,9 @@ jobs:
 
       - name: Test repository scripts
         run: just scripts-test
+
+      - name: Validate changelogs and pending releases
+        run: just release-check
 
   postgres-store-integration:
     name: stores/postgres integration
