@@ -1392,6 +1392,37 @@ func TestTracer_EdgeHardening(t *testing.T) {
 		assertAttrString(t, attrMap(spans[0].Attributes()), semconv.ErrorTypeKey, "_OTHER")
 		assertAttrString(t, attrMap(spans[1].Attributes()), semconv.ErrorTypeKey, "_OTHER")
 	})
+
+	t.Run("monotone truncation prefers ellipsis candidate around HTML-escaped runes", func(t *testing.T) {
+		h := newTestHarness(t, telemetry.WithCaptureContent(true), telemetry.WithMaxContentBytes(34))
+		_, endRun := h.tracer.StartRun(context.Background(), agent.RunTraceStart{
+			Agent:        "mono",
+			Instructions: "aa<aa",
+		})
+		endRun(agent.RunTraceEnd{})
+
+		spans := h.recorder.Ended()
+		assertAttrString(t, attrMap(spans[0].Attributes()), semconv.GenAISystemInstructionsKey, `[{"type":"text","content":"a..."}]`)
+	})
+
+	t.Run("file-only message does not consume budget from following text message", func(t *testing.T) {
+		h := newTestHarness(t, telemetry.WithCaptureContent(true), telemetry.WithMaxContentBytes(61))
+		fileOnly := llm.UserMessageWithParts(llm.FileFromBytes([]byte("secret-bytes"), "image/png"))
+		_, endRun := h.tracer.StartRun(context.Background(), agent.RunTraceStart{
+			Agent: "file-budget",
+			Input: []llm.Message{fileOnly, llm.UserMessage("hello")},
+		})
+		endRun(agent.RunTraceEnd{})
+
+		spans := h.recorder.Ended()
+		got, ok := attrMap(spans[0].Attributes())[semconv.GenAIInputMessagesKey]
+		if !ok {
+			t.Fatal("expected gen_ai.input.messages to retain hello after file-only message")
+		}
+		if got.AsString() != `[{"role":"user","parts":[{"type":"text","content":"hello"}]}]` {
+			t.Errorf("gen_ai.input.messages = %q", got.AsString())
+		}
+	})
 }
 
 func TestTracer_ToolErrorTerminatedIdempotencyAndZeroTokenNoise(t *testing.T) {

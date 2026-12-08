@@ -104,6 +104,72 @@ func boundedSlice(s string, budget int) string {
 	return s[:end]
 }
 
+// utf8Prefix returns the longest valid UTF-8 prefix of s whose byte length is
+// at most maxBytes. Because it never appends an ellipsis, the encoded JSON size
+// of utf8Prefix(s, k) (and of utf8Prefix(s, k) + "...") is monotone in k.
+func utf8Prefix(s string, maxBytes int) string {
+	if maxBytes <= 0 || s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(s), maxBytes))
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			runeSize := utf8.RuneLen(utf8.RuneError)
+			if b.Len()+runeSize > maxBytes {
+				break
+			}
+			b.WriteRune(utf8.RuneError)
+			i++
+			continue
+		}
+		if b.Len()+size > maxBytes {
+			break
+		}
+		b.WriteString(s[i : i+size])
+		i += size
+	}
+	return b.String()
+}
+
+// searchTruncatedJSON binary-searches for the longest valid UTF-8 prefix of s
+// whose JSON encoding fits within maxBytes. It prefers ellipsis-marked values
+// (monotone in prefix length) and falls back to bare prefixes only when even a
+// 1-rune prefix plus "..." exceeds maxBytes.
+func searchTruncatedJSON(s string, maxBytes int, encode func(candidate string) ([]byte, error)) (bestCandidate, bestJSON string, ok bool) {
+	search := func(suffix string) (cand, enc string, found bool) {
+		lo, hi := 1, min(len(s), maxBytes)
+		for lo <= hi {
+			mid := lo + (hi-lo)/2
+			prefix := utf8Prefix(s, mid)
+			if prefix == "" {
+				lo = mid + 1
+				continue
+			}
+			c := prefix + suffix
+			raw, err := encode(c)
+			if err != nil {
+				break
+			}
+			if len(raw) <= maxBytes {
+				cand = c
+				enc = string(raw)
+				found = true
+				lo = mid + 1
+			} else {
+				hi = mid - 1
+			}
+		}
+		return cand, enc, found
+	}
+
+	if cand, enc, found := search(truncationEllipsis); found {
+		return cand, enc, true
+	}
+	return search("")
+}
+
 // extractSystemInstructionsJSON encodes system instructions as a GenAI-schema
 // JSON array of text parts ([{"type":"text","content":"..."}]) guaranteed to be
 // valid JSON of at most maxBytes, or "" if the minimum representation does not fit.
@@ -120,27 +186,9 @@ func extractSystemInstructionsJSON(maxBytes int, instructions string) string {
 		return string(raw)
 	}
 
-	// Binary-search the largest truncated string whose JSON encoding fits.
-	lo, hi := 1, min(len(s), maxBytes)
-	best := ""
-	for lo <= hi {
-		mid := lo + (hi-lo)/2
-		candidate := truncateUTF8(s, mid)
-		if candidate == "" {
-			lo = mid + 1
-			continue
-		}
-		encoded, encErr := json.Marshal([]genAIPart{{Type: "text", Content: candidate}})
-		if encErr != nil {
-			break
-		}
-		if len(encoded) <= maxBytes {
-			best = string(encoded)
-			lo = mid + 1
-		} else {
-			hi = mid - 1
-		}
-	}
+	_, best, _ := searchTruncatedJSON(s, maxBytes, func(candidate string) ([]byte, error) {
+		return json.Marshal([]genAIPart{{Type: "text", Content: candidate}})
+	})
 	return best
 }
 
@@ -157,13 +205,16 @@ func extractMessagesJSON(maxBytes int, msgs ...llm.Message) string {
 		if remaining <= 0 {
 			break
 		}
+		prevRemaining := remaining
 		role := boundedSlice(string(msg.Role), remaining)
 		remaining -= len(role) + partStructuralBytes
 		if remaining <= 0 {
+			remaining = prevRemaining
 			break
 		}
 		parts := extractGenAIParts(msg.Content, &remaining)
 		if len(parts) == 0 {
+			remaining = prevRemaining
 			continue
 		}
 		out = append(out, genAIMessage{
@@ -237,14 +288,7 @@ func shrinkPartToFit(prefix []genAIMessage, curMsg genAIMessage, part genAIPart,
 		return genAIPart{}, "", false
 	}
 
-	lo, hi := 1, min(len(orig), maxBytes)
-	for lo <= hi {
-		mid := lo + (hi-lo)/2
-		candidate := truncateUTF8(orig, mid)
-		if candidate == "" {
-			lo = mid + 1
-			continue
-		}
+	cand, encoded, found := searchTruncatedJSON(orig, maxBytes, func(candidate string) ([]byte, error) {
 		p := part
 		setField(&p, candidate)
 		trialMsg := genAIMessage{
@@ -252,20 +296,14 @@ func shrinkPartToFit(prefix []genAIMessage, curMsg genAIMessage, part genAIPart,
 			Parts: append(append([]genAIPart(nil), curMsg.Parts...), p),
 		}
 		trial := append(append([]genAIMessage(nil), prefix...), trialMsg)
-		raw, err := json.Marshal(trial)
-		if err != nil {
-			break
-		}
-		if len(raw) <= maxBytes {
-			fittedPart = p
-			encodedJSON = string(raw)
-			ok = true
-			lo = mid + 1
-		} else {
-			hi = mid - 1
-		}
+		return json.Marshal(trial)
+	})
+	if !found {
+		return genAIPart{}, "", false
 	}
-	return fittedPart, encodedJSON, ok
+	fittedPart = part
+	setField(&fittedPart, cand)
+	return fittedPart, encoded, true
 }
 
 // extractGenAIParts extracts only textual/structured representations from
