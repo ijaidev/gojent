@@ -1,11 +1,13 @@
 package acp
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -200,6 +202,9 @@ func connectSessionMCP(ctx context.Context, configs []mcp.ServerConfig, elicitat
 		// should not turn session creation into a failure.
 		session.toolsErr = toolsErr
 	} else {
+		slices.SortFunc(tools, func(a, b tool.Tool) int {
+			return cmp.Compare(a.Spec().Name, b.Spec().Name)
+		})
 		session.tools = tools
 		for _, candidate := range tools {
 			spec := candidate.Spec()
@@ -209,7 +214,14 @@ func connectSessionMCP(ctx context.Context, configs []mcp.ServerConfig, elicitat
 			}
 		}
 	}
-	for _, instructions := range client.Instructions() {
+	serverInstructions := client.Instructions()
+	slices.SortFunc(serverInstructions, func(a, b mcp.ServerInstructions) int {
+		if nameCmp := cmp.Compare(a.Name, b.Name); nameCmp != 0 {
+			return nameCmp
+		}
+		return cmp.Compare(a.Instructions, b.Instructions)
+	})
+	for _, instructions := range serverInstructions {
 		text := strings.TrimSpace(instructions.Instructions)
 		if text == "" {
 			continue

@@ -547,6 +547,9 @@ func (s *Service) subagentRunHooks(
 		if reasoning := s.reasoningConfigForModel(childThread.Provider, childThread.Model, model, effectiveReasoning); reasoning != nil {
 			model = wrapDefaultReasoning(model, reasoning)
 		}
+		if promptCache := promptCacheForModel(model, meta.Session.ID); promptCache != nil {
+			model = wrapDefaultPromptCache(model, promptCache)
+		}
 	}
 
 	cwd := strings.TrimSpace(meta.Workspace.ResolvedPath)
@@ -687,46 +690,75 @@ func wrapDefaultReasoning(model llm.Model, reasoning *llm.ReasoningConfig) llm.M
 	if model == nil || reasoning == nil {
 		return model
 	}
+	cloned := reasoning.Clone()
+	return wrapDefaultRequest(
+		model,
+		func(req *llm.Request) bool { return req == nil || req.Reasoning == nil },
+		func(req *llm.Request) { req.Reasoning = cloned.Clone() },
+	)
+}
+
+func wrapDefaultPromptCache(model llm.Model, cache *llm.PromptCacheConfig) llm.Model {
+	if model == nil || cache == nil {
+		return model
+	}
+	cloned := cache.Clone()
+	return wrapDefaultRequest(
+		model,
+		func(req *llm.Request) bool { return req == nil || req.PromptCache == nil },
+		func(req *llm.Request) { req.PromptCache = cloned.Clone() },
+	)
+}
+
+func wrapDefaultRequest(model llm.Model, needsDefault func(*llm.Request) bool, setDefault func(*llm.Request)) llm.Model {
+	base := defaultRequestModel{
+		inner:        model,
+		needsDefault: needsDefault,
+		setDefault:   setDefault,
+	}
 	if streamer, ok := model.(llm.Streamer); ok {
-		return &defaultReasoningStreamer{
-			defaultReasoningModel: defaultReasoningModel{inner: model, reasoning: reasoning.Clone()},
-			streamer:              streamer,
+		return &defaultRequestStreamer{
+			defaultRequestModel: base,
+			streamer:            streamer,
 		}
 	}
-	return &defaultReasoningModel{inner: model, reasoning: reasoning.Clone()}
+	return &base
 }
 
-type defaultReasoningModel struct {
-	inner     llm.Model
-	reasoning *llm.ReasoningConfig
+type defaultRequestModel struct {
+	inner        llm.Model
+	needsDefault func(*llm.Request) bool
+	setDefault   func(*llm.Request)
 }
 
-func (m *defaultReasoningModel) ModelID() string { return m.inner.ModelID() }
-func (m *defaultReasoningModel) Info() llm.Info  { return m.inner.Info() }
+func (m *defaultRequestModel) ModelID() string { return m.inner.ModelID() }
+func (m *defaultRequestModel) Info() llm.Info  { return m.inner.Info() }
 
-func (m *defaultReasoningModel) Generate(ctx context.Context, req *llm.Request) (*llm.Response, error) {
-	return m.inner.Generate(ctx, m.withReasoning(req))
+func (m *defaultRequestModel) Generate(ctx context.Context, req *llm.Request) (*llm.Response, error) {
+	return m.inner.Generate(ctx, m.apply(req))
 }
 
-func (m *defaultReasoningModel) withReasoning(req *llm.Request) *llm.Request {
-	if req == nil {
-		return &llm.Request{Reasoning: m.reasoning.Clone()}
-	}
-	if req.Reasoning != nil {
+func (m *defaultRequestModel) apply(req *llm.Request) *llm.Request {
+	if !m.needsDefault(req) {
 		return req
 	}
-	cloned := req.Clone()
-	cloned.Reasoning = m.reasoning.Clone()
+	var cloned *llm.Request
+	if req == nil {
+		cloned = &llm.Request{}
+	} else {
+		cloned = req.Clone()
+	}
+	m.setDefault(cloned)
 	return cloned
 }
 
-type defaultReasoningStreamer struct {
-	defaultReasoningModel
+type defaultRequestStreamer struct {
+	defaultRequestModel
 	streamer llm.Streamer
 }
 
-func (m *defaultReasoningStreamer) Stream(ctx context.Context, req *llm.Request) (llm.Stream, error) {
-	return m.streamer.Stream(ctx, m.withReasoning(req))
+func (m *defaultRequestStreamer) Stream(ctx context.Context, req *llm.Request) (llm.Stream, error) {
+	return m.streamer.Stream(ctx, m.apply(req))
 }
 
 func hasToolNamed(tools []tool.Tool, name string) bool {

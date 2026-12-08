@@ -129,3 +129,77 @@ func TestWrapReasoningCompatIncludeThoughtsFallbacks(t *testing.T) {
 		t.Fatalf("rejectHigh error = %v, want ErrUnsupported", err)
 	}
 }
+
+type stubFeatureModel struct {
+	info llm.Info
+}
+
+func (m *stubFeatureModel) ModelID() string { return m.info.Model }
+func (m *stubFeatureModel) Info() llm.Info  { return m.info }
+func (m *stubFeatureModel) Generate(context.Context, *llm.Request) (*llm.Response, error) {
+	return &llm.Response{Message: llm.AssistantMessage("ok")}, nil
+}
+
+type stubFeatureStreamer struct {
+	stubFeatureModel
+}
+
+func (m *stubFeatureStreamer) Stream(ctx context.Context, _ *llm.Request) (llm.Stream, error) {
+	return llm.NewSliceStream(ctx, nil), nil
+}
+
+func TestWrapModelPreservesPromptCacheFeatures(t *testing.T) {
+	cases := []struct {
+		name     string
+		features llm.Features
+	}{
+		{
+			name: "anthropic explicit with ttl",
+			features: llm.Features{
+				Streaming:      true,
+				PromptCaching:  llm.CacheModeExplicit,
+				PromptCacheTTL: true,
+				PromptCacheKey: false,
+			},
+		},
+		{
+			name: "openai automatic with key",
+			features: llm.Features{
+				Streaming:      true,
+				PromptCaching:  llm.CacheModeAutomatic,
+				PromptCacheTTL: false,
+				PromptCacheKey: true,
+			},
+		},
+		{
+			name: "google automatic without ttl or key",
+			features: llm.Features{
+				Streaming:      true,
+				PromptCaching:  llm.CacheModeAutomatic,
+				PromptCacheTTL: false,
+				PromptCacheKey: false,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			info := llm.Info{
+				Provider: "test",
+				Model:    "test-model",
+				Features: tc.features,
+			}
+			wrappedModel := wrapModel(&stubFeatureModel{info: info}, 128000)
+			if got := wrappedModel.Info().Features; got != tc.features {
+				t.Fatalf("model Info().Features = %+v, want %+v", got, tc.features)
+			}
+			wrappedStreamer := wrapModel(&stubFeatureStreamer{stubFeatureModel{info: info}}, 128000)
+			if _, ok := wrappedStreamer.(llm.Streamer); !ok {
+				t.Fatalf("wrapModel dropped llm.Streamer")
+			}
+			if got := wrappedStreamer.Info().Features; got != tc.features {
+				t.Fatalf("streamer Info().Features = %+v, want %+v", got, tc.features)
+			}
+		})
+	}
+}

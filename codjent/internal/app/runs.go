@@ -751,10 +751,11 @@ func (s *Service) execute(r *run) {
 
 	transcript := &transcriptSink{}
 	execution, err := a.StreamMessagesWith(r.ctx, input, agent.RunOptions{
-		Session:   &session.Session{ID: r.thread.ID},
-		Budget:    agent.Budget{MaxSteps: s.maxSteps},
-		Sink:      transcript,
-		Reasoning: s.reasoningConfigForModel(r.thread.Provider, r.thread.Model, model, effectiveReasoning),
+		Session:     &session.Session{ID: r.thread.ID},
+		Budget:      agent.Budget{MaxSteps: s.maxSteps},
+		Sink:        transcript,
+		Reasoning:   s.reasoningConfigForModel(r.thread.Provider, r.thread.Model, model, effectiveReasoning),
+		PromptCache: promptCacheForModel(model, r.thread.ID),
 	})
 	if err != nil {
 		s.failRun(r, fmt.Errorf("start run: %w", err))
@@ -1052,6 +1053,23 @@ func (s *Service) reasoningConfigForModel(providerID, modelID string, model llm.
 	}
 	include := true
 	return &llm.ReasoningConfig{IncludeThoughts: &include}
+}
+
+// promptCacheForModel enables prompt caching based on the model's advertised
+// capabilities and binds sessionID as the routing key when supported.
+func promptCacheForModel(model llm.Model, sessionID string) *llm.PromptCacheConfig {
+	if model == nil {
+		return nil
+	}
+	features := model.Info().Features
+	if features.PromptCaching != llm.CacheModeAutomatic && features.PromptCaching != llm.CacheModeExplicit {
+		return nil
+	}
+	cfg := &llm.PromptCacheConfig{Enabled: true}
+	if features.PromptCacheKey && sessionID != "" {
+		cfg.Key = sessionID
+	}
+	return cfg
 }
 
 func (s *Service) modelSupportsReasoning(providerID, modelID, wireProvider string) bool {
