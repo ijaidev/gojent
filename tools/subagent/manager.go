@@ -2488,6 +2488,7 @@ func addUsage(total, call llm.Usage) llm.Usage {
 		TotalTokens:      total.TotalTokens + call.TotalTokens,
 		ReasoningTokens:  total.ReasoningTokens + call.ReasoningTokens,
 		CachedTokens:     total.CachedTokens + call.CachedTokens,
+		CacheWriteTokens: total.CacheWriteTokens + call.CacheWriteTokens,
 	}
 }
 
