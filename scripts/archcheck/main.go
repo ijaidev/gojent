@@ -288,6 +288,16 @@ func run(root string) ([]violation, error) {
 				recordImportAlias(spec, "sessiontest", sessionTestAliases, &sessionTestDot)
 			}
 
+			if from == "telemetry" && !isTest && isForbiddenTelemetryImport(importPath) {
+				violations = append(violations, violation{
+					file:       rel,
+					line:       impLine,
+					from:       from,
+					importPath: importPath,
+					reason:     "telemetry non-test code must stay instrumentation-only and not import OpenTelemetry SDK or exporters",
+				})
+			}
+
 			if isThirdParty(importPath) {
 				if stdlibOnly(from) {
 					violations = append(violations, violation{
@@ -433,6 +443,8 @@ func areaFor(rel string) string {
 		return "tools"
 	case strings.HasPrefix(rel, "mcp/"):
 		return "mcp"
+	case strings.HasPrefix(rel, "telemetry/"):
+		return "telemetry"
 	case strings.HasPrefix(rel, "codjent/internal/app/"):
 		return "codjent/app"
 	case strings.HasPrefix(rel, "codjent/internal/acp/"):
@@ -482,6 +494,8 @@ func importArea(importPath string) (string, bool) {
 		return "tools", true
 	case rest == "mcp" || strings.HasPrefix(rest, "mcp/"):
 		return "mcp", true
+	case rest == "telemetry" || strings.HasPrefix(rest, "telemetry/"):
+		return "telemetry", true
 	case rest == "codjent/internal/app" || strings.HasPrefix(rest, "codjent/internal/app/"):
 		return "codjent/app", true
 	case rest == "codjent/internal/acp" || strings.HasPrefix(rest, "codjent/internal/acp/"):
@@ -523,6 +537,8 @@ func allowed(from, to string) bool {
 		return to == "core"
 	case "mcp":
 		return to == "core"
+	case "telemetry":
+		return to == "core"
 	case "providers/internal":
 		return to == "core" || to == "providers/internal"
 	case "codjent/app":
@@ -559,6 +575,13 @@ func isThirdParty(importPath string) bool {
 		return false
 	}
 	return strings.Contains(firstSegment(importPath), ".")
+}
+
+func isForbiddenTelemetryImport(importPath string) bool {
+	return importPath == "go.opentelemetry.io/otel/sdk" ||
+		strings.HasPrefix(importPath, "go.opentelemetry.io/otel/sdk/") ||
+		importPath == "go.opentelemetry.io/otel/exporters" ||
+		strings.HasPrefix(importPath, "go.opentelemetry.io/otel/exporters/")
 }
 
 // rootGoModRequires reports whether the root go.mod declares a require block.

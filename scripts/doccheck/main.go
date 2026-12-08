@@ -87,6 +87,7 @@ var knownImports = map[string]string{
 	"sqlite":      "github.com/ijaidev/gojent/stores/sqlite",
 	"postgres":    "github.com/ijaidev/gojent/stores/postgres",
 	"mcp":         "github.com/ijaidev/gojent/mcp",
+	"telemetry":   "github.com/ijaidev/gojent/telemetry",
 }
 
 type summary struct {
