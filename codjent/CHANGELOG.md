@@ -11,6 +11,7 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 ### Added
 
+- Automatic capability-gated prompt caching (`promptCacheForModel`) across parent runs and child subagents (binding the thread or child session ID as `PromptCacheConfig.Key` when `Features.PromptCacheKey` is supported, and omitting unsupported options), deterministic sorted MCP server instruction and tool ordering for cross-step prefix stability, and `cachedWriteTokens` reporting in ACP terminal `usage` payloads without inflating `usage_update` context counts.
 - Default-effort `IncludeThoughts` enablement for reasoning-capable OpenAI Responses and Google Gemini models across parent runs and subagent runs, while leaving non-reasoning models and Anthropic default-effort runs without unsolicited reasoning parameters and automatically stripping unsupported thought/level combinations in `catalog`'s reasoning compatibility wrapper.
 - Slow-subscriber reconnect in ACP `streamRun` (`lastEventID` deduplication and backlog replay when the per-subscriber live channel overflows and closes).
 - Preset catalog `context_window` resolution in `catalog` (`llm.Info.Limits.ContextWindow`) so ACP `usage_update` reports estimated model context sizes from resolved catalog presets for both parent runs and child subagents (falling back to the step's token count as `size` when unknown or ambiguous).
