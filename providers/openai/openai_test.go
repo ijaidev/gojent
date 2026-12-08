@@ -25,6 +25,7 @@ func TestNewAndModelID(t *testing.T) {
 }
 
 func TestInfoFeatures(t *testing.T) {
+	t.Setenv("OPENAI_BASE_URL", "")
 	model, err := New(context.Background(), Config{Model: "gpt-test"})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -45,5 +46,11 @@ func TestInfoFeatures(t *testing.T) {
 	}
 	if features.PromptCaching != llm.CacheModeAutomatic {
 		t.Fatalf("prompt caching = %q", features.PromptCaching)
+	}
+	if features.PromptCacheTTL {
+		t.Fatalf("prompt cache ttl = true, want false")
+	}
+	if !features.PromptCacheKey {
+		t.Fatalf("prompt cache key = false, want true")
 	}
 }
