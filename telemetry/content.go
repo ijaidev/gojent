@@ -1,7 +1,9 @@
 package telemetry
 
 import (
+	"bytes"
 	"encoding/json"
+	"math"
 	"strings"
 	"unicode/utf8"
 
@@ -10,7 +12,11 @@ import (
 	"github.com/ijaidev/gojent/core/tool"
 )
 
-const truncationEllipsis = "..."
+const (
+	truncationEllipsis  = "..."
+	capturePadBytes     = len(truncationEllipsis) + utf8.UTFMax
+	partStructuralBytes = 24
+)
 
 type genAIMessage struct {
 	Role  string      `json:"role,omitempty"`
@@ -24,6 +30,18 @@ type genAIPart struct {
 	Name      string `json:"name,omitempty"`
 	Arguments string `json:"arguments,omitempty"`
 	Response  string `json:"response,omitempty"`
+}
+
+// paddedBudget adds small truncation/UTF-8 slack to budget without overflowing
+// when callers pass math.MaxInt or near-MaxInt values.
+func paddedBudget(budget int) int {
+	if budget <= 0 {
+		return 0
+	}
+	if budget > math.MaxInt-capturePadBytes {
+		return math.MaxInt
+	}
+	return budget + capturePadBytes
 }
 
 // truncateUTF8 truncates s to at most maxBytes without splitting a multi-byte
@@ -68,18 +86,17 @@ func truncateUTF8(s string, maxBytes int) string {
 	return b.String()
 }
 
-// boundedText returns at most budget+1 bytes of s (preserving valid UTF-8
-// boundaries when slicing) so intermediate buffers never grow proportional to
-// oversized payloads.
+// boundedSlice returns at most paddedBudget(budget) bytes of s on a valid UTF-8
+// boundary so intermediate allocations never grow proportional to oversized
+// payloads.
 func boundedSlice(s string, budget int) string {
-	if budget <= 0 || s == "" {
+	capBytes := paddedBudget(budget)
+	if capBytes <= 0 || s == "" {
 		return ""
 	}
-	capBytes := budget + len(truncationEllipsis) + utf8.UTFMax
 	if len(s) <= capBytes {
 		return s
 	}
-	// Back up to a valid UTF-8 rune start so slicing doesn't corrupt a rune.
 	end := capBytes
 	for end > 0 && !utf8.RuneStart(s[end]) {
 		end--
@@ -87,15 +104,61 @@ func boundedSlice(s string, budget int) string {
 	return s[:end]
 }
 
-// extractMessagesJSON serializes messages as an OTel GenAI JSON message array
-// bounded to at most maxBytes. FilePart payloads and ProviderData are omitted.
+// extractSystemInstructionsJSON encodes system instructions as a GenAI-schema
+// JSON array of text parts ([{"type":"text","content":"..."}]) guaranteed to be
+// valid JSON of at most maxBytes, or "" if the minimum representation does not fit.
+func extractSystemInstructionsJSON(maxBytes int, instructions string) string {
+	if maxBytes <= 0 || instructions == "" {
+		return ""
+	}
+	s := boundedSlice(instructions, maxBytes)
+	raw, err := json.Marshal([]genAIPart{{Type: "text", Content: s}})
+	if err != nil {
+		return ""
+	}
+	if len(raw) <= maxBytes {
+		return string(raw)
+	}
+
+	// Binary-search the largest truncated string whose JSON encoding fits.
+	lo, hi := 1, min(len(s), maxBytes)
+	best := ""
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		candidate := truncateUTF8(s, mid)
+		if candidate == "" {
+			lo = mid + 1
+			continue
+		}
+		encoded, encErr := json.Marshal([]genAIPart{{Type: "text", Content: candidate}})
+		if encErr != nil {
+			break
+		}
+		if len(encoded) <= maxBytes {
+			best = string(encoded)
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return best
+}
+
+// extractMessagesJSON serializes messages as a valid OTel GenAI JSON message
+// array bounded to at most maxBytes. FilePart payloads and ProviderData are
+// omitted. Returns "" if no valid representation fits within maxBytes.
 func extractMessagesJSON(maxBytes int, msgs ...llm.Message) string {
 	if maxBytes <= 0 || len(msgs) == 0 {
 		return ""
 	}
-	remaining := maxBytes + len(truncationEllipsis) + utf8.UTFMax
+	remaining := paddedBudget(maxBytes)
 	out := make([]genAIMessage, 0, min(len(msgs), 8))
 	for _, msg := range msgs {
+		if remaining <= 0 {
+			break
+		}
+		role := boundedSlice(string(msg.Role), remaining)
+		remaining -= len(role) + partStructuralBytes
 		if remaining <= 0 {
 			break
 		}
@@ -104,23 +167,111 @@ func extractMessagesJSON(maxBytes int, msgs ...llm.Message) string {
 			continue
 		}
 		out = append(out, genAIMessage{
-			Role:  string(msg.Role),
+			Role:  role,
 			Parts: parts,
 		})
 	}
 	if len(out) == 0 {
 		return ""
 	}
-	raw, err := json.Marshal(out)
-	if err != nil {
+	return marshalBoundedMessagesJSON(maxBytes, out)
+}
+
+func marshalBoundedMessagesJSON(maxBytes int, msgs []genAIMessage) string {
+	if maxBytes <= 0 || len(msgs) == 0 {
 		return ""
 	}
-	return truncateUTF8(string(raw), maxBytes)
+	if raw, err := json.Marshal(msgs); err == nil && len(raw) <= maxBytes {
+		return string(raw)
+	}
+
+	var fitted []genAIMessage
+	best := ""
+	for _, msg := range msgs {
+		curMsg := genAIMessage{Role: msg.Role}
+		full := false
+		for _, part := range msg.Parts {
+			trialMsg := genAIMessage{
+				Role:  curMsg.Role,
+				Parts: append(append([]genAIPart(nil), curMsg.Parts...), part),
+			}
+			trial := append(append([]genAIMessage(nil), fitted...), trialMsg)
+			if raw, err := json.Marshal(trial); err == nil && len(raw) <= maxBytes {
+				curMsg = trialMsg
+				best = string(raw)
+				continue
+			}
+
+			// Shrink this part's primary text payload to fit inside maxBytes.
+			if shrunk, encoded, ok := shrinkPartToFit(fitted, curMsg, part, maxBytes); ok {
+				curMsg.Parts = append(curMsg.Parts, shrunk)
+				best = encoded
+			}
+			full = true
+			break
+		}
+		if len(curMsg.Parts) > 0 {
+			fitted = append(fitted, curMsg)
+		}
+		if full {
+			break
+		}
+	}
+	return best
+}
+
+func shrinkPartToFit(prefix []genAIMessage, curMsg genAIMessage, part genAIPart, maxBytes int) (fittedPart genAIPart, encodedJSON string, ok bool) {
+	var orig string
+	var setField func(p *genAIPart, v string)
+	switch {
+	case part.Content != "":
+		orig = part.Content
+		setField = func(p *genAIPart, v string) { p.Content = v }
+	case part.Arguments != "":
+		orig = part.Arguments
+		setField = func(p *genAIPart, v string) { p.Arguments = v }
+	case part.Response != "":
+		orig = part.Response
+		setField = func(p *genAIPart, v string) { p.Response = v }
+	default:
+		return genAIPart{}, "", false
+	}
+
+	lo, hi := 1, min(len(orig), maxBytes)
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		candidate := truncateUTF8(orig, mid)
+		if candidate == "" {
+			lo = mid + 1
+			continue
+		}
+		p := part
+		setField(&p, candidate)
+		trialMsg := genAIMessage{
+			Role:  curMsg.Role,
+			Parts: append(append([]genAIPart(nil), curMsg.Parts...), p),
+		}
+		trial := append(append([]genAIMessage(nil), prefix...), trialMsg)
+		raw, err := json.Marshal(trial)
+		if err != nil {
+			break
+		}
+		if len(raw) <= maxBytes {
+			fittedPart = p
+			encodedJSON = string(raw)
+			ok = true
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return fittedPart, encodedJSON, ok
 }
 
 // extractGenAIParts extracts only textual/structured representations from
-// message parts within the remaining byte budget. FilePart binary payloads,
-// URLs, file IDs, and ProviderData are never emitted.
+// message parts within the remaining byte budget. Tool metadata (CallID, Name)
+// and per-part structural overhead are charged against remaining. FilePart
+// binary payloads, URLs, file IDs, and ProviderData are never emitted.
 func extractGenAIParts(parts []llm.Part, remaining *int) []genAIPart {
 	if len(parts) == 0 || *remaining <= 0 {
 		return nil
@@ -134,48 +285,75 @@ func extractGenAIParts(parts []llm.Part, remaining *int) []genAIPart {
 		*remaining -= len(s)
 		return s
 	}
+	chargeOverhead := func() bool {
+		if *remaining <= 0 {
+			return false
+		}
+		*remaining -= partStructuralBytes
+		return *remaining > 0
+	}
 	for _, part := range parts {
 		if *remaining <= 0 {
 			break
 		}
 		switch p := part.(type) {
 		case *llm.TextPart:
+			if p.Text == "" || !chargeOverhead() {
+				continue
+			}
 			if text := consume(p.Text); text != "" {
 				out = append(out, genAIPart{Type: "text", Content: text})
 			}
 		case *llm.RefusalPart:
+			if p.Text == "" || !chargeOverhead() {
+				continue
+			}
 			if text := consume(p.Text); text != "" {
 				out = append(out, genAIPart{Type: "text", Content: text})
 			}
 		case *llm.ReasoningPart:
-			if text := consume(p.Text); text != "" {
-				out = append(out, genAIPart{Type: "reasoning", Content: text})
+			if p.Text != "" && chargeOverhead() {
+				if text := consume(p.Text); text != "" {
+					out = append(out, genAIPart{Type: "reasoning", Content: text})
+				}
 			}
 			for _, summary := range p.Summary {
 				if *remaining <= 0 {
 					break
 				}
-				if text := consume(summary); text != "" {
-					out = append(out, genAIPart{Type: "reasoning", Content: text})
+				if summary != "" && chargeOverhead() {
+					if text := consume(summary); text != "" {
+						out = append(out, genAIPart{Type: "reasoning", Content: text})
+					}
 				}
 			}
 		case *llm.ToolCallPart:
-			args := consume(strings.TrimSpace(string(p.Input)))
-			if p.Name != "" || args != "" {
+			if !chargeOverhead() {
+				break
+			}
+			callID := consume(p.CallID)
+			name := consume(p.Name)
+			args := consume(boundedTrimmedBytes(p.Input, *remaining))
+			if name != "" || args != "" {
 				out = append(out, genAIPart{
 					Type:      "tool_call",
-					ID:        p.CallID,
-					Name:      p.Name,
+					ID:        callID,
+					Name:      name,
 					Arguments: args,
 				})
 			}
 		case *llm.ToolResultPart:
+			if !chargeOverhead() {
+				break
+			}
+			callID := consume(p.CallID)
+			name := consume(p.Name)
 			if text := extractBoundedResultParts(p.Content, *remaining); text != "" {
 				*remaining -= len(text)
 				out = append(out, genAIPart{
 					Type:     "tool_call_response",
-					ID:       p.CallID,
-					Name:     p.Name,
+					ID:       callID,
+					Name:     name,
 					Response: text,
 				})
 			}
@@ -187,10 +365,10 @@ func extractGenAIParts(parts []llm.Part, remaining *int) []genAIPart {
 }
 
 func extractBoundedResultParts(parts []llm.Part, maxBytes int) string {
-	if len(parts) == 0 || maxBytes <= 0 {
+	capBytes := paddedBudget(maxBytes)
+	if len(parts) == 0 || capBytes <= 0 {
 		return ""
 	}
-	capBytes := maxBytes + len(truncationEllipsis) + utf8.UTFMax
 	var b strings.Builder
 	for _, part := range parts {
 		if b.Len() >= capBytes {
@@ -236,7 +414,7 @@ func extractRunOutputJSON(maxBytes int, resp *agent.Response) string {
 		}
 	}
 	var parts []genAIPart
-	remaining := maxBytes + len(truncationEllipsis) + utf8.UTFMax
+	remaining := paddedBudget(maxBytes)
 	if resp.Thinking != "" && remaining > 0 {
 		s := boundedSlice(resp.Thinking, remaining)
 		remaining -= len(s)
@@ -249,38 +427,49 @@ func extractRunOutputJSON(maxBytes int, resp *agent.Response) string {
 	if len(parts) == 0 {
 		return ""
 	}
-	raw, err := json.Marshal([]genAIMessage{{
+	return marshalBoundedMessagesJSON(maxBytes, []genAIMessage{{
 		Role:  string(llm.RoleAssistant),
 		Parts: parts,
 	}})
-	if err != nil {
-		return ""
-	}
-	return truncateUTF8(string(raw), maxBytes)
 }
 
+// extractToolResultText extracts bounded textual content from explicit
+// res.Content parts without re-marshaling res.Data in the end hook.
 func extractToolResultText(maxBytes int, res *tool.Result) string {
-	if res == nil || maxBytes <= 0 {
+	if res == nil || maxBytes <= 0 || len(res.Content) == 0 {
 		return ""
 	}
 	if text := extractBoundedResultParts(res.Content, maxBytes); text != "" {
 		return truncateUTF8(text, maxBytes)
 	}
-	if len(res.Content) == 0 && res.Data != nil {
-		parts, err := res.Parts()
-		if err == nil {
-			if text := extractBoundedResultParts(parts, maxBytes); text != "" {
-				return truncateUTF8(text, maxBytes)
-			}
-		}
-	}
 	return ""
+}
+
+// boundedTrimmedBytes skips leading ASCII whitespace on raw before taking a
+// bounded UTF-8-safe prefix, avoiding full-buffer conversion on large or
+// whitespace-padded JSON arguments.
+func boundedTrimmedBytes(raw []byte, budget int) string {
+	capBytes := paddedBudget(budget)
+	if capBytes <= 0 || len(raw) == 0 {
+		return ""
+	}
+	trimmed := bytes.TrimLeft(raw, " \t\r\n")
+	if len(trimmed) == 0 {
+		return ""
+	}
+	if len(trimmed) > capBytes {
+		end := capBytes
+		for end > 0 && !utf8.RuneStart(trimmed[end]) {
+			end--
+		}
+		trimmed = trimmed[:end]
+	}
+	return strings.TrimRight(string(trimmed), " \t\r\n")
 }
 
 func extractToolCallArgs(maxBytes int, raw json.RawMessage) string {
 	if len(raw) == 0 || maxBytes <= 0 {
 		return ""
 	}
-	trimmed := strings.TrimSpace(boundedSlice(string(raw), maxBytes))
-	return truncateUTF8(trimmed, maxBytes)
+	return truncateUTF8(boundedTrimmedBytes(raw, maxBytes), maxBytes)
 }

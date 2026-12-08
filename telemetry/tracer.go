@@ -116,8 +116,8 @@ func (t *Tracer) StartRun(ctx context.Context, info agent.RunTraceStart) (traceC
 		attrs = append(attrs, attribute.String("gojent.run.id", info.RunID))
 	}
 	if t.captureContent {
-		if info.Instructions != "" {
-			attrs = append(attrs, semconv.GenAISystemInstructionsKey.String(truncateUTF8(info.Instructions, t.maxContentBytes)))
+		if instJSON := extractSystemInstructionsJSON(t.maxContentBytes, info.Instructions); instJSON != "" {
+			attrs = append(attrs, semconv.GenAISystemInstructionsKey.String(instJSON))
 		}
 		if inputJSON := extractMessagesJSON(t.maxContentBytes, info.Input...); inputJSON != "" {
 			attrs = append(attrs, semconv.GenAIInputMessagesKey.String(inputJSON))
@@ -425,7 +425,7 @@ func recordToolError(span trace.Span, outcome agent.ToolTraceOutcome, err error,
 		return ""
 	}
 	errType := errorType(err)
-	if outcome == agent.ToolOutcomeNotFound && (errType == "" || errType == "*errors.errorString") {
+	if outcome == agent.ToolOutcomeNotFound && (errType == "" || errType == string(genaiconv.ErrorTypeOther)) {
 		errType = "tool_not_found"
 	}
 	return applySpanError(span, err, errType, captureContent, maxContentBytes, attrs)
@@ -469,8 +469,11 @@ func errorType(err error) string {
 	if err == nil {
 		return ""
 	}
-	if llmErr, ok := llm.AsError(err); ok && llmErr.Kind != "" {
-		return string(llmErr.Kind)
+	if llmErr, ok := llm.AsError(err); ok {
+		if normalized := normalizeLLMErrorKind(llmErr.Kind); normalized != "" {
+			return normalized
+		}
+		return string(genaiconv.ErrorTypeOther)
 	}
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
@@ -487,9 +490,26 @@ func errorType(err error) string {
 		return "max_steps"
 	case errors.Is(err, agent.ErrMaxDepthExceeded):
 		return "max_depth_exceeded"
+	case errors.Is(err, llm.ErrUnsupported):
+		return "unsupported"
+	default:
+		return string(genaiconv.ErrorTypeOther)
 	}
-	if s := semconv.ErrorType(err).Value.AsString(); s != "" {
-		return s
+}
+
+func normalizeLLMErrorKind(kind llm.Kind) string {
+	switch kind {
+	case llm.KindAuth,
+		llm.KindRateLimit,
+		llm.KindOverloaded,
+		llm.KindInvalid,
+		llm.KindContextOverflow,
+		llm.KindSafety,
+		llm.KindTimeout,
+		llm.KindCanceled,
+		llm.KindProvider:
+		return string(kind)
+	default:
+		return ""
 	}
-	return string(genaiconv.ErrorTypeOther)
 }

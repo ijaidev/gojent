@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -970,17 +971,19 @@ func TestTracer_S9_ContentCaptureFailClosedAndTruncation(t *testing.T) {
 		}
 	})
 
-	t.Run("opt-in capture truncates UTF-8 safely and omits binary blobs", func(t *testing.T) {
-		const maxBytes = 24
+	t.Run("opt-in capture truncates JSON and plain strings within byte limit and omits binary blobs", func(t *testing.T) {
+		const maxBytes = 70
 		spans := runWithContent(t,
 			telemetry.WithCaptureContent(true),
 			telemetry.WithMaxContentBytes(maxBytes),
 		)
 
-		contentKeys := []attribute.Key{
+		jsonKeys := []attribute.Key{
 			semconv.GenAISystemInstructionsKey,
 			semconv.GenAIInputMessagesKey,
 			semconv.GenAIOutputMessagesKey,
+		}
+		plainKeys := []attribute.Key{
 			semconv.GenAIToolCallArgumentsKey,
 			semconv.GenAIToolCallResultKey,
 		}
@@ -995,7 +998,7 @@ func TestTracer_S9_ContentCaptureFailClosedAndTruncation(t *testing.T) {
 				}
 			}
 			attrs := attrMap(sp.Attributes())
-			for _, k := range contentKeys {
+			for _, k := range jsonKeys {
 				v, ok := attrs[k]
 				if !ok {
 					continue
@@ -1008,8 +1011,23 @@ func TestTracer_S9_ContentCaptureFailClosedAndTruncation(t *testing.T) {
 				if !utf8.ValidString(s) {
 					t.Errorf("span %q attr %q is invalid UTF-8: %q", sp.Name(), k, s)
 				}
-				if !strings.HasSuffix(s, "...") {
-					t.Errorf("span %q attr %q exceeded limit %d but lacked truncation ellipsis: %q", sp.Name(), k, maxBytes, s)
+				var parsed []any
+				if err := json.Unmarshal([]byte(s), &parsed); err != nil {
+					t.Errorf("span %q attr %q is not valid JSON after truncation: %v (%q)", sp.Name(), k, err, s)
+				}
+			}
+			for _, k := range plainKeys {
+				v, ok := attrs[k]
+				if !ok {
+					continue
+				}
+				seenAny = true
+				s := v.AsString()
+				if len(s) > maxBytes {
+					t.Errorf("span %q attr %q length = %d > %d (%q)", sp.Name(), k, len(s), maxBytes, s)
+				}
+				if !utf8.ValidString(s) {
+					t.Errorf("span %q attr %q is invalid UTF-8: %q", sp.Name(), k, s)
 				}
 			}
 		}
@@ -1020,13 +1038,14 @@ func TestTracer_S9_ContentCaptureFailClosedAndTruncation(t *testing.T) {
 		// Verify all 5 content attribute keys were populated across run, model (chat), and tool spans.
 		runSpan, _ := findSpanByName(spans, "invoke_agent content-agent")
 		runAttrs := attrMap(runSpan.Attributes())
-		for _, k := range []attribute.Key{
-			semconv.GenAISystemInstructionsKey,
-			semconv.GenAIInputMessagesKey,
-			semconv.GenAIOutputMessagesKey,
-		} {
-			if _, ok := runAttrs[k]; !ok {
+		for _, k := range jsonKeys {
+			v, ok := runAttrs[k]
+			if !ok {
 				t.Errorf("invoke_agent span missing %q", k)
+				continue
+			}
+			if !strings.Contains(v.AsString(), "...") {
+				t.Errorf("invoke_agent span attr %q should be truncated with ellipsis under %d-byte cap: %q", k, maxBytes, v.AsString())
 			}
 		}
 
@@ -1049,19 +1068,71 @@ func TestTracer_S9_ContentCaptureFailClosedAndTruncation(t *testing.T) {
 			t.Fatalf("execute_tool spans = %d, want 1", len(toolSpans))
 		}
 		toolAttrs := attrMap(toolSpans[0].Attributes())
-		if _, ok := toolAttrs[semconv.GenAIToolCallArgumentsKey]; !ok {
-			t.Error("execute_tool span missing gen_ai.tool.call.arguments")
+		if v, ok := toolAttrs[semconv.GenAIToolCallArgumentsKey]; !ok || v.AsString() == "" || len(v.AsString()) > maxBytes {
+			t.Errorf("execute_tool arguments = (ok=%v, %q), want non-empty <= %d bytes", ok, v.AsString(), maxBytes)
 		}
-		if _, ok := toolAttrs[semconv.GenAIToolCallResultKey]; !ok {
-			t.Error("execute_tool span missing gen_ai.tool.call.result")
+		if v, ok := toolAttrs[semconv.GenAIToolCallResultKey]; !ok || v.AsString() == "" || len(v.AsString()) > maxBytes {
+			t.Errorf("execute_tool result = (ok=%v, %q), want non-empty <= %d bytes", ok, v.AsString(), maxBytes)
 		}
 	})
 
-	t.Run("untruncated opt-in messages serialize as valid GenAI JSON preserving parts and tool calls", func(t *testing.T) {
+	t.Run("tiny budget omits JSON attributes that cannot fit and truncates plain tool payloads", func(t *testing.T) {
+		const tiny = 24
+		spans := runWithContent(t,
+			telemetry.WithCaptureContent(true),
+			telemetry.WithMaxContentBytes(tiny),
+		)
+		for _, sp := range spans {
+			attrs := attrMap(sp.Attributes())
+			for _, k := range []attribute.Key{
+				semconv.GenAISystemInstructionsKey,
+				semconv.GenAIInputMessagesKey,
+				semconv.GenAIOutputMessagesKey,
+			} {
+				if v, ok := attrs[k]; ok {
+					s := v.AsString()
+					if len(s) > tiny || !json.Valid([]byte(s)) {
+						t.Errorf("span %q attr %q invalid under tiny cap %d: %q", sp.Name(), k, tiny, s)
+					}
+				}
+			}
+		}
+		toolSpans := findSpansByOp(spans, "execute_tool")
+		if len(toolSpans) != 1 {
+			t.Fatalf("execute_tool spans = %d, want 1", len(toolSpans))
+		}
+		toolAttrs := attrMap(toolSpans[0].Attributes())
+		for _, k := range []attribute.Key{semconv.GenAIToolCallArgumentsKey, semconv.GenAIToolCallResultKey} {
+			v, ok := toolAttrs[k]
+			if !ok {
+				t.Errorf("execute_tool missing %q", k)
+				continue
+			}
+			s := v.AsString()
+			if len(s) > tiny || !utf8.ValidString(s) || !strings.HasSuffix(s, "...") {
+				t.Errorf("execute_tool %q = %q (len=%d), want valid UTF-8 <=%d ending with ...", k, s, len(s), tiny)
+			}
+		}
+	})
+
+	t.Run("untruncated opt-in messages and instructions serialize as valid GenAI JSON", func(t *testing.T) {
 		spans := runWithContent(t,
 			telemetry.WithCaptureContent(true),
 			telemetry.WithMaxContentBytes(4096),
 		)
+		runSpan, _ := findSpanByName(spans, "invoke_agent content-agent")
+		instVal, ok := attrMap(runSpan.Attributes())[semconv.GenAISystemInstructionsKey]
+		if !ok {
+			t.Fatal("invoke_agent missing gen_ai.system_instructions")
+		}
+		var parsedInst []map[string]any
+		if err := json.Unmarshal([]byte(instVal.AsString()), &parsedInst); err != nil {
+			t.Fatalf("gen_ai.system_instructions is not valid JSON: %v (%q)", err, instVal.AsString())
+		}
+		if len(parsedInst) != 1 || parsedInst[0]["type"] != "text" {
+			t.Fatalf("unexpected gen_ai.system_instructions payload: %+v", parsedInst)
+		}
+
 		chatSpans := findSpansByOp(spans, "chat")
 		if len(chatSpans) < 2 {
 			t.Fatalf("chat spans = %d, want >= 2", len(chatSpans))
@@ -1178,7 +1249,9 @@ func TestTracer_NilAndDirectCallsSafe(t *testing.T) {
 		Err:          context.DeadlineExceeded,
 	})
 
-	// Verify empty name fallbacks and tiny maxContentBytes UTF-8 safety.
+	// Verify empty name fallbacks and tiny maxContentBytes UTF-8 safety:
+	// JSON instructions that cannot fit in 2 bytes are cleanly omitted, while
+	// plain tool arguments truncate to valid UTF-8 <= 2 bytes.
 	h := newTestHarness(t, telemetry.WithCaptureContent(true), telemetry.WithMaxContentBytes(2))
 	_, endRun := h.tracer.StartRun(context.Background(), agent.RunTraceStart{
 		Instructions: "héllo",
@@ -1186,7 +1259,9 @@ func TestTracer_NilAndDirectCallsSafe(t *testing.T) {
 	endRun(agent.RunTraceEnd{})
 	_, endM := h.tracer.StartModel(context.Background(), agent.ModelTraceStart{})
 	endM(agent.ModelTraceEnd{})
-	_, endT := h.tracer.StartTool(context.Background(), agent.ToolTraceStart{})
+	_, endT := h.tracer.StartTool(context.Background(), agent.ToolTraceStart{
+		Call: tool.Call{Arguments: json.RawMessage("héllo")},
+	})
 	endT(agent.ToolTraceEnd{})
 
 	spans := h.recorder.Ended()
@@ -1197,13 +1272,126 @@ func TestTracer_NilAndDirectCallsSafe(t *testing.T) {
 		t.Errorf("fallback span names = [%q, %q, %q]", spans[0].Name(), spans[1].Name(), spans[2].Name())
 	}
 	runAttrs := attrMap(spans[0].Attributes())
-	instVal, ok := runAttrs[semconv.GenAISystemInstructionsKey]
-	if !ok || instVal.AsString() == "" {
-		t.Fatalf("expected non-empty gen_ai.system_instructions attribute, got ok=%v val=%q", ok, instVal.AsString())
+	if v, ok := runAttrs[semconv.GenAISystemInstructionsKey]; ok {
+		t.Errorf("expected gen_ai.system_instructions omitted when minimum JSON cannot fit in 2 bytes, got %q", v.AsString())
 	}
-	if v := instVal.AsString(); len(v) > 2 || !utf8.ValidString(v) {
-		t.Errorf("tiny maxContentBytes instructions = %q (len=%d)", v, len(v))
+	toolAttrs := attrMap(spans[2].Attributes())
+	argVal, ok := toolAttrs[semconv.GenAIToolCallArgumentsKey]
+	if !ok || argVal.AsString() == "" {
+		t.Fatalf("expected non-empty gen_ai.tool.call.arguments, got ok=%v val=%q", ok, argVal.AsString())
 	}
+	if v := argVal.AsString(); len(v) > 2 || !utf8.ValidString(v) {
+		t.Errorf("tiny maxContentBytes tool args = %q (len=%d)", v, len(v))
+	}
+}
+
+type panickingMarshaler struct{}
+
+func (panickingMarshaler) MarshalJSON() ([]byte, error) {
+	panic("MarshalJSON must not be called by telemetry end hook")
+}
+
+type customErrorTypeErr struct {
+	label string
+}
+
+func (e customErrorTypeErr) Error() string     { return "custom failure" }
+func (e customErrorTypeErr) ErrorType() string { return e.label }
+
+func TestTracer_EdgeHardening(t *testing.T) {
+	t.Run("math.MaxInt content budget does not overflow or panic", func(t *testing.T) {
+		h := newTestHarness(t, telemetry.WithCaptureContent(true), telemetry.WithMaxContentBytes(math.MaxInt))
+		_, endRun := h.tracer.StartRun(context.Background(), agent.RunTraceStart{
+			Agent:        "maxint",
+			Instructions: "hello",
+			Input:        []llm.Message{llm.UserMessage("world")},
+		})
+		endRun(agent.RunTraceEnd{Response: &agent.Response{Text: "ok"}})
+		_, endTool := h.tracer.StartTool(context.Background(), agent.ToolTraceStart{
+			Call: tool.Call{ID: "c1", Name: "t1", Arguments: json.RawMessage(`{"k":"v"}`)},
+		})
+		endTool(agent.ToolTraceEnd{Outcome: agent.ToolOutcomeCompleted})
+
+		spans := h.recorder.Ended()
+		if len(spans) != 2 {
+			t.Fatalf("spans = %d, want 2", len(spans))
+		}
+		runAttrs := attrMap(spans[0].Attributes())
+		if _, ok := runAttrs[semconv.GenAIInputMessagesKey]; !ok {
+			t.Error("math.MaxInt budget dropped gen_ai.input.messages")
+		}
+		toolAttrs := attrMap(spans[1].Attributes())
+		assertAttrString(t, toolAttrs, semconv.GenAIToolCallArgumentsKey, `{"k":"v"}`)
+	})
+
+	t.Run("leading whitespace padded JSON tool args still emit under small cap", func(t *testing.T) {
+		h := newTestHarness(t, telemetry.WithCaptureContent(true), telemetry.WithMaxContentBytes(24))
+		padded := json.RawMessage(strings.Repeat(" ", 40) + `{"a":1}`)
+		_, endTool := h.tracer.StartTool(context.Background(), agent.ToolTraceStart{
+			Call: tool.Call{ID: "c1", Name: "t1", Arguments: padded},
+		})
+		endTool(agent.ToolTraceEnd{Outcome: agent.ToolOutcomeCompleted})
+
+		spans := h.recorder.Ended()
+		assertAttrString(t, attrMap(spans[0].Attributes()), semconv.GenAIToolCallArgumentsKey, `{"a":1}`)
+	})
+
+	t.Run("huge tool CallID is bounded and does not break JSON budget", func(t *testing.T) {
+		const maxBytes = 64
+		h := newTestHarness(t, telemetry.WithCaptureContent(true), telemetry.WithMaxContentBytes(maxBytes))
+		hugeCall := llm.Message{
+			Role: llm.RoleAssistant,
+			Content: []llm.Part{
+				llm.NewToolCallPart(llm.ToolCall{
+					CallID: strings.Repeat("x", 10000),
+					Name:   "lookup",
+					Input:  json.RawMessage(`{}`),
+				}),
+			},
+		}
+		_, endM := h.tracer.StartModel(context.Background(), agent.ModelTraceStart{
+			Model:   "m",
+			Request: &llm.Request{Messages: []llm.Message{hugeCall}},
+		})
+		endM(agent.ModelTraceEnd{})
+
+		spans := h.recorder.Ended()
+		if v, ok := attrMap(spans[0].Attributes())[semconv.GenAIInputMessagesKey]; ok {
+			if len(v.AsString()) > maxBytes || !json.Valid([]byte(v.AsString())) {
+				t.Errorf("oversized CallID broke budget or JSON validity: len=%d %q", len(v.AsString()), v.AsString())
+			}
+		}
+	})
+
+	t.Run("tool end hook does not re-marshal Result.Data when Content is empty", func(t *testing.T) {
+		h := newTestHarness(t, telemetry.WithCaptureContent(true))
+		_, endTool := h.tracer.StartTool(context.Background(), agent.ToolTraceStart{
+			Call: tool.Call{ID: "c1", Name: "custom_data"},
+		})
+		endTool(agent.ToolTraceEnd{
+			Outcome: agent.ToolOutcomeCompleted,
+			Result:  &tool.Result{Data: panickingMarshaler{}},
+		})
+		if len(h.recorder.Ended()) != 1 {
+			t.Fatalf("expected tool span to end without panicking")
+		}
+	})
+
+	t.Run("unrecognized custom llm.Kind and custom ErrorType normalize to _OTHER", func(t *testing.T) {
+		h := newTestHarness(t)
+		_, endM1 := h.tracer.StartModel(context.Background(), agent.ModelTraceStart{Model: "m"})
+		endM1(agent.ModelTraceEnd{Err: &llm.Error{Kind: llm.Kind("vendor_code_99999"), Err: errors.New("boom")}})
+
+		_, endM2 := h.tracer.StartModel(context.Background(), agent.ModelTraceStart{Model: "m"})
+		endM2(agent.ModelTraceEnd{Err: customErrorTypeErr{label: "high_cardinality_tenant_42"}})
+
+		spans := h.recorder.Ended()
+		if len(spans) != 2 {
+			t.Fatalf("spans = %d, want 2", len(spans))
+		}
+		assertAttrString(t, attrMap(spans[0].Attributes()), semconv.ErrorTypeKey, "_OTHER")
+		assertAttrString(t, attrMap(spans[1].Attributes()), semconv.ErrorTypeKey, "_OTHER")
+	})
 }
 
 func TestTracer_ToolErrorTerminatedIdempotencyAndZeroTokenNoise(t *testing.T) {
