@@ -12,6 +12,13 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 Changes land here until a release. When cutting a version, move the entries
 under a new `## [x.y.z] - YYYY-MM-DD` heading.
 
+### Added
+
+- Add `Config.PromptCache` provider default and request-level `PromptCache`
+  validation in `convertConfig`, preserving Gemini's automatic implicit caching
+  and failing closed with `llm.ErrUnsupported` when unsupported cache `TTL` or
+  `Key` options are requested.
+
 ### Fixed
 
 - Distinguish incremental text and reasoning chunks from cumulative snapshots in
