@@ -1,6 +1,6 @@
 ---
 title: Observability
-description: Observe every run lifecycle event with agent.Sink and agent.SinkFunc without altering execution, and wrap seams for metrics and tracing.
+description: Observe run lifecycle events with agent.Sink, trace execution with context-propagating agent.Tracer hooks, and wrap seams for custom metrics.
 section: core
 order: 7
 pkg: core/agent
@@ -77,6 +77,58 @@ Sinks must not block indefinitely in `Emit`; forward to a buffered channel or as
 
 In `StepEnd.Usage` (one model call) and `Response.Usage` (accumulated across steps), `CachedTokens` (cache reads) and `CacheWriteTokens` (cache writes) are reported as subsets of `PromptTokens` without being double-counted into `PromptTokens` or `TotalTokens`.
 
+## Trace execution with agent.Tracer
+
+`agent.Tracer` (and the function-field adapter `agent.TracerHooks`) provides a standard-library-only, context-propagating instrumentation seam around each run, model attempt (including retries and streaming), and local tool call (covering completed, error, denied, terminated, unknown, and budget-exceeded outcomes). Attach a tracer as an agent default via `agent.Config.Tracer` or per run via `agent.WithTracer`:
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/ijaidev/gojent/core/agent"
+	"github.com/ijaidev/gojent/providers/mockllm"
+)
+
+type traceKey struct{}
+
+func main() {
+	tracer := agent.TracerHooks{
+		OnStartRun: func(ctx context.Context, info agent.RunTraceStart) (context.Context, func(agent.RunTraceEnd)) {
+			ctx = context.WithValue(ctx, traceKey{}, info.RunID)
+			return ctx, func(end agent.RunTraceEnd) {
+				fmt.Printf("run=%s err=%v\n", info.RunID, end.Err)
+			}
+		},
+		OnStartModel: func(ctx context.Context, info agent.ModelTraceStart) (context.Context, func(agent.ModelTraceEnd)) {
+			return ctx, func(end agent.ModelTraceEnd) {
+				fmt.Printf("model=%s attempt=%d streaming=%v\n", info.Model, info.Attempt, info.Streaming)
+			}
+		},
+	}
+
+	assistant, err := agent.New(agent.Config{
+		Name:   "assistant",
+		Model:  mockllm.New("Traced response."),
+		Tracer: tracer,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	response, err := assistant.Generate(context.Background(), "Hello")
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(response.Text)
+}
+```
+
+Returned contexts propagate into downstream `llm.Model`, `tool.Tool`, `session.Store`, and nested subagent calls. Like `Sink`, tracer callbacks are panic-isolated and returning a `nil` context retains the prior valid context without disrupting execution. Nested subagents inherit the parent's `Tracer` unless overridden with `agent.WithTracer` or disabled with `agent.WithDisableTracerInheritance(true)`.
+
 ## Wrapping seams for metrics
 
-Policies decide and sinks observe. For latency histograms, token accounting, OpenTelemetry spans, or persistence error counters, wrap `llm.Model`, `tool.Tool`, or `session.Store` directly—see [Extending Gojent](/docs/guides/extending) for a concrete wrapper pattern and [pkg.go.dev](https://pkg.go.dev/github.com/ijaidev/gojent/core/agent#Event) for all event structs.
+Policies decide, sinks observe events, and tracers propagate execution scopes via `context.Context`. For persistence latency histograms or custom provider metrics, you can also wrap `llm.Model`, `tool.Tool`, or `session.Store` directly—see [Extending Gojent](/docs/guides/extending) for a concrete wrapper pattern and [pkg.go.dev](https://pkg.go.dev/github.com/ijaidev/gojent/core/agent#Event) for all event and trace types.
