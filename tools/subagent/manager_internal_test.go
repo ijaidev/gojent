@@ -851,3 +851,71 @@ func TestWaitAny_CleanupFailureFollowedBySendReturnsCapturedCleanupSnapshot(t *t
 		t.Fatalf("pre-rescan Snapshot[0] = %+v, want captured cleanup snapshot wt-run-1", direct.Snapshots[0])
 	}
 }
+
+func TestManagedSubagentAccumulatesCacheWriteTokens(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var calls atomic.Int32
+	m, err := NewManager(ManagerConfig{
+		Profiles: []Profile{{
+			Name: "worker",
+			Model: &internalFuncModel{
+				fn: func(_ context.Context, _ *llm.Request) (*llm.Response, error) {
+					n := calls.Add(1)
+					if n == 1 {
+						return &llm.Response{
+							Message:      llm.AssistantMessage("turn-1"),
+							FinishReason: llm.FinishReasonStop,
+							Usage: llm.Usage{
+								PromptTokens:     100,
+								CompletionTokens: 10,
+								TotalTokens:      110,
+								CachedTokens:     20,
+								CacheWriteTokens: 50,
+							},
+						}, nil
+					}
+					return &llm.Response{
+						Message:      llm.AssistantMessage("turn-2"),
+						FinishReason: llm.FinishReasonStop,
+						Usage: llm.Usage{
+							PromptTokens:     120,
+							CompletionTokens: 15,
+							TotalTokens:      135,
+							CachedTokens:     80,
+							CacheWriteTokens: 25,
+						},
+					}, nil
+				},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = m.Close(ctx) }()
+
+	snap1, err := m.Spawn(ctx, SpawnInput{Profile: "worker", Prompt: "first"})
+	if err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+	if snap1.Usage.CacheWriteTokens != 50 || snap1.Usage.CachedTokens != 20 {
+		t.Fatalf("turn 1 usage = %+v, want cached=20 write=50", snap1.Usage)
+	}
+
+	snap2, err := m.Send(ctx, SendInput{SubagentID: snap1.SubagentID, Prompt: "second"})
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	want := llm.Usage{
+		PromptTokens:     220,
+		CompletionTokens: 25,
+		TotalTokens:      245,
+		CachedTokens:     100,
+		CacheWriteTokens: 75,
+	}
+	if snap2.Usage != want {
+		t.Fatalf("cumulative usage = %+v, want %+v", snap2.Usage, want)
+	}
+}

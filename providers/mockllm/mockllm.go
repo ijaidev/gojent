@@ -52,6 +52,8 @@ func DefaultFeatures() llm.Features {
 		Video:             true,
 		Documents:         true,
 		PromptCaching:     llm.CacheModeAutomatic,
+		PromptCacheTTL:    true,
+		PromptCacheKey:    true,
 	}
 }
 

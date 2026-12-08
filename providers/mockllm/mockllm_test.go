@@ -57,7 +57,8 @@ func TestModel_DefaultResponseAndInfo(t *testing.T) {
 	if info.Provider != "mock" || info.Model != "mock-llm" {
 		t.Errorf("info = %+v", info)
 	}
-	if !info.Features.Streaming || !info.Features.Tools || !info.Features.ParallelToolCalls {
+	if !info.Features.Streaming || !info.Features.Tools || !info.Features.ParallelToolCalls ||
+		info.Features.PromptCaching != llm.CacheModeAutomatic || !info.Features.PromptCacheTTL || !info.Features.PromptCacheKey {
 		t.Errorf("features = %+v", info.Features)
 	}
 	if info.Limits.ContextWindow == 0 || info.Limits.MaxOutput == 0 {
@@ -66,7 +67,7 @@ func TestModel_DefaultResponseAndInfo(t *testing.T) {
 }
 
 func TestModel_CustomOptions(t *testing.T) {
-	usage := llm.Usage{PromptTokens: 1, CompletionTokens: 2, TotalTokens: 3}
+	usage := llm.Usage{PromptTokens: 1, CompletionTokens: 2, TotalTokens: 3, CachedTokens: 1, CacheWriteTokens: 1}
 	model := mockllm.New("hello").
 		ApplyOptions(mockllm.WithModelID("custom"), mockllm.WithUsage(usage))
 	if model.ModelID() != "custom" {
@@ -148,7 +149,7 @@ func TestModel_CustomHandlerError(t *testing.T) {
 }
 
 func TestModel_StreamMatchesGenerate(t *testing.T) {
-	usage := llm.Usage{PromptTokens: 1, CompletionTokens: 2, TotalTokens: 3}
+	usage := llm.Usage{PromptTokens: 1, CompletionTokens: 2, TotalTokens: 3, CachedTokens: 1, CacheWriteTokens: 1}
 	model := mockllm.New("hello world").ApplyOptions(mockllm.WithUsage(usage))
 	stream, err := model.Stream(context.Background(), &llm.Request{Messages: []llm.Message{llm.UserMessage("hi")}})
 	if err != nil {
@@ -194,19 +195,30 @@ func TestModel_StreamToolCalls(t *testing.T) {
 
 func TestModel_CallsAreDeepCopies(t *testing.T) {
 	model := mockllm.New("hello")
-	req := &llm.Request{Messages: []llm.Message{llm.UserMessage("hi")}}
+	req := &llm.Request{
+		Messages:    []llm.Message{llm.UserMessage("hi")},
+		PromptCache: &llm.PromptCacheConfig{Enabled: true, TTL: llm.CacheTTL5m, Key: "k1"},
+	}
 	if _, err := model.Generate(context.Background(), req); err != nil {
 		t.Fatalf("Generate: %v", err)
 	}
 
 	req.Messages[0].Content[0].(*llm.TextPart).Text = "mutated after call"
+	req.PromptCache.Key = "mutated"
 	calls := model.Calls()
 	if calls[0].Messages[0].Text() != "hi" {
 		t.Errorf("recorded request was mutated: %q", calls[0].Messages[0].Text())
 	}
+	if calls[0].PromptCache == nil || calls[0].PromptCache.Key != "k1" {
+		t.Errorf("recorded PromptCache was mutated: %+v", calls[0].PromptCache)
+	}
 	calls[0].Messages[0].Content[0].(*llm.TextPart).Text = "mutated copy"
+	calls[0].PromptCache.Key = "mutated copy"
 	if model.Calls()[0].Messages[0].Text() != "hi" {
 		t.Error("Calls returned an aliased request")
+	}
+	if model.Calls()[0].PromptCache.Key != "k1" {
+		t.Error("Calls returned an aliased PromptCache")
 	}
 }
 

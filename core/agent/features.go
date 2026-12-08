@@ -29,6 +29,22 @@ func checkRequestFeatures(modelID string, features llm.Features, request *llm.Re
 		!features.Reasoning {
 		add("reasoning")
 	}
+	if request.PromptCache != nil {
+		if err := request.PromptCache.Validate(); err != nil {
+			return err
+		}
+		if request.PromptCache.Active() {
+			if features.PromptCaching != llm.CacheModeAutomatic && features.PromptCaching != llm.CacheModeExplicit {
+				add("prompt caching")
+			}
+			if request.PromptCache.TTL != "" && !features.PromptCacheTTL {
+				add("prompt cache ttl")
+			}
+			if request.PromptCache.Key != "" && !features.PromptCacheKey {
+				add("prompt cache key")
+			}
+		}
+	}
 	if request.ResponseFormat != nil && !features.StrictJSONSchema {
 		switch request.ResponseFormat.Type {
 		case llm.ResponseFormatJSONSchema:
