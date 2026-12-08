@@ -16,12 +16,16 @@ const (
 
 // Usage contains token consumption statistics. Usage is the terminal snapshot
 // a provider reports; it is never summed across streaming chunks.
+//
+// CachedTokens and CacheWriteTokens are subsets of PromptTokens; providers must
+// never double-count them into PromptTokens or TotalTokens.
 type Usage struct {
 	PromptTokens     int `json:"prompt_tokens"`
 	CompletionTokens int `json:"completion_tokens"`
 	TotalTokens      int `json:"total_tokens"`
 	ReasoningTokens  int `json:"reasoning_tokens,omitempty"`
 	CachedTokens     int `json:"cached_tokens,omitempty"`
+	CacheWriteTokens int `json:"cache_write_tokens,omitempty"`
 }
 
 // Response is one complete model response.

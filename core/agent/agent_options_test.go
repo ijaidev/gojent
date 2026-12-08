@@ -42,6 +42,7 @@ func TestAgent_ApplyAgentOptions(t *testing.T) {
 		Retry:          agent.RetryPolicy{MaxAttempts: 3, InitialDelay: time.Second, MaxDelay: time.Minute},
 		ToolTimeout:    30 * time.Second,
 		Reasoning:      &llm.ReasoningConfig{Level: llm.ReasoningLevelHigh},
+		PromptCache:    &llm.PromptCacheConfig{Enabled: true, TTL: llm.CacheTTL5m, Key: "agent-key"},
 		ResponseFormat: &llm.ResponseFormat{Type: llm.ResponseFormatJSON},
 		Temperature:    &temperature,
 		MaxTokens:      &maxTokens,
@@ -74,6 +75,9 @@ func TestAgent_ApplyAgentOptions(t *testing.T) {
 	if got.Reasoning == nil || got.Reasoning.Level != llm.ReasoningLevelHigh {
 		t.Errorf("Reasoning = %+v, want high", got.Reasoning)
 	}
+	if got.PromptCache == nil || !got.PromptCache.Enabled || got.PromptCache.TTL != llm.CacheTTL5m || got.PromptCache.Key != "agent-key" {
+		t.Errorf("PromptCache = %+v, want enabled 5m agent-key", got.PromptCache)
+	}
 	if got.ResponseFormat == nil || got.ResponseFormat.Type != llm.ResponseFormatJSON {
 		t.Errorf("ResponseFormat = %+v, want JSON", got.ResponseFormat)
 	}
@@ -95,6 +99,8 @@ func TestAgent_ApplyAgentOptions(t *testing.T) {
 	*got.MaxTokens = 5
 	*got.TopP = 0.1
 	got.Reasoning.Level = llm.ReasoningLevelLow
+	got.PromptCache.Enabled = false
+	got.PromptCache.Key = "mutated"
 	got.ResponseFormat.Type = llm.ResponseFormatText
 
 	again := a.ApplyAgentOptions(agent.RunOptions{})
@@ -109,6 +115,9 @@ func TestAgent_ApplyAgentOptions(t *testing.T) {
 	}
 	if again.Reasoning == nil || again.Reasoning.Level != llm.ReasoningLevelHigh {
 		t.Errorf("Reasoning after mutation = %+v, want high", again.Reasoning)
+	}
+	if again.PromptCache == nil || !again.PromptCache.Enabled || again.PromptCache.TTL != llm.CacheTTL5m || again.PromptCache.Key != "agent-key" {
+		t.Errorf("PromptCache after mutation = %+v, want enabled 5m agent-key", again.PromptCache)
 	}
 	if again.ResponseFormat == nil || again.ResponseFormat.Type != llm.ResponseFormatJSON {
 		t.Errorf("ResponseFormat after mutation = %+v, want JSON", again.ResponseFormat)
@@ -136,6 +145,7 @@ func TestAgent_ApplyAgentOptionsRunOverrides(t *testing.T) {
 		Retry:          agent.RetryPolicy{MaxAttempts: 3, InitialDelay: time.Second, MaxDelay: time.Minute},
 		ToolTimeout:    30 * time.Second,
 		Reasoning:      &llm.ReasoningConfig{Level: llm.ReasoningLevelHigh},
+		PromptCache:    &llm.PromptCacheConfig{Enabled: true, TTL: llm.CacheTTL5m, Key: "agent-key"},
 		ResponseFormat: &llm.ResponseFormat{Type: llm.ResponseFormatJSON},
 		Temperature:    &agentTemperature,
 		MaxTokens:      &agentMaxTokens,
@@ -152,6 +162,7 @@ func TestAgent_ApplyAgentOptionsRunOverrides(t *testing.T) {
 		Retry:          agent.RetryPolicy{MaxAttempts: 1},
 		ToolTimeout:    -1,
 		Reasoning:      &llm.ReasoningConfig{Level: llm.ReasoningLevelLow},
+		PromptCache:    &llm.PromptCacheConfig{Enabled: false},
 		ResponseFormat: &llm.ResponseFormat{Type: llm.ResponseFormatText},
 		Temperature:    &runTemperature,
 		MaxTokens:      &runMaxTokens,
@@ -182,6 +193,9 @@ func TestAgent_ApplyAgentOptionsRunOverrides(t *testing.T) {
 	}
 	if got.Reasoning == nil || got.Reasoning.Level != llm.ReasoningLevelLow {
 		t.Errorf("Reasoning = %+v, want low", got.Reasoning)
+	}
+	if got.PromptCache == nil || got.PromptCache.Enabled {
+		t.Errorf("PromptCache = %+v, want explicitly disabled", got.PromptCache)
 	}
 	if got.ResponseFormat == nil || got.ResponseFormat.Type != llm.ResponseFormatText {
 		t.Errorf("ResponseFormat = %+v, want text", got.ResponseFormat)
@@ -214,18 +228,25 @@ func TestAgent_ApplyAgentOptionsNilAgent(t *testing.T) {
 func TestAgent_OptionsAreSnapshotted(t *testing.T) {
 	temperature := 0.1
 	thinking := &llm.ReasoningConfig{Level: llm.ReasoningLevelLow}
+	cache := &llm.PromptCacheConfig{Enabled: true, TTL: llm.CacheTTL5m, Key: "snap"}
 	format := &llm.ResponseFormat{Type: llm.ResponseFormatJSON}
-	model := &scriptModel{steps: []step{finalText("ok")}}
+	model := &cacheFeatureModel{
+		scriptModel: &scriptModel{steps: []step{finalText("ok")}},
+		features:    fullPromptCacheFeatures(),
+	}
 	a := mustAgent(t, agent.Config{
 		Name:           "assistant",
 		Model:          model,
 		Reasoning:      thinking,
+		PromptCache:    cache,
 		ResponseFormat: format,
 		Temperature:    &temperature,
 	})
 
 	temperature = 0.9
 	thinking.Level = llm.ReasoningLevelHigh
+	cache.Enabled = false
+	cache.Key = "mutated"
 	format.Type = llm.ResponseFormatText
 
 	if _, err := a.Generate(context.Background(), "hi"); err != nil {
@@ -237,6 +258,9 @@ func TestAgent_OptionsAreSnapshotted(t *testing.T) {
 	}
 	if request.Reasoning == nil || request.Reasoning.Level != llm.ReasoningLevelLow {
 		t.Errorf("Reasoning = %+v, want low", request.Reasoning)
+	}
+	if request.PromptCache == nil || !request.PromptCache.Enabled || request.PromptCache.TTL != llm.CacheTTL5m || request.PromptCache.Key != "snap" {
+		t.Errorf("PromptCache = %+v, want enabled 5m snap", request.PromptCache)
 	}
 	if request.ResponseFormat == nil || request.ResponseFormat.Type != llm.ResponseFormatJSON {
 		t.Errorf("ResponseFormat = %+v, want JSON", request.ResponseFormat)

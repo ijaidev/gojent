@@ -65,6 +65,7 @@ func TestRequest_CloneIsDeep(t *testing.T) {
 			Provider:   llm.ProviderData{"openai": json.RawMessage(`{"x":1}`)},
 		},
 		Reasoning:       &llm.ReasoningConfig{BudgetTokens: &budget},
+		PromptCache:     &llm.PromptCacheConfig{Enabled: true, TTL: llm.CacheTTL5m, Key: "k1"},
 		Stop:            []string{"stop"},
 		ProviderOptions: llm.ProviderData{"google": json.RawMessage(`{"y":2}`)},
 	}
@@ -77,6 +78,9 @@ func TestRequest_CloneIsDeep(t *testing.T) {
 	*clone.State.Store = false
 	clone.State.Provider["openai"] = json.RawMessage(`{"x":2}`)
 	*clone.Reasoning.BudgetTokens = 2048
+	clone.PromptCache.Enabled = false
+	clone.PromptCache.TTL = llm.CacheTTL1h
+	clone.PromptCache.Key = "k2"
 	clone.Stop[0] = "changed"
 	clone.ProviderOptions["google"] = json.RawMessage(`{"y":3}`)
 
@@ -98,6 +102,9 @@ func TestRequest_CloneIsDeep(t *testing.T) {
 	}
 	if *request.Reasoning.BudgetTokens != 1024 {
 		t.Errorf("budget = %d", *request.Reasoning.BudgetTokens)
+	}
+	if request.PromptCache == nil || !request.PromptCache.Enabled || request.PromptCache.TTL != llm.CacheTTL5m || request.PromptCache.Key != "k1" {
+		t.Errorf("prompt cache = %+v", request.PromptCache)
 	}
 	if request.Stop[0] != "stop" {
 		t.Errorf("stop = %v", request.Stop)
@@ -167,5 +174,50 @@ func TestRequest_ToolChoiceJSON(t *testing.T) {
 	}
 	if _, present := emptyRaw["state"]; present {
 		t.Errorf("zero State should be omitted, got %s", empty)
+	}
+	if _, present := emptyRaw["prompt_cache"]; present {
+		t.Errorf("nil PromptCache should be omitted, got %s", empty)
+	}
+}
+
+func TestRequest_ValidatePromptCache(t *testing.T) {
+	valid := &llm.Request{
+		Messages:    []llm.Message{llm.UserMessage("hi")},
+		PromptCache: &llm.PromptCacheConfig{Enabled: true, TTL: llm.CacheTTL5m, Key: "k"},
+	}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("valid.Validate() = %v, want nil", err)
+	}
+
+	disabledWithTTL := &llm.Request{
+		Messages:    []llm.Message{llm.UserMessage("hi")},
+		PromptCache: &llm.PromptCacheConfig{Enabled: false, TTL: llm.CacheTTL5m},
+	}
+	if err := disabledWithTTL.Validate(); !errors.Is(err, llm.ErrUnsupported) {
+		t.Fatalf("disabledWithTTL.Validate() = %v, want ErrUnsupported", err)
+	}
+
+	invalidTTL := &llm.Request{
+		Messages:    []llm.Message{llm.UserMessage("hi")},
+		PromptCache: &llm.PromptCacheConfig{Enabled: true, TTL: llm.CacheTTL("24h")},
+	}
+	if err := invalidTTL.Validate(); !errors.Is(err, llm.ErrUnsupported) {
+		t.Fatalf("invalidTTL.Validate() = %v, want ErrUnsupported", err)
+	}
+
+	encoded, err := json.Marshal(valid)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(encoded, &raw); err != nil {
+		t.Fatal(err)
+	}
+	pc, ok := raw["prompt_cache"].(map[string]any)
+	if !ok {
+		t.Fatalf("prompt_cache = %v", raw["prompt_cache"])
+	}
+	if pc["enabled"] != true || pc["ttl"] != "5m" || pc["key"] != "k" {
+		t.Errorf("prompt_cache = %v", pc)
 	}
 }

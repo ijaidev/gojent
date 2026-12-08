@@ -45,17 +45,18 @@ func (s State) Validate() error {
 
 // Request contains the provider-neutral input for one model call.
 type Request struct {
-	Messages        []Message        `json:"messages,omitempty"`
-	Tools           []ToolDefinition `json:"tools,omitempty"`
-	ToolChoice      ToolChoice       `json:"tool_choice,omitzero"`
-	State           State            `json:"state,omitzero"`
-	Reasoning       *ReasoningConfig `json:"reasoning,omitempty"`
-	ResponseFormat  *ResponseFormat  `json:"response_format,omitempty"`
-	Temperature     *float64         `json:"temperature,omitempty"`
-	MaxTokens       *int             `json:"max_tokens,omitempty"`
-	TopP            *float64         `json:"top_p,omitempty"`
-	Stop            []string         `json:"stop,omitempty"`
-	ProviderOptions ProviderData     `json:"provider_options,omitempty"`
+	Messages        []Message          `json:"messages,omitempty"`
+	Tools           []ToolDefinition   `json:"tools,omitempty"`
+	ToolChoice      ToolChoice         `json:"tool_choice,omitzero"`
+	State           State              `json:"state,omitzero"`
+	Reasoning       *ReasoningConfig   `json:"reasoning,omitempty"`
+	PromptCache     *PromptCacheConfig `json:"prompt_cache,omitempty"`
+	ResponseFormat  *ResponseFormat    `json:"response_format,omitempty"`
+	Temperature     *float64           `json:"temperature,omitempty"`
+	MaxTokens       *int               `json:"max_tokens,omitempty"`
+	TopP            *float64           `json:"top_p,omitempty"`
+	Stop            []string           `json:"stop,omitempty"`
+	ProviderOptions ProviderData       `json:"provider_options,omitempty"`
 }
 
 // Validate checks state and cross-message tool pairing.
@@ -64,6 +65,9 @@ func (r *Request) Validate() error {
 		return fmt.Errorf("%w: nil request", ErrInvalidMessage)
 	}
 	if err := r.State.Validate(); err != nil {
+		return err
+	}
+	if err := r.PromptCache.Validate(); err != nil {
 		return err
 	}
 	return ValidateTranscript(r.Messages)
@@ -79,6 +83,7 @@ func (r *Request) Clone() *Request {
 	clone.Tools = cloneToolDefinitions(r.Tools)
 	clone.State = r.State.clone()
 	clone.Reasoning = r.Reasoning.Clone()
+	clone.PromptCache = r.PromptCache.Clone()
 	clone.ResponseFormat = r.ResponseFormat.Clone()
 	clone.Temperature = clonePtr(r.Temperature)
 	clone.MaxTokens = clonePtr(r.MaxTokens)
