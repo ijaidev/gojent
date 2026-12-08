@@ -86,6 +86,13 @@ func (m *Model) requestParams(req *llm.Request) (responses.ResponseNewParams, er
 	if len(req.Stop) > 0 {
 		return responses.ResponseNewParams{}, fmt.Errorf("%w: openai responses does not support stop sequences", llm.ErrUnsupported)
 	}
+	cacheKey, err := resolvePromptCacheKey(m.resolvePromptCache(req), m.promptCacheKeySupported)
+	if err != nil {
+		return responses.ResponseNewParams{}, err
+	}
+	if cacheKey != "" {
+		params.PromptCacheKey = param.NewOpt(cacheKey)
+	}
 
 	return params, nil
 }

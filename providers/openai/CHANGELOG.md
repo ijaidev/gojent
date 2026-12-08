@@ -14,6 +14,13 @@ under a new `## [x.y.z] - YYYY-MM-DD` heading.
 
 ### Added
 
+- Support `llm.PromptCacheConfig` (`PromptCache` on `Config` and
+  `ChatCompletionConfig`, plus per-request `Request.PromptCache` overrides) and
+  `EnablePromptCacheKey` endpoint auto-detection (`true` for default/official
+  `https://api.openai.com` endpoints, `false` for custom base URLs unless opted
+  in), wiring `prompt_cache_key` in both Responses and Chat Completions while
+  failing closed with `llm.ErrUnsupported` on explicit TTLs or unsupported
+  cache keys.
 - Extract non-standard reasoning fields (`reasoning_content` > `reasoning` >
   `reasoning_details`) in Chat Completions streaming and non-streaming responses
   and allow reasoning-only truncated turns.
