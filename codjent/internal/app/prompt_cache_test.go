@@ -514,8 +514,12 @@ func TestPromptCache_S9_ParentAndSubagentAcrossProviders(t *testing.T) {
 				}
 			}
 		}
-		assertHasCacheControl("parent", parentReqs)
-		assertHasCacheControl("child", childReqs)
+		mu.Lock()
+		gotParentReqs := append([]map[string]any(nil), parentReqs...)
+		gotChildReqs := append([]map[string]any(nil), childReqs...)
+		mu.Unlock()
+		assertHasCacheControl("parent", gotParentReqs)
+		assertHasCacheControl("child", gotChildReqs)
 	})
 
 	t.Run("official OpenAI sets prompt_cache_key to parent and child session IDs", func(t *testing.T) {
@@ -585,15 +589,19 @@ func TestPromptCache_S9_ParentAndSubagentAcrossProviders(t *testing.T) {
 		if parentID == childID {
 			t.Fatalf("parentID and childID collided: %s", parentID)
 		}
-		if len(parentReqs) == 0 || len(childReqs) == 0 {
-			t.Fatalf("captured parent=%d child=%d requests", len(parentReqs), len(childReqs))
+		mu.Lock()
+		gotParentReqs := append([]map[string]any(nil), parentReqs...)
+		gotChildReqs := append([]map[string]any(nil), childReqs...)
+		mu.Unlock()
+		if len(gotParentReqs) == 0 || len(gotChildReqs) == 0 {
+			t.Fatalf("captured parent=%d child=%d requests", len(gotParentReqs), len(gotChildReqs))
 		}
-		for i, req := range parentReqs {
+		for i, req := range gotParentReqs {
 			if got, _ := req["prompt_cache_key"].(string); got != parentID {
 				t.Fatalf("parent req[%d] prompt_cache_key = %q, want %q", i, got, parentID)
 			}
 		}
-		for i, req := range childReqs {
+		for i, req := range gotChildReqs {
 			if got, _ := req["prompt_cache_key"].(string); got != childID {
 				t.Fatalf("child req[%d] prompt_cache_key = %q, want %q", i, got, childID)
 			}
@@ -695,11 +703,20 @@ func TestPromptCache_S9_ParentAndSubagentAcrossProviders(t *testing.T) {
 		if completed.Usage.CachedTokens == 0 {
 			t.Fatalf("expected Google CachedTokens > 0, got %+v", completed.Usage)
 		}
-		if count < 3 {
-			t.Fatalf("Google request count = %d, want >= 3 (parent spawn, child, parent final)", count)
+		mu.Lock()
+		gotCount := count
+		mu.Unlock()
+		if gotCount < 3 {
+			t.Fatalf("Google request count = %d, want >= 3 (parent spawn, child, parent final)", gotCount)
 		}
+		recMu.Lock()
+		gotRecorded := append([]struct {
+			sessionID string
+			cache     *llm.PromptCacheConfig
+		}(nil), recorded...)
+		recMu.Unlock()
 		var parentCalls, childCalls int
-		for i, rec := range recorded {
+		for i, rec := range gotRecorded {
 			if rec.cache == nil || !rec.cache.Enabled || rec.cache.TTL != "" || rec.cache.Key != "" {
 				t.Fatalf("Google model req[%d] (session=%q) PromptCache = %+v, want enabled without TTL or key", i, rec.sessionID, rec.cache)
 			}
@@ -741,10 +758,13 @@ func TestPromptCache_S9_ParentAndSubagentAcrossProviders(t *testing.T) {
 			t.Fatalf("custom OpenAI features = %+v, want automatic with PromptCacheKey=false", f)
 		}
 		_, _, _ = runParentAndChildTurn(t, "custom-openai", "local-model", model)
-		if len(reqs) < 3 {
-			t.Fatalf("custom endpoint request count = %d, want >= 3", len(reqs))
+		mu.Lock()
+		gotReqs := append([]map[string]any(nil), reqs...)
+		mu.Unlock()
+		if len(gotReqs) < 3 {
+			t.Fatalf("custom endpoint request count = %d, want >= 3", len(gotReqs))
 		}
-		for i, req := range reqs {
+		for i, req := range gotReqs {
 			if _, exists := req["prompt_cache_key"]; exists {
 				t.Fatalf("custom endpoint req[%d] unexpectedly included prompt_cache_key: %v", i, req["prompt_cache_key"])
 			}

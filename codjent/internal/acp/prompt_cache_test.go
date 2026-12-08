@@ -84,6 +84,32 @@ func TestPromptCache_S10_CrossStepPrefixStabilityWithUnsortedMCP(t *testing.T) {
 			t.Fatalf("%s: marshal tools: %v", name, err)
 		}
 
+		// Verify all expected MCP tools are present in deterministic sorted order:
+		// alpha_lookup < mid_check < zeta_ping.
+		toolPos := make(map[string]int, len(logged[0].Tools))
+		for idx, def := range logged[0].Tools {
+			toolPos[def.Name] = idx
+		}
+		alphaToolIdx, hasAlpha := toolPos["alpha_lookup"]
+		midToolIdx, hasMid := toolPos["mid_check"]
+		zetaToolIdx, hasZeta := toolPos["zeta_ping"]
+		if !hasAlpha || !hasMid || !hasZeta || alphaToolIdx >= midToolIdx || midToolIdx >= zetaToolIdx {
+			t.Fatalf("%s: missing or unsorted MCP tools (alpha_lookup=%d/%v mid_check=%d/%v zeta_ping=%d/%v)",
+				name, alphaToolIdx, hasAlpha, midToolIdx, hasMid, zetaToolIdx, hasZeta)
+		}
+		// Verify the zeta_ping MCP tool call actually succeeded in step 2.
+		sawZetaOK := false
+		for _, msg := range logged[2].Messages {
+			for _, part := range msg.Content {
+				if tr, ok := part.(*llm.ToolResultPart); ok && tr.CallID == "call_mcp" && strings.Contains(tr.Text(), "zeta-ok") {
+					sawZetaOK = true
+				}
+			}
+		}
+		if !sawZetaOK {
+			t.Fatalf("%s: expected call_mcp tool result containing zeta-ok in final step messages", name)
+		}
+
 		// Verify deterministic sorted MCP server instruction order: alpha < mid < zeta.
 		alphaIdx := strings.Index(firstSystem, `MCP server "alpha" instructions:`)
 		midIdx := strings.Index(firstSystem, `MCP server "mid" instructions:`)
