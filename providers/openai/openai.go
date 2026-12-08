@@ -70,7 +70,7 @@ type Config struct {
 	// EnablePromptCacheKey controls whether prompt_cache_key routing keys are
 	// supported for this endpoint. When nil, support is auto-detected from the
 	// resolved base URL (enabled for the default OpenAI endpoint and disabled
-	// for custom endpoints).
+	// for custom base URLs or pre-configured Clients whose endpoint is unknown).
 	EnablePromptCacheKey *bool
 }
 
@@ -123,7 +123,7 @@ func New(_ context.Context, cfg Config) (*Model, error) {
 		headerFunc:              cfg.HeaderFunc,
 		reasoning:               cfg.Reasoning.Clone(),
 		promptCache:             cfg.PromptCache.Clone(),
-		promptCacheKeySupported: supportsPromptCacheKey(baseURL, cfg.EnablePromptCacheKey),
+		promptCacheKeySupported: supportsPromptCacheKey(baseURL, cfg.Client != nil, cfg.EnablePromptCacheKey),
 	}, nil
 }
 
@@ -297,10 +297,15 @@ func (m *Model) resolvePromptCache(req *llm.Request) *llm.PromptCacheConfig {
 }
 
 // supportsPromptCacheKey reports whether prompt_cache_key is supported for the
-// resolved endpoint.
-func supportsPromptCacheKey(baseURL string, override *bool) bool {
+// resolved endpoint. When a pre-configured SDK client is supplied without an
+// explicit override, the endpoint is unknown so cache-key support defaults to
+// false (fail closed).
+func supportsPromptCacheKey(baseURL string, customClient bool, override *bool) bool {
 	if override != nil {
 		return *override
+	}
+	if customClient {
+		return false
 	}
 	trimmed := strings.TrimSpace(baseURL)
 	if trimmed == "" {

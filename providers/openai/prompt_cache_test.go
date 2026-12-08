@@ -23,10 +23,11 @@ func (fn roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 
 func TestSupportsPromptCacheKey(t *testing.T) {
 	tests := []struct {
-		name     string
-		baseURL  string
-		override *bool
-		want     bool
+		name         string
+		baseURL      string
+		customClient bool
+		override     *bool
+		want         bool
 	}{
 		{name: "empty default", baseURL: "", want: true},
 		{name: "whitespace default", baseURL: "   \t ", want: true},
@@ -38,6 +39,9 @@ func TestSupportsPromptCacheKey(t *testing.T) {
 		{name: "local ollama rejected", baseURL: "http://127.0.0.1:11434/v1", want: false},
 		{name: "openrouter rejected", baseURL: "https://openrouter.ai/api/v1", want: false},
 		{name: "invalid url rejected", baseURL: "://bad-url", want: false},
+		{name: "supplied client without override rejected", baseURL: "", customClient: true, want: false},
+		{name: "supplied client ignores official base url", baseURL: "https://api.openai.com/v1", customClient: true, want: false},
+		{name: "supplied client with explicit true enabled", baseURL: "", customClient: true, override: boolPtr(true), want: true},
 		{name: "explicit true overrides custom url", baseURL: "http://127.0.0.1:11434/v1", override: boolPtr(true), want: true},
 		{name: "explicit false overrides default", baseURL: "", override: boolPtr(false), want: false},
 		{name: "explicit false overrides official url", baseURL: "https://api.openai.com/v1", override: boolPtr(false), want: false},
@@ -45,8 +49,8 @@ func TestSupportsPromptCacheKey(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := supportsPromptCacheKey(tc.baseURL, tc.override); got != tc.want {
-				t.Fatalf("supportsPromptCacheKey(%q, %v) = %v, want %v", tc.baseURL, tc.override, got, tc.want)
+			if got := supportsPromptCacheKey(tc.baseURL, tc.customClient, tc.override); got != tc.want {
+				t.Fatalf("supportsPromptCacheKey(%q, %v, %v) = %v, want %v", tc.baseURL, tc.customClient, tc.override, got, tc.want)
 			}
 		})
 	}
@@ -316,17 +320,38 @@ func TestPromptCacheWireBehavior(t *testing.T) {
 				assertWireCacheKey(t, *ep.bodies, 2, "", false)
 			})
 
-			t.Run("S7 default and explicit official endpoints serialize prompt_cache_key", func(t *testing.T) {
+			t.Run("S7 injected client fails closed without override and serializes with opt-in", func(t *testing.T) {
+				// Without explicit EnablePromptCacheKey, a pre-configured SDK client must not
+				// infer support from ignored BaseURL/OPENAI_BASE_URL settings.
 				for _, baseURL := range []string{"", "https://api.openai.com/v1"} {
 					ep := newRecordedPromptCacheEndpoint(t, api, baseURL, false, nil, nil)
-					if !ep.model.Info().Features.PromptCacheKey {
-						t.Fatalf("baseURL=%q: PromptCacheKey = false, want true", baseURL)
+					if ep.model.Info().Features.PromptCacheKey {
+						t.Fatalf("supplied client baseURL=%q: PromptCacheKey = true, want false", baseURL)
 					}
-					if err := runBothPaths(t, ep.model, &llm.PromptCacheConfig{Enabled: true, Key: "session-42"}); err != nil {
-						t.Fatalf("baseURL=%q: %v", baseURL, err)
+					req := &llm.Request{
+						Messages:    []llm.Message{llm.UserMessage("hello")},
+						PromptCache: &llm.PromptCacheConfig{Enabled: true, Key: "blocked-client-key"},
 					}
-					assertWireCacheKey(t, *ep.bodies, 2, "session-42", true)
+					if _, err := ep.model.Generate(context.Background(), req); !errors.Is(err, llm.ErrUnsupported) {
+						t.Fatalf("supplied client Generate err = %v, want ErrUnsupported", err)
+					}
+					if _, err := ep.model.Stream(context.Background(), req); !errors.Is(err, llm.ErrUnsupported) {
+						t.Fatalf("supplied client Stream err = %v, want ErrUnsupported", err)
+					}
+					if len(*ep.bodies) != 0 {
+						t.Fatalf("expected 0 HTTP requests on supplied client failure, got %d", len(*ep.bodies))
+					}
 				}
+
+				// With explicit EnablePromptCacheKey: true, the injected client serializes prompt_cache_key.
+				ep := newRecordedPromptCacheEndpoint(t, api, "", false, nil, boolPtr(true))
+				if !ep.model.Info().Features.PromptCacheKey {
+					t.Fatal("opted-in supplied client: PromptCacheKey = false, want true")
+				}
+				if err := runBothPaths(t, ep.model, &llm.PromptCacheConfig{Enabled: true, Key: "session-42"}); err != nil {
+					t.Fatalf("opted-in supplied client: %v", err)
+				}
+				assertWireCacheKey(t, *ep.bodies, 2, "session-42", true)
 			})
 
 			t.Run("S7 custom base URLs guard prompt_cache_key", func(t *testing.T) {
@@ -447,7 +472,7 @@ func TestPromptCacheWireBehavior(t *testing.T) {
 				ep := newRecordedPromptCacheEndpoint(t, api, "", false, &llm.PromptCacheConfig{
 					Enabled: true,
 					Key:     "provider-key",
-				}, nil)
+				}, boolPtr(true))
 
 				// Nil request PromptCache uses provider default.
 				if err := runBothPaths(t, ep.model, nil); err != nil {

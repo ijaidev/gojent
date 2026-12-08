@@ -54,7 +54,7 @@ type ChatCompletionConfig struct {
 	// EnablePromptCacheKey controls whether prompt_cache_key routing keys are
 	// supported for this endpoint. When nil, support is auto-detected from the
 	// resolved base URL (enabled for the default OpenAI endpoint and disabled
-	// for custom endpoints).
+	// for custom base URLs or pre-configured Clients whose endpoint is unknown).
 	EnablePromptCacheKey *bool
 }
 
@@ -107,7 +107,7 @@ func NewChatCompletion(_ context.Context, cfg ChatCompletionConfig) (*ChatComple
 		headerFunc:              cfg.HeaderFunc,
 		reasoning:               cfg.Reasoning.Clone(),
 		promptCache:             cfg.PromptCache.Clone(),
-		promptCacheKeySupported: supportsPromptCacheKey(baseURL, cfg.EnablePromptCacheKey),
+		promptCacheKeySupported: supportsPromptCacheKey(baseURL, cfg.Client != nil, cfg.EnablePromptCacheKey),
 	}, nil
 }
 
