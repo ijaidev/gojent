@@ -9,6 +9,11 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 ## [Unreleased]
 
+Changes land here until a release. When cutting a version, move the entries
+under a new `## [x.y.z] - YYYY-MM-DD` heading.
+
+## [0.1.0] - 2026-12-08
+
 ### Added
 
 - Initial OpenTelemetry `agent.Tracer` implementation (`New`, `MustNew`, `Tracer`)
@@ -30,3 +35,6 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 - Requires Go 1.25.5.
 - Requires `github.com/ijaidev/gojent` v0.5.0.
 - Uses OpenTelemetry Go `v1.46.0`.
+
+[Unreleased]: https://github.com/ijaidev/gojent/compare/telemetry/v0.1.0...HEAD
+[0.1.0]: https://github.com/ijaidev/gojent/releases/tag/telemetry/v0.1.0
