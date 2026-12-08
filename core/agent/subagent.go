@@ -53,6 +53,8 @@ type AsToolConfig struct {
 	// DisableEventForwarding disables forwarding child events to the parent
 	// run's Sink.
 	DisableEventForwarding bool
+	// DisableTracerInheritance disables inheriting the parent run's Tracer.
+	DisableTracerInheritance bool
 }
 
 // TypedSubagentConfig configures a typed structured-output subagent tool.
@@ -86,6 +88,8 @@ type TypedSubagentConfig[In, Out any] struct {
 	// DisableEventForwarding disables forwarding child events to the parent
 	// run's Sink.
 	DisableEventForwarding bool
+	// DisableTracerInheritance disables inheriting the parent run's Tracer.
+	DisableTracerInheritance bool
 }
 
 // AsTool exposes the agent as a tool with default configuration so another
@@ -109,6 +113,7 @@ func (a *Agent) AsToolWith(cfg AsToolConfig) tool.Tool {
 				cfg.IsolateBudget,
 				cfg.DisablePolicyInheritance,
 				cfg.DisableEventForwarding,
+				cfg.DisableTracerInheritance,
 			)
 			r, resp, err := runSubagent(ctx, a, opts, input.Prompt)
 			if err != nil {
@@ -170,6 +175,7 @@ func AsTypedTool[In, Out any](a *Agent, cfg TypedSubagentConfig[In, Out]) (tool.
 				cfg.IsolateBudget,
 				cfg.DisablePolicyInheritance,
 				cfg.DisableEventForwarding,
+				cfg.DisableTracerInheritance,
 			)
 			opts.ResponseFormat = format.Clone()
 
@@ -229,7 +235,7 @@ func resolveSubagentMeta(a *Agent, name, description string) (resolvedName, reso
 	return name, description
 }
 
-func mergeSubagentOptions(opts RunOptions, maxDepth int, isolateBudget, disablePolicyInheritance, disableEventForwarding bool) RunOptions {
+func mergeSubagentOptions(opts RunOptions, maxDepth int, isolateBudget, disablePolicyInheritance, disableEventForwarding, disableTracerInheritance bool) RunOptions {
 	if maxDepth > 0 {
 		opts.MaxSubagentDepth = maxDepth
 	}
@@ -241,6 +247,9 @@ func mergeSubagentOptions(opts RunOptions, maxDepth int, isolateBudget, disableP
 	}
 	if disableEventForwarding {
 		opts.DisableEventForwarding = true
+	}
+	if disableTracerInheritance {
+		opts.DisableTracerInheritance = true
 	}
 	return opts
 }

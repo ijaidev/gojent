@@ -26,6 +26,7 @@ type Agent struct {
 
 	policy           Policy
 	approver         Approver
+	tracer           Tracer
 	store            session.Store
 	budget           Budget
 	retry            RetryPolicy
@@ -58,6 +59,9 @@ type Config struct {
 	Policy Policy
 	// Approver resolves Ask decisions. A run approver replaces it.
 	Approver Approver
+	// Tracer observes run, model, and tool execution boundaries. A run
+	// tracer may override it.
+	Tracer Tracer
 	// Store persists conversations. The session identity remains per-run: a
 	// run without a Session fails with ErrSessionRequired.
 	Store session.Store
@@ -121,6 +125,7 @@ func New(cfg Config) (*Agent, error) {
 		tools:            tools,
 		policy:           cfg.Policy,
 		approver:         cfg.Approver,
+		tracer:           cfg.Tracer,
 		store:            cfg.Store,
 		budget:           cfg.Budget,
 		retry:            cfg.Retry,

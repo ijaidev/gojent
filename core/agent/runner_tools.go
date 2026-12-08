@@ -219,11 +219,38 @@ type toolCallOutcome struct {
 	budgetExceeded bool
 }
 
+func (r *runner) startToolTrace(ctx context.Context, step int, call tool.Call, spec tool.Spec) (traceCtx context.Context, end func(ToolTraceEnd)) {
+	if r.opts.Tracer == nil {
+		return ctx, nil
+	}
+	call.Arguments = append([]byte(nil), call.Arguments...)
+	return safeStartTool(ctx, r.opts.Tracer, ToolTraceStart{
+		Step:      step,
+		Call:      call,
+		Spec:      spec,
+		StartedAt: time.Now(),
+	})
+}
+
 // runToolCall applies the tool budget and policy, executes the tool, and
 // encodes its result. Fatal policy failures still return an outcome so the
 // caller can close the ToolStart/ToolEnd pair.
-func (r *runner) runToolCall(ctx context.Context, impl tool.Tool, found bool, call tool.Call, spec tool.Spec, step int) toolCallOutcome {
+func (r *runner) runToolCall(ctx context.Context, impl tool.Tool, found bool, call tool.Call, spec tool.Spec, step int) (outcome toolCallOutcome) {
+	callCtx := withActiveCallID(ctx, call.ID)
+	callCtx, endTool := r.startToolTrace(callCtx, step, call, spec)
+	outcomeKind := ToolOutcomeError
+	defer func() {
+		if endTool != nil {
+			endTool(ToolTraceEnd{
+				Outcome: outcomeKind,
+				Result:  outcome.raw,
+				Err:     outcome.err,
+			})
+		}
+	}()
+
 	if r.budget.toolBudgetExhausted() {
+		outcomeKind = ToolOutcomeBudgetExceeded
 		err := fmt.Errorf("%w: tool call budget exceeded", ErrBudgetExceeded)
 		return toolCallOutcome{
 			result:         toolErrorResult(call, llm.ToolStatusError, err),
@@ -233,15 +260,17 @@ func (r *runner) runToolCall(ctx context.Context, impl tool.Tool, found bool, ca
 		}
 	}
 
-	callCtx := withActiveCallID(ctx, call.ID)
 	decision, policyErr := r.beforeTool(callCtx, step, call, spec)
 	if policyErr != nil {
+		outcomeKind = ToolOutcomeError
 		return toolCallOutcome{err: policyErr, fatal: policyErr}
 	}
 	if decision == Terminate {
+		outcomeKind = ToolOutcomeTerminated
 		return toolCallOutcome{err: ErrTerminated, fatal: ErrTerminated}
 	}
 	if decision != Allow {
+		outcomeKind = ToolOutcomeDenied
 		// Deny, an unresolved Ask, and unknown decisions all fail closed.
 		return toolCallOutcome{
 			result:    toolErrorResult(call, llm.ToolStatusDenied, ErrToolDenied),
@@ -253,8 +282,10 @@ func (r *runner) runToolCall(ctx context.Context, impl tool.Tool, found bool, ca
 	if !found {
 		err := fmt.Errorf("agent: tool %q not found", call.Name)
 		if afterErr := r.afterTool(callCtx, step, call, nil, err); afterErr != nil {
+			outcomeKind = ToolOutcomeError
 			return toolCallOutcome{err: afterErr, fatal: afterErr}
 		}
+		outcomeKind = ToolOutcomeNotFound
 		return toolCallOutcome{
 			result:    toolErrorResult(call, llm.ToolStatusError, err),
 			hasResult: true,
@@ -263,6 +294,7 @@ func (r *runner) runToolCall(ctx context.Context, impl tool.Tool, found bool, ca
 	}
 
 	if !r.budget.reserveToolCall() {
+		outcomeKind = ToolOutcomeBudgetExceeded
 		err := fmt.Errorf("%w: tool call budget exceeded", ErrBudgetExceeded)
 		return toolCallOutcome{
 			result:         toolErrorResult(call, llm.ToolStatusError, err),
@@ -274,9 +306,11 @@ func (r *runner) runToolCall(ctx context.Context, impl tool.Tool, found bool, ca
 
 	result, execErr := r.executeTool(callCtx, impl, call)
 	if afterErr := r.afterTool(callCtx, step, call, &result, execErr); afterErr != nil {
+		outcomeKind = ToolOutcomeError
 		return toolCallOutcome{raw: &result, err: afterErr, fatal: afterErr}
 	}
 	if execErr != nil {
+		outcomeKind = ToolOutcomeError
 		return toolCallOutcome{
 			result:    toolErrorResult(call, llm.ToolStatusError, execErr),
 			hasResult: true,
@@ -287,6 +321,7 @@ func (r *runner) runToolCall(ctx context.Context, impl tool.Tool, found bool, ca
 
 	canonical, encodeErr := canonicalResult(call, result, llm.ToolStatusCompleted)
 	if encodeErr != nil {
+		outcomeKind = ToolOutcomeError
 		return toolCallOutcome{
 			result:    toolErrorResult(call, llm.ToolStatusError, encodeErr),
 			hasResult: true,
@@ -294,6 +329,7 @@ func (r *runner) runToolCall(ctx context.Context, impl tool.Tool, found bool, ca
 			err:       encodeErr,
 		}
 	}
+	outcomeKind = ToolOutcomeCompleted
 	return toolCallOutcome{result: canonical, hasResult: true, raw: &result}
 }
 

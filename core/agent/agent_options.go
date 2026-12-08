@@ -25,6 +25,9 @@ func (a *Agent) ApplyAgentOptions(opts RunOptions) RunOptions {
 	if opts.Approver == nil {
 		opts.Approver = a.approver
 	}
+	if opts.Tracer == nil {
+		opts.Tracer = a.tracer
+	}
 	if opts.Store == nil {
 		opts.Store = a.store
 	}

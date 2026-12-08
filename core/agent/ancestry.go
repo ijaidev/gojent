@@ -35,6 +35,7 @@ type runRuntime struct {
 	approver       Approver
 	approverEntry  *approverEntry
 	approvalLayers []approvalLayer
+	tracer         Tracer
 	emit           func(Event)
 }
 
