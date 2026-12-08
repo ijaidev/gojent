@@ -85,7 +85,7 @@ func main() {
 
 ## Customize behavior with AsToolConfig and AsTypedTool
 
-Use `Agent.AsToolWith(agent.AsToolConfig{...})` to override tool metadata, set child `RunOptions`, supply a custom `FormatResult`, cap nesting with `MaxDepth`, or opt out of shared budgets (`IsolateBudget`), policy inheritance (`DisablePolicyInheritance`), or event forwarding (`DisableEventForwarding`).
+Use `Agent.AsToolWith(agent.AsToolConfig{...})` to override tool metadata, set child `RunOptions`, supply a custom `FormatResult`, cap nesting with `MaxDepth`, or opt out of shared budgets (`IsolateBudget`), policy inheritance (`DisablePolicyInheritance`), event forwarding (`DisableEventForwarding`), or tracer inheritance (`DisableTracerInheritance`).
 
 For structured contracts, `agent.AsTypedTool[In, Out]` validates `In` against its generated schema (and `tool.Validator`), constrains the child with `WithOutputSchema[Out]`, validates and decodes the child's JSON into `Out`, and returns `Out` in `tool.Result.Data`:
 
@@ -199,6 +199,7 @@ When a subagent runs inside an enclosing parent run's `context.Context` (whether
 - **Shared budgets and usage roll-up:** Child runs share `MaxToolCalls` and `MaxTotalTokens` budgets with their parent chain, and child model usage (including `CachedTokens` and `CacheWriteTokens`) rolls up into parent `Response.Usage` and `SubagentResult.Usage`. Set `AsToolConfig.IsolateBudget` (or `agent.WithIsolateBudget(true)`) to give a child an independent budget and usage counter. Note that `PromptCache` does **not** implicitly inherit across subagent boundaries—configure child caching explicitly via the subagent's `agent.Config.PromptCache` or `AsToolConfig.Options.PromptCache`.
 - **Fail-closed policy and approver inheritance:** Unless `DisablePolicyInheritance` (or `agent.WithDisablePolicyInheritance(true)`) is set, a child inherits the parent's `Policy` and `Approver`. If the child also defines its own `Policy`, both execute with fail-closed precedence (`Terminate` > `Deny`/`DecisionUnknown` > `Ask` > `Allow`) so a child policy can narrow permissions but never relax a parent's denial.
 - **Live event forwarding:** Child events wrap into `agent.SubagentEvent` (carrying `ParentRunID`, `ParentCallID`, `RunID`, `Agent`, `AgentPath`, `Depth`, `Session`, and the inner `Event`) and forward to the parent's `Sink` unless `DisableEventForwarding` (or `agent.WithDisableEventForwarding(true)`) is set.
+- **Tracer inheritance:** Unless `DisableTracerInheritance` (or `agent.WithDisableTracerInheritance(true)`) is set or the child configures its own `Tracer`, a child inherits the parent's `agent.Tracer` and runs inside the triggering parent tool call's trace context.
 
 ```go
 package main

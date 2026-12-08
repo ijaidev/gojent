@@ -23,6 +23,7 @@ import (
 // public execution surface.
 type runner struct {
 	name           string
+	description    string
 	instructions   string
 	opts           RunOptions
 	tools          *toolRegistry
@@ -62,6 +63,7 @@ func newRunner(a *Agent, opts RunOptions) (*runner, error) {
 	}
 	return &runner{
 		name:         a.Name(),
+		description:  a.Description(),
 		instructions: a.Instructions(),
 		opts:         opts,
 		tools:        newToolRegistry(a.Tools(), opts.Tools),
@@ -150,6 +152,10 @@ func (r *runner) initRuntime(ctx context.Context) (context.Context, RunAncestry,
 	}
 	r.budget = newBudgetTracker(parentBudget, r.opts.Budget)
 
+	if hasParent && !r.opts.DisableTracerInheritance && r.opts.Tracer == nil {
+		r.opts.Tracer = parent.tracer
+	}
+
 	if hasParent && !r.opts.DisableEventForwarding && parent.emit != nil {
 		forward := SinkFunc(func(event Event) {
 			parent.emit(SubagentEvent{
@@ -187,6 +193,7 @@ func (r *runner) initRuntime(ctx context.Context) (context.Context, RunAncestry,
 		approver:       r.opts.Approver,
 		approverEntry:  approverEntry,
 		approvalLayers: layers,
+		tracer:         r.opts.Tracer,
 		emit:           childEmit,
 	})
 	return ctx, ancestry, effectiveMaxDepth
@@ -200,8 +207,14 @@ func (r *runner) run(ctx context.Context, input ...llm.Message) (resp *Response,
 	input = mergeMedia(input, r.opts.Media)
 	started := time.Now()
 	r.emit(RunStart{RunID: r.runID, Agent: r.name, Session: cloneSession(r.opts.Session), At: started})
+	var endRunTrace func(RunTraceEnd)
 	defer func() {
 		r.emit(RunEnd{Response: resp, Err: err})
+	}()
+	defer func() {
+		if endRunTrace != nil {
+			endRunTrace(RunTraceEnd{Response: cloneAgentResponse(resp), Err: err})
+		}
 	}()
 	// A panic in a dependency must not escape an asynchronous run. Convert it
 	// to an error before RunEnd so observers see the failure.
@@ -212,10 +225,6 @@ func (r *runner) run(ctx context.Context, input ...llm.Message) (resp *Response,
 		}
 	}()
 
-	if ancestry.Depth > effectiveMaxDepth {
-		return nil, fmt.Errorf("%w: depth %d exceeds max %d", ErrMaxDepthExceeded, ancestry.Depth, effectiveMaxDepth)
-	}
-
 	var budgetCtx context.Context
 	var cancel context.CancelFunc
 	if r.opts.Budget.MaxDuration > 0 {
@@ -223,6 +232,12 @@ func (r *runner) run(ctx context.Context, input ...llm.Message) (resp *Response,
 		defer cancel()
 	} else {
 		budgetCtx = ctx
+	}
+
+	budgetCtx, endRunTrace = r.startRunTrace(budgetCtx, ancestry, input, started)
+
+	if ancestry.Depth > effectiveMaxDepth {
+		return nil, fmt.Errorf("%w: depth %d exceeds max %d", ErrMaxDepthExceeded, ancestry.Depth, effectiveMaxDepth)
 	}
 
 	conversation, err := r.load(budgetCtx)
@@ -309,6 +324,24 @@ func (r *runner) run(ctx context.Context, input ...llm.Message) (resp *Response,
 			return r.response(conversation, finish), r.contextError(budgetCtx)
 		}
 	}
+}
+
+func (r *runner) startRunTrace(ctx context.Context, ancestry RunAncestry, input []llm.Message, started time.Time) (traceCtx context.Context, end func(RunTraceEnd)) {
+	if r.opts.Tracer == nil {
+		return ctx, nil
+	}
+	return safeStartRun(ctx, r.opts.Tracer, RunTraceStart{
+		RunID:        r.runID,
+		Agent:        r.name,
+		Description:  r.description,
+		Instructions: r.instructions,
+		Input:        llm.CloneMessages(input),
+		Model:        r.opts.Model.ModelID(),
+		Provider:     r.opts.Model.Info().Provider,
+		Session:      cloneSession(r.opts.Session),
+		Ancestry:     cloneAncestry(ancestry),
+		StartedAt:    started,
+	})
 }
 
 func (r *runner) load(ctx context.Context) ([]llm.Message, error) {

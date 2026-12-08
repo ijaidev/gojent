@@ -10,8 +10,22 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 ## [Unreleased]
 
-Changes land here until a release. When cutting a version, move the entries
-under a new `## [x.y.z] - YYYY-MM-DD` heading.
+### Added
+
+- Context-propagating instrumentation seam in `core/agent`:
+  - `agent.Tracer`, `agent.TracerHooks`, `agent.ToolTraceOutcome`, and lifecycle
+    start/end structs (`RunTraceStart`/`RunTraceEnd`,
+    `ModelTraceStart`/`ModelTraceEnd` with streaming `FirstTokenAt`, and
+    `ToolTraceStart`/`ToolTraceEnd`).
+  - `agent.Config.Tracer`, `agent.RunOptions.Tracer`, `agent.WithTracer`,
+    `agent.RunOptions.DisableTracerInheritance`,
+    `agent.WithDisableTracerInheritance`, and `DisableTracerInheritance` on
+    `agent.AsToolConfig` and `agent.TypedSubagentConfig`.
+  - Panic-isolated, nil-context-safe lifecycle hooks around runs, per-attempt
+    model calls/streams, and local tool calls (including policy-denied,
+    terminated, unknown, and budget-exceeded outcomes), propagating contexts
+    into models, tools, session stores, and inherited nested subagents without
+    altering zero-tracer behavior or subagent timeout exemptions.
 
 ## [0.4.0] - 2026-12-08
 

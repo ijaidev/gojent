@@ -62,7 +62,7 @@ func (r *runner) callModel(ctx context.Context, request *llm.Request, step int) 
 	}
 	var lastErr error
 	for attempt := 1; attempt <= attempts; attempt++ {
-		response, emittedVisible, err := r.callModelOnce(ctx, request, step)
+		response, emittedVisible, err := r.callModelOnce(ctx, request, step, attempt)
 		if err == nil {
 			return response, nil
 		}
@@ -85,44 +85,74 @@ func (r *runner) callModel(ctx context.Context, request *llm.Request, step int) 
 	return nil, lastErr
 }
 
-func (r *runner) callModelOnce(ctx context.Context, request *llm.Request, step int) (*llm.Response, bool, error) {
-	if err := checkRequestFeatures(r.opts.Model.ModelID(), r.opts.Model.Info().Features, request); err != nil {
-		return nil, false, err
+func (r *runner) startModelTrace(ctx context.Context, step, attempt int, streaming bool, request *llm.Request) (traceCtx context.Context, end func(ModelTraceEnd)) {
+	if r.opts.Tracer == nil {
+		return ctx, nil
+	}
+	return safeStartModel(ctx, r.opts.Tracer, ModelTraceStart{
+		Step:      step,
+		Attempt:   attempt,
+		Streaming: streaming,
+		Model:     r.opts.Model.ModelID(),
+		Info:      r.opts.Model.Info(),
+		Request:   request.Clone(),
+		StartedAt: time.Now(),
+	})
+}
+
+func (r *runner) callModelOnce(ctx context.Context, request *llm.Request, step, attempt int) (response *llm.Response, emittedVisible bool, err error) {
+	streamer, streaming := r.opts.Model.(llm.Streamer)
+	var firstTokenAt time.Time
+
+	modelCtx, endModel := r.startModelTrace(ctx, step, attempt, streaming, request)
+	defer func() {
+		if endModel != nil {
+			endModel(ModelTraceEnd{
+				Response:     cloneLLMResponse(response),
+				Err:          err,
+				FirstTokenAt: firstTokenAt,
+			})
+		}
+	}()
+
+	if featErr := checkRequestFeatures(r.opts.Model.ModelID(), r.opts.Model.Info().Features, request); featErr != nil {
+		return nil, false, featErr
 	}
 
-	emittedVisible := false
 	emit := func(event Event) {
-		if r.opts.Sink != nil {
-			switch event.(type) {
-			case TextDelta, ThinkingDelta, ToolCallDelta:
+		switch event.(type) {
+		case TextDelta, ThinkingDelta, ToolCallDelta:
+			if r.opts.Tracer != nil && streaming && firstTokenAt.IsZero() {
+				firstTokenAt = time.Now()
+			}
+			if r.opts.Sink != nil {
 				emittedVisible = true
 			}
 		}
 		r.emit(event)
 	}
 
-	streamer, ok := r.opts.Model.(llm.Streamer)
-	if !ok {
-		response, err := callGenerate(ctx, r.opts.Model, request)
-		if err != nil {
-			return nil, false, err
+	if !streaming {
+		generated, genErr := callGenerate(modelCtx, r.opts.Model, request)
+		if genErr != nil {
+			return nil, false, genErr
 		}
-		if response == nil {
+		if generated == nil {
 			return nil, false, ErrResponseRequired
 		}
-		message, err := r.finalizeAssistant(response.Message, step)
-		if err != nil {
-			return nil, false, err
+		message, finErr := r.finalizeAssistant(generated.Message, step)
+		if finErr != nil {
+			return nil, false, finErr
 		}
-		response.Message = message
+		generated.Message = message
 		emitMessageDeltasFromMessage(emit, step, message)
 		emit(MessageEnd{Step: step, Message: &message})
-		return response, emittedVisible, nil
+		return generated, emittedVisible, nil
 	}
 
-	stream, err := callStream(ctx, streamer, request)
-	if err != nil {
-		return nil, false, err
+	stream, streamErr := callStream(modelCtx, streamer, request)
+	if streamErr != nil {
+		return nil, false, streamErr
 	}
 	defer func() {
 		_ = stream.Close()
@@ -141,30 +171,30 @@ func (r *runner) callModelOnce(ctx context.Context, request *llm.Request, step i
 		if event == nil {
 			continue
 		}
-		if err := assembler.Apply(event); err != nil {
-			return nil, emittedVisible, err
+		if applyErr := assembler.Apply(event); applyErr != nil {
+			return nil, emittedVisible, applyErr
 		}
 		emitStreamEvent(emit, step, event)
 	}
 
-	response, err := assembler.Finish()
-	if err != nil {
-		return nil, emittedVisible, err
+	assembled, finishErr := assembler.Finish()
+	if finishErr != nil {
+		return nil, emittedVisible, finishErr
 	}
-	message, err := r.finalizeAssistant(response.Message, step)
-	if err != nil {
-		return nil, emittedVisible, err
+	message, finErr := r.finalizeAssistant(assembled.Message, step)
+	if finErr != nil {
+		return nil, emittedVisible, finErr
 	}
-	response.Message = message
-	if response.FinishReason == "" {
+	assembled.Message = message
+	if assembled.FinishReason == "" {
 		if len(message.ToolCalls()) > 0 {
-			response.FinishReason = llm.FinishReasonTool
+			assembled.FinishReason = llm.FinishReasonTool
 		} else {
-			response.FinishReason = llm.FinishReasonStop
+			assembled.FinishReason = llm.FinishReasonStop
 		}
 	}
 	emit(MessageEnd{Step: step, Message: &message})
-	return response, emittedVisible, nil
+	return assembled, emittedVisible, nil
 }
 
 // finalizeAssistant assigns stable call IDs and canonical input defaults.

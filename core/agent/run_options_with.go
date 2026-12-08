@@ -228,3 +228,18 @@ func WithDisableEventForwarding(disable bool) Option {
 		cfg.DisableEventForwarding = disable
 	}
 }
+
+// WithTracer sets the run tracer, overriding any agent or parent tracer.
+func WithTracer(tracer Tracer) Option {
+	return func(cfg *RunOptions) {
+		cfg.Tracer = tracer
+	}
+}
+
+// WithDisableTracerInheritance controls whether a nested subagent run inherits
+// Tracer from its parent run.
+func WithDisableTracerInheritance(disable bool) Option {
+	return func(cfg *RunOptions) {
+		cfg.DisableTracerInheritance = disable
+	}
+}

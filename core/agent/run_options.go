@@ -25,6 +25,10 @@ type RunOptions struct {
 	Approver Approver
 	// Sink observes run events.
 	Sink Sink
+	// Tracer observes run, model, and tool execution boundaries. The agent
+	// Tracer is used when nil; nested runs inherit the parent Tracer unless
+	// DisableTracerInheritance is set.
+	Tracer Tracer
 	// Budget bounds the run. Non-zero fields override the agent budget.
 	Budget Budget
 	// Retry configures transient model retries. Non-zero fields override the
@@ -50,6 +54,9 @@ type RunOptions struct {
 	// DisableEventForwarding disables forwarding events to any enclosing
 	// parent run's Sink.
 	DisableEventForwarding bool
+	// DisableTracerInheritance disables inheriting Tracer from any enclosing
+	// parent run.
+	DisableTracerInheritance bool
 
 	// Model overrides the agent model.
 	Model llm.Model

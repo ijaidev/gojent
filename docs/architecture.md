@@ -15,7 +15,7 @@ The core exposes four small extension points and keeps the execution loop itself
 - [`llm.Model`](https://pkg.go.dev/github.com/ijaidev/gojent/core/llm#Model) (optionally [`llm.Streamer`](https://pkg.go.dev/github.com/ijaidev/gojent/core/llm#Streamer)), with `Info()` mandatory so the runner checks declared capabilities instead of probing.
 - [`tool.Tool`](https://pkg.go.dev/github.com/ijaidev/gojent/core/tool#Tool) for typed, schema-validated capabilities.
 - [`session.Store`](https://pkg.go.dev/github.com/ijaidev/gojent/core/session#Store) for loading and atomically appending transcripts.
-- [`agent.Policy`](https://pkg.go.dev/github.com/ijaidev/gojent/core/agent#Policy), [`agent.Approver`](https://pkg.go.dev/github.com/ijaidev/gojent/core/agent#Approver), and [`agent.Sink`](https://pkg.go.dev/github.com/ijaidev/gojent/core/agent#Sink) for runtime gating and observation.
+- [`agent.Policy`](https://pkg.go.dev/github.com/ijaidev/gojent/core/agent#Policy), [`agent.Approver`](https://pkg.go.dev/github.com/ijaidev/gojent/core/agent#Approver), [`agent.Sink`](https://pkg.go.dev/github.com/ijaidev/gojent/core/agent#Sink), and [`agent.Tracer`](https://pkg.go.dev/github.com/ijaidev/gojent/core/agent#Tracer) for runtime gating, event observation, and context-propagating tracing.
 
 `Generate` and `Stream` are public adapters over the private loop. Cross-cutting concerns such as tracing, caching, metrics, or redaction belong in wrappers around these seams rather than new core hooks. See [Extending Gojent](/docs/guides/extending) for seam middleware examples.
 
