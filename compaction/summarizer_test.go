@@ -417,14 +417,21 @@ func TestSummarizer_S9_SummarizationTailProtectionAndFlattening(t *testing.T) {
 			t.Errorf("protected tail reasoning signature lost: %v / %v", sig, err)
 		}
 
-		// Inspect the single prompt sent to the summarizer model.
+		// Inspect the system/user prompt pair sent to the summarizer model.
 		calls := model.Calls()
-		if len(calls) != 1 || len(calls[0].Messages) != 1 {
+		if len(calls) != 1 || len(calls[0].Messages) != 2 {
 			t.Fatalf("unexpected summarizer calls: %+v", calls)
 		}
-		prompt := calls[0].Messages[0].Text()
+		if calls[0].Messages[0].Role != llm.RoleSystem || calls[0].Messages[1].Role != llm.RoleUser {
+			t.Fatalf("unexpected summarizer message roles: %v, %v", calls[0].Messages[0].Role, calls[0].Messages[1].Role)
+		}
+		sysPrompt := calls[0].Messages[0].Text()
+		if !strings.Contains(sysPrompt, "Keep file paths and test commands.") {
+			t.Errorf("summarizer system prompt missing caller instructions:\n%s", sysPrompt)
+		}
+		prompt := calls[0].Messages[1].Text()
 		for _, want := range []string{
-			"Keep file paths and test commands.",
+			"<conversation_transcript>",
 			"user turn t0",
 			"[tool call read_file",
 			"[tool result read_file (completed): " + strings.Repeat("Z", 40) + "...[truncated]]",
@@ -523,7 +530,7 @@ func TestSummarizer_S9_SummarizationTailProtectionAndFlattening(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Compact: %v", err)
 		}
-		prompt := model.Calls()[0].Messages[0].Text()
+		prompt := model.Calls()[0].Messages[1].Text()
 		if !strings.Contains(prompt, "€...[truncated]") {
 			t.Fatalf("expected clean UTF-8 truncation, got:\n%s", prompt)
 		}
@@ -586,7 +593,10 @@ func TestSummarizer_S9_BoundedContextWindowAndTinyWindows(t *testing.T) {
 		if len(calls) != 1 {
 			t.Fatalf("calls = %d, want 1", len(calls))
 		}
-		prompt := calls[0].Messages[0].Text()
+		if calls[0].MaxTokens == nil || *calls[0].MaxTokens != summarizerMaxOut {
+			t.Errorf("MaxTokens = %v, want reserved %d", calls[0].MaxTokens, summarizerMaxOut)
+		}
+		prompt := calls[0].Messages[1].Text()
 		if !strings.Contains(prompt, "[Earlier transcript omitted during compaction.]") {
 			t.Errorf("expected omission marker in bounded prompt:\n%s", prompt)
 		}
@@ -679,7 +689,7 @@ func TestSummarizer_S9_BoundedContextWindowAndTinyWindows(t *testing.T) {
 		if got := customEst.Estimate(calls[0].Messages); got > 500 {
 			t.Errorf("custom estimator tokens = %d, want <= 500", got)
 		}
-		if !strings.Contains(calls[0].Messages[0].Text(), "FRESH_OLDER_REPLY") {
+		if !strings.Contains(calls[0].Messages[1].Text(), "FRESH_OLDER_REPLY") {
 			t.Errorf("fresh older reply lost under custom estimator")
 		}
 
@@ -705,7 +715,7 @@ func TestSummarizer_S9_BoundedContextWindowAndTinyWindows(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Compact unknown window: %v", err)
 		}
-		unkPrompt := unkModel.Calls()[0].Messages[0].Text()
+		unkPrompt := unkModel.Calls()[0].Messages[1].Text()
 		if !strings.Contains(unkPrompt, "[Earlier transcript omitted during compaction.]") ||
 			strings.Contains(unkPrompt, "TOO_OLD") ||
 			!strings.Contains(unkPrompt, "RECENT_OLDER_KEEP") {
@@ -767,7 +777,7 @@ func TestSummarizer_S9_BoundedContextWindowAndTinyWindows(t *testing.T) {
 		if err := llm.ValidateTranscript(secondRes.Messages); err != nil {
 			t.Fatalf("ValidateTranscript round 2: %v", err)
 		}
-		secondPrompt := model.Calls()[1].Messages[0].Text()
+		secondPrompt := model.Calls()[1].Messages[1].Text()
 		if !strings.Contains(secondPrompt, "Summary round 1") || !strings.Contains(secondPrompt, "a1") || strings.Contains(secondPrompt, "a2") {
 			t.Fatalf("unexpected round 2 prompt:\n%s", secondPrompt)
 		}
@@ -855,6 +865,25 @@ func TestSummarizer_S9_RejectsBadResponsesAndCancellation(t *testing.T) {
 					Role:    llm.RoleAssistant,
 					Content: []llm.Part{llm.NewTextPart("failed")},
 					Status:  llm.MessageStatusFailed,
+				},
+				FinishReason: llm.FinishReasonStop,
+				Usage:        incurred,
+			},
+		},
+		{
+			name: "non_assistant_role",
+			resp: &llm.Response{
+				Message:      llm.UserMessage("spoofed role"),
+				FinishReason: llm.FinishReasonStop,
+				Usage:        incurred,
+			},
+		},
+		{
+			name: "typed_nil_text_part",
+			resp: &llm.Response{
+				Message: llm.Message{
+					Role:    llm.RoleAssistant,
+					Content: []llm.Part{(*llm.TextPart)(nil), llm.NewTextPart("ok")},
 				},
 				FinishReason: llm.FinishReasonStop,
 				Usage:        incurred,
@@ -1159,7 +1188,7 @@ func TestSummarizer_S10_MultiTierChainAndAgentIntegration(t *testing.T) {
 		if len(sumCalls) != 1 {
 			t.Fatalf("summarizer calls = %d, want 1", len(sumCalls))
 		}
-		sumPrompt := sumCalls[0].Messages[0].Text()
+		sumPrompt := sumCalls[0].Messages[1].Text()
 		if !strings.Contains(sumPrompt, "[pruned tool output: read_file (2400 bytes)]") {
 			t.Errorf("summarizer did not receive pruned tool output placeholder:\n%s", sumPrompt)
 		}
@@ -1303,9 +1332,49 @@ func TestSummarizer_S10_MultiTierChainAndAgentIntegration(t *testing.T) {
 		if sumModel.CallCount() != 1 {
 			t.Fatalf("summarizer calls = %d, want 1", sumModel.CallCount())
 		}
+		mainCalls := mainModel.Calls()
+		if len(mainCalls) != 2 {
+			t.Fatalf("main model calls = %d, want 2", len(mainCalls))
+		}
+		retryMsgs := mainCalls[1].Messages
+		if len(retryMsgs) != 2 ||
+			!strings.Contains(retryMsgs[0].Text(), "Concise summary of earlier turns.") ||
+			retryMsgs[1].Text() != "new ask" {
+			t.Fatalf("retry request did not use compacted summary + newest turn: %+v", retryMsgs)
+		}
 		// Usage = summarizer (35) + main model retry (20) = 55.
 		if resp.Usage.TotalTokens != 55 {
 			t.Errorf("Usage.TotalTokens = %d, want 55", resp.Usage.TotalTokens)
+		}
+	})
+
+	t.Run("clamps MaxOutputTokens to model Limits.MaxOutput", func(t *testing.T) {
+		t.Parallel()
+
+		sumModel := &summarizerModelStub{limits: llm.Limits{ContextWindow: 2000, MaxOutput: 250}}
+		s, err := compaction.NewSummarizer(compaction.SummarizerConfig{
+			Model:           sumModel,
+			TriggerTokens:   1,
+			MaxOutputTokens: 1000, // exceeds Limits.MaxOutput (250)
+		})
+		if err != nil {
+			t.Fatalf("NewSummarizer: %v", err)
+		}
+		res, err := s.Compact(context.Background(), agent.CompactionRequest{
+			Trigger: agent.CompactionProactive,
+			Messages: []llm.Message{
+				llm.UserMessage("old"),
+				llm.AssistantMessage("old ans"),
+				llm.UserMessage("new"),
+				llm.AssistantMessage("new ans"),
+			},
+		})
+		if err != nil || !res.Compacted {
+			t.Fatalf("Compact = (%+v, %v), want Compacted=true", res, err)
+		}
+		calls := sumModel.Calls()
+		if len(calls) != 1 || calls[0].MaxTokens == nil || *calls[0].MaxTokens != 250 {
+			t.Fatalf("MaxTokens = %v, want clamped 250", calls[0].MaxTokens)
 		}
 	})
 }
