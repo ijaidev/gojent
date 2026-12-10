@@ -18,7 +18,7 @@ export const DOC_SECTIONS: readonly DocSectionMeta[] = [
   {
     id: 'core',
     label: 'Core Runtime',
-    description: 'Execution loop, canonical LLM contracts, typed tools, policies, and sessions.',
+    description: 'Execution loop, canonical LLM contracts, typed tools, policies, compaction, and sessions.',
   },
   {
     id: 'modules',

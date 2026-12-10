@@ -10,8 +10,50 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 ## [Unreleased]
 
-Changes land here until a release. When cutting a version, move the entries
-under a new `## [x.y.z] - YYYY-MM-DD` heading.
+### Added
+
+- Opt-in context compaction seam in `core/agent`:
+  - `agent.Compactor`, `agent.CompactorFunc`, `agent.CompactionTrigger`
+    (`CompactionProactive`, `CompactionReactive`), `agent.CompactionRequest`,
+    and `agent.CompactionResult`.
+  - `agent.Config.Compactor`, `agent.RunOptions.Compactor`, and
+    `agent.WithCompactor` (run options override agent defaults; never
+    implicitly inherited across subagent boundaries).
+  - Proactive pre-step compaction updating only the runner's active in-memory
+    conversation (leaving raw `session.Store` appends untouched), single-attempt
+    reactive recovery on `llm.KindContextOverflow` before visible streamed
+    output, fail-closed transcript validation (`llm.ValidateTranscript` and
+    unresolved trailing tool calls), paired `agent.CompactionStart` /
+    `agent.CompactionEnd` sink events, and compaction token usage roll-up into
+    `Response.Usage` and active (including shared parent-child) budgets.
+- Standard-library-only `compaction` package in the root module:
+  - Turn-boundary primitives (`compaction.Turn`, `compaction.SplitSystemPrefix`,
+    `compaction.SplitTurns`, `compaction.JoinTurns`) and deterministic token
+    estimation (`compaction.TokenEstimator`, `compaction.TokenEstimatorFunc`,
+    `compaction.DefaultTokenEstimator`, `compaction.EstimateTokens`,
+    `compaction.EstimateMessageTokens`) preserving tool-call/tool-result pairing
+    and provider replay metadata.
+  - `compaction.ToolPruner` (`NewToolPruner`, `ToolPrunerConfig`,
+    `PrunedToolResult`) for prompt-cache-safe high/low-watermark tool-output
+    pruning with protected recent tails, idempotent placeholders, and
+    `ToolStatusInputRequired` preservation.
+  - `compaction.SlidingWindow` (`NewSlidingWindow`, `SlidingWindowConfig`) for
+    turn- and token-bounded trimming that preserves leading system/developer
+    instructions and whole turns.
+  - `compaction.Summarizer` (`NewSummarizer`, `SummarizerConfig`) for
+    pluggable-model LLM summarization of older turns with bounded transcript
+    windowing, untrusted-transcript prompt-injection mitigation framing,
+    response validation, and usage reporting.
+  - `compaction.Chain` (`NewChain`, `ChainConfig`) for ordered multi-stage
+    compaction with `TargetTokens` / `TargetFraction` short-circuiting and
+    usage aggregation.
+  - Non-destructive cross-run checkpointing over any `session.Store` via
+    `compaction.Checkpoint`, `compaction.CheckpointStore`,
+    `compaction.MemoryCheckpointStore` (`NewMemoryCheckpointStore`),
+    `compaction.Store` (`WrapStore`), and `compaction.CheckpointingCompactor`
+    (`Store.Compactor`, `NewCheckpointingCompactor`), with tenant isolation
+    (`ID` + `ResourceID`), `PrefixHash` staleness protection, and atomic
+    post-compaction persistence.
 
 ## [0.5.0] - 2026-12-08
 
