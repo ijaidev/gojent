@@ -15,20 +15,20 @@ import (
 // modelStep runs one policy-wrapped model call. The caller owns StepStart and
 // StepEnd because a successful step continues into tool execution and
 // transcript persistence.
-func (r *runner) modelStep(ctx context.Context, request *llm.Request, step int) (*llm.Response, error) {
+func (r *runner) modelStep(ctx context.Context, request *llm.Request, step int) (*llm.Response, bool, error) {
 	if r.opts.Policy != nil {
 		modelRequest := &ModelRequest{Step: step, Request: request}
 		if err := callPolicy(func() error {
 			return r.opts.Policy.BeforeModel(ctx, modelRequest)
 		}); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if modelRequest.Request != nil {
 			request = modelRequest.Request
 		}
 	}
 
-	response, callErr := r.callModel(ctx, request, step)
+	response, producedVisible, callErr := r.callModel(ctx, request, step)
 	if r.opts.Policy != nil {
 		modelResult := &ModelResult{
 			Step:     step,
@@ -39,7 +39,7 @@ func (r *runner) modelStep(ctx context.Context, request *llm.Request, step int) 
 		if err := callPolicy(func() error {
 			return r.opts.Policy.AfterModel(ctx, modelResult)
 		}); err != nil {
-			return nil, err
+			return nil, producedVisible, err
 		}
 		response, callErr = modelResult.Response, modelResult.Err
 	}
@@ -48,27 +48,27 @@ func (r *runner) modelStep(ctx context.Context, request *llm.Request, step int) 
 	}
 	if callErr != nil {
 		if ctx.Err() != nil {
-			return nil, r.contextError(ctx)
+			return nil, producedVisible, r.contextError(ctx)
 		}
-		return nil, callErr
+		return nil, producedVisible, callErr
 	}
-	return response, nil
+	return response, producedVisible, nil
 }
 
-func (r *runner) callModel(ctx context.Context, request *llm.Request, step int) (*llm.Response, error) {
+func (r *runner) callModel(ctx context.Context, request *llm.Request, step int) (*llm.Response, bool, error) {
 	attempts := r.opts.Retry.MaxAttempts
 	if attempts <= 0 {
 		attempts = 1
 	}
 	var lastErr error
 	for attempt := 1; attempt <= attempts; attempt++ {
-		response, emittedVisible, err := r.callModelOnce(ctx, request, step, attempt)
+		response, emittedVisible, producedVisible, err := r.callModelOnce(ctx, request, step, attempt)
 		if err == nil {
-			return response, nil
+			return response, producedVisible, nil
 		}
 		lastErr = err
 		if attempt == attempts || emittedVisible || !retryable(err) {
-			return nil, err
+			return nil, producedVisible, err
 		}
 		delay := r.opts.Retry.delay(attempt)
 		if providerErr, ok := llm.AsError(err); ok && providerErr.RetryAfter > 0 {
@@ -78,11 +78,11 @@ func (r *runner) callModel(ctx context.Context, request *llm.Request, step int) 
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return nil, r.contextError(ctx)
+			return nil, producedVisible, r.contextError(ctx)
 		case <-timer.C:
 		}
 	}
-	return nil, lastErr
+	return nil, false, lastErr
 }
 
 func (r *runner) startModelTrace(ctx context.Context, step, attempt int, streaming bool, request *llm.Request) (traceCtx context.Context, end func(ModelTraceEnd)) {
@@ -100,7 +100,7 @@ func (r *runner) startModelTrace(ctx context.Context, step, attempt int, streami
 	})
 }
 
-func (r *runner) callModelOnce(ctx context.Context, request *llm.Request, step, attempt int) (response *llm.Response, emittedVisible bool, err error) {
+func (r *runner) callModelOnce(ctx context.Context, request *llm.Request, step, attempt int) (response *llm.Response, emittedVisible, producedVisible bool, err error) {
 	streamer, streaming := r.opts.Model.(llm.Streamer)
 	var firstTokenAt time.Time
 
@@ -116,12 +116,13 @@ func (r *runner) callModelOnce(ctx context.Context, request *llm.Request, step, 
 	}()
 
 	if featErr := checkRequestFeatures(r.opts.Model.ModelID(), r.opts.Model.Info().Features, request); featErr != nil {
-		return nil, false, featErr
+		return nil, false, false, featErr
 	}
 
 	emit := func(event Event) {
 		switch event.(type) {
 		case TextDelta, ThinkingDelta, ToolCallDelta:
+			producedVisible = true
 			if r.opts.Tracer != nil && streaming && firstTokenAt.IsZero() {
 				firstTokenAt = time.Now()
 			}
@@ -135,24 +136,24 @@ func (r *runner) callModelOnce(ctx context.Context, request *llm.Request, step, 
 	if !streaming {
 		generated, genErr := callGenerate(modelCtx, r.opts.Model, request)
 		if genErr != nil {
-			return nil, false, genErr
+			return nil, false, false, genErr
 		}
 		if generated == nil {
-			return nil, false, ErrResponseRequired
+			return nil, false, false, ErrResponseRequired
 		}
 		message, finErr := r.finalizeAssistant(generated.Message, step)
 		if finErr != nil {
-			return nil, false, finErr
+			return nil, false, false, finErr
 		}
 		generated.Message = message
 		emitMessageDeltasFromMessage(emit, step, message)
 		emit(MessageEnd{Step: step, Message: &message})
-		return generated, emittedVisible, nil
+		return generated, emittedVisible, producedVisible, nil
 	}
 
 	stream, streamErr := callStream(modelCtx, streamer, request)
 	if streamErr != nil {
-		return nil, false, streamErr
+		return nil, false, false, streamErr
 	}
 	defer func() {
 		_ = stream.Close()
@@ -166,24 +167,24 @@ func (r *runner) callModelOnce(ctx context.Context, request *llm.Request, step, 
 			break
 		}
 		if recvErr != nil {
-			return nil, emittedVisible, recvErr
+			return nil, emittedVisible, producedVisible, recvErr
 		}
 		if event == nil {
 			continue
 		}
 		if applyErr := assembler.Apply(event); applyErr != nil {
-			return nil, emittedVisible, applyErr
+			return nil, emittedVisible, producedVisible, applyErr
 		}
 		emitStreamEvent(emit, step, event)
 	}
 
 	assembled, finishErr := assembler.Finish()
 	if finishErr != nil {
-		return nil, emittedVisible, finishErr
+		return nil, emittedVisible, producedVisible, finishErr
 	}
 	message, finErr := r.finalizeAssistant(assembled.Message, step)
 	if finErr != nil {
-		return nil, emittedVisible, finErr
+		return nil, emittedVisible, producedVisible, finErr
 	}
 	assembled.Message = message
 	if assembled.FinishReason == "" {
@@ -194,7 +195,7 @@ func (r *runner) callModelOnce(ctx context.Context, request *llm.Request, step, 
 		}
 	}
 	emit(MessageEnd{Step: step, Message: &message})
-	return assembled, emittedVisible, nil
+	return assembled, emittedVisible, producedVisible, nil
 }
 
 // finalizeAssistant assigns stable call IDs and canonical input defaults.
