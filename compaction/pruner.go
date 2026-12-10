@@ -3,6 +3,7 @@ package compaction
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/ijaidev/gojent/core/agent"
 	"github.com/ijaidev/gojent/core/llm"
@@ -169,72 +170,82 @@ func (p *ToolPruner) Compact(ctx context.Context, req agent.CompactionRequest) (
 	}
 
 	protectedStart := protectedStartIndex(req.Messages, p.protectRecentTurns, p.protectRecentTokens, p.estimator)
-	if protectedStart <= 0 {
-		return agent.CompactionResult{Compacted: false}, nil
-	}
 
 	var working []llm.Message
 	changed := false
 
-	for msgIdx := 0; msgIdx < protectedStart; msgIdx++ {
-		if req.Messages[msgIdx].Role != llm.RoleUser {
-			continue
+	pruneRange := func(start, end int) bool {
+		for msgIdx := start; msgIdx < end; msgIdx++ {
+			if req.Messages[msgIdx].Role != llm.RoleUser {
+				continue
+			}
+			for partIdx, part := range req.Messages[msgIdx].Content {
+				orig, ok := part.(*llm.ToolResultPart)
+				if !ok || orig == nil {
+					continue
+				}
+				// Preserve pending user-input requests so ToolResult.Validate keeps passing.
+				if orig.Status == llm.ToolStatusInputRequired {
+					continue
+				}
+
+				origBytes := toolResultPayloadBytes(orig)
+				if p.minPayloadBytes > 0 && origBytes < p.minPayloadBytes {
+					continue
+				}
+
+				info := PrunedToolResult{
+					CallID:       orig.CallID,
+					Name:         orig.Name,
+					Kind:         orig.Kind,
+					Status:       orig.Status,
+					PayloadBytes: origBytes,
+				}
+				placeholder := p.formatPlaceholder(info)
+				if isAlreadyPruned(orig, placeholder) {
+					continue
+				}
+
+				if working == nil {
+					working = llm.CloneMessages(req.Messages)
+				}
+
+				replacement := llm.NewToolResultPart(llm.ToolResult{
+					CallID:  orig.CallID,
+					Name:    orig.Name,
+					Kind:    orig.Kind,
+					Status:  orig.Status,
+					Content: []llm.Part{llm.NewTextPart(placeholder)},
+				})
+				replacement.Provider = orig.Provider.Clone()
+
+				prevPart := working[msgIdx].Content[partIdx]
+				working[msgIdx].Content[partIdx] = replacement
+
+				afterTokens := p.estimator.Estimate(working)
+				if afterTokens >= currentTokens {
+					working[msgIdx].Content[partIdx] = prevPart
+					continue
+				}
+
+				changed = true
+				currentTokens = afterTokens
+				if targetTokens > 0 && currentTokens <= targetTokens {
+					return true
+				}
+			}
 		}
-		for partIdx, part := range req.Messages[msgIdx].Content {
-			orig, ok := part.(*llm.ToolResultPart)
-			if !ok || orig == nil {
-				continue
-			}
-			// Preserve pending user-input requests so ToolResult.Validate keeps passing.
-			if orig.Status == llm.ToolStatusInputRequired {
-				continue
-			}
+		return false
+	}
 
-			origBytes := toolResultPayloadBytes(orig)
-			if p.minPayloadBytes > 0 && origBytes < p.minPayloadBytes {
-				continue
-			}
-
-			info := PrunedToolResult{
-				CallID:       orig.CallID,
-				Name:         orig.Name,
-				Kind:         orig.Kind,
-				Status:       orig.Status,
-				PayloadBytes: origBytes,
-			}
-			placeholder := p.formatPlaceholder(info)
-			if isAlreadyPruned(orig, placeholder) {
-				continue
-			}
-
-			if working == nil {
-				working = llm.CloneMessages(req.Messages)
-			}
-
-			replacement := llm.NewToolResultPart(llm.ToolResult{
-				CallID:  orig.CallID,
-				Name:    orig.Name,
-				Kind:    orig.Kind,
-				Status:  orig.Status,
-				Content: []llm.Part{llm.NewTextPart(placeholder)},
-			})
-			replacement.Provider = orig.Provider.Clone()
-
-			prevPart := working[msgIdx].Content[partIdx]
-			working[msgIdx].Content[partIdx] = replacement
-
-			afterTokens := p.estimator.Estimate(working)
-			if afterTokens > currentTokens || (afterTokens == currentTokens && len(placeholder) >= origBytes) {
-				working[msgIdx].Content[partIdx] = prevPart
-				continue
-			}
-
-			changed = true
-			currentTokens = afterTokens
-			if targetTokens > 0 && currentTokens <= targetTokens {
-				return agent.CompactionResult{Messages: working, Compacted: true}, nil
-			}
-		}
+	if protectedStart > 0 && pruneRange(0, protectedStart) {
+		return agent.CompactionResult{Messages: working, Compacted: true}, nil
+	}
+	if !changed && req.Trigger == agent.CompactionReactive && protectedStart < len(req.Messages) {
+		// Reactive overflow fallback: if no older tool outputs could be pruned,
+		// allow pruning oversized tool outputs inside the protected tail so the
+		// retry can recover instead of propagating the overflow.
+		pruneRange(protectedStart, len(req.Messages))
 	}
 
 	if !changed {
@@ -356,5 +367,34 @@ func isAlreadyPruned(res *llm.ToolResultPart, placeholder string) bool {
 		return false
 	}
 	text, ok := res.Content[0].(*llm.TextPart)
-	return ok && text != nil && text.Text == placeholder
+	if !ok || text == nil {
+		return false
+	}
+	if text.Text == placeholder {
+		return true
+	}
+	return isDefaultPlaceholder(res.Name, text.Text)
+}
+
+func isDefaultPlaceholder(name, text string) bool {
+	var prefix string
+	if name != "" {
+		prefix = "[pruned tool output: " + name + " ("
+	} else {
+		prefix = "[pruned tool output ("
+	}
+	const suffix = " bytes)]"
+	if !strings.HasPrefix(text, prefix) || !strings.HasSuffix(text, suffix) {
+		return false
+	}
+	digits := text[len(prefix) : len(text)-len(suffix)]
+	if digits == "" {
+		return false
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return false
+		}
+	}
+	return true
 }

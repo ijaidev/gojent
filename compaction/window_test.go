@@ -213,6 +213,26 @@ func TestSlidingWindow_S8_TurnAndTokenBounds(t *testing.T) {
 			t.Fatalf("reactive fallback = (%+v, %v), want turn y only", reactRes, err)
 		}
 
+		// Reactive overflow also drops oldest turn when MaxTurns or MaxTokens were not exceeded by estimate.
+		reactTurnsRes, err := win.Compact(context.Background(), agent.CompactionRequest{
+			Trigger:  agent.CompactionReactive,
+			Messages: msgs,
+		})
+		if err != nil || !reactTurnsRes.Compacted || len(reactTurnsRes.Messages) != 4 || reactTurnsRes.Messages[0].Text() != "user y" {
+			t.Fatalf("reactive MaxTurns fallback = (%+v, %v), want turn y only", reactTurnsRes, err)
+		}
+		highBudgetWin, err := compaction.NewSlidingWindow(compaction.SlidingWindowConfig{MaxTokens: 100_000})
+		if err != nil {
+			t.Fatalf("NewSlidingWindow highBudget: %v", err)
+		}
+		reactTokRes, err := highBudgetWin.Compact(context.Background(), agent.CompactionRequest{
+			Trigger:  agent.CompactionReactive,
+			Messages: msgs,
+		})
+		if err != nil || !reactTokRes.Compacted || len(reactTokRes.Messages) != 4 || reactTokRes.Messages[0].Text() != "user y" {
+			t.Fatalf("reactive MaxTokens fallback = (%+v, %v), want turn y only", reactTokRes, err)
+		}
+
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		if _, err := win.Compact(ctx, agent.CompactionRequest{Messages: msgs}); !errors.Is(err, context.Canceled) {

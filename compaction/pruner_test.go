@@ -436,4 +436,132 @@ func TestToolPruner_SingleTurnMultiStepAndTokenTailAndOptions(t *testing.T) {
 			t.Fatalf("high MinPayloadBytes = (%+v, %v), want Compacted=false", noopRes, err)
 		}
 	})
+
+	t.Run("already-pruned default placeholders are idempotent across repeated proactive, reactive, and chained passes", func(t *testing.T) {
+		t.Parallel()
+
+		msgs := []llm.Message{
+			llm.UserMessage("turn 0"),
+			llm.AssistantMessageWithParts(llm.NewToolCallPart(llm.ToolCall{CallID: "c0", Name: "blob", Input: json.RawMessage(`{}`)})),
+			llm.ToolResultsMessage(llm.ToolResult{CallID: "c0", Name: "blob", Content: []llm.Part{llm.NewTextPart(strings.Repeat("x", 1200))}}),
+			llm.UserMessage("turn 1"),
+			llm.AssistantMessage("ok"),
+		}
+		pruner, err := compaction.NewToolPruner(compaction.ToolPrunerConfig{
+			HighWatermarkTokens: 50,
+			LowWatermarkTokens:  10,
+			ProtectRecentTurns:  1,
+		})
+		if err != nil {
+			t.Fatalf("NewToolPruner: %v", err)
+		}
+
+		first, err := pruner.Compact(context.Background(), agent.CompactionRequest{
+			Trigger:  agent.CompactionProactive,
+			Messages: msgs,
+		})
+		if err != nil || !first.Compacted {
+			t.Fatalf("first Compact = (%+v, %v), want Compacted=true", first, err)
+		}
+		wantPlaceholder := "[pruned tool output: blob (1200 bytes)]"
+		if got := first.Messages[2].Content[0].(*llm.ToolResultPart).Text(); got != wantPlaceholder {
+			t.Fatalf("first placeholder = %q, want %q", got, wantPlaceholder)
+		}
+
+		// Second proactive pass (still above high watermark because new large turn is appended)
+		// must NOT rewrite c0's original byte count placeholder.
+		grown := append(llm.CloneMessages(first.Messages),
+			llm.UserMessage("turn 2"),
+			llm.AssistantMessageWithParts(llm.NewToolCallPart(llm.ToolCall{CallID: "c2", Name: "blob", Input: json.RawMessage(`{}`)})),
+			llm.ToolResultsMessage(llm.ToolResult{CallID: "c2", Name: "blob", Content: []llm.Part{llm.NewTextPart(strings.Repeat("y", 1200))}}),
+			llm.UserMessage("turn 3"),
+			llm.AssistantMessage("ok 3"),
+		)
+		second, err := pruner.Compact(context.Background(), agent.CompactionRequest{
+			Trigger:  agent.CompactionProactive,
+			Messages: grown,
+		})
+		if err != nil || !second.Compacted {
+			t.Fatalf("second Compact = (%+v, %v), want Compacted=true", second, err)
+		}
+		if got := second.Messages[2].Content[0].(*llm.ToolResultPart).Text(); got != wantPlaceholder {
+			t.Fatalf("c0 placeholder rewritten to %q, want unchanged %q", got, wantPlaceholder)
+		}
+
+		// Reactive pass on already-pruned transcript returns Compacted=false (idempotent).
+		reactAgain, err := pruner.Compact(context.Background(), agent.CompactionRequest{
+			Trigger:  agent.CompactionReactive,
+			Messages: first.Messages,
+		})
+		if err != nil {
+			t.Fatalf("reactive again err: %v", err)
+		}
+		if reactAgain.Compacted {
+			t.Fatalf("expected reactive pass on already-pruned transcript to return Compacted=false, got %+v", reactAgain.Messages[2])
+		}
+
+		// In Chain(ToolPruner, SlidingWindow), already-pruned ToolPruner must not short-circuit SlidingWindow.
+		win, err := compaction.NewSlidingWindow(compaction.SlidingWindowConfig{MaxTurns: 1})
+		if err != nil {
+			t.Fatalf("NewSlidingWindow: %v", err)
+		}
+		chain, err := compaction.NewChain(compaction.ChainConfig{
+			Stages:       []agent.Compactor{pruner, win},
+			TargetTokens: 800,
+		})
+		if err != nil {
+			t.Fatalf("NewChain: %v", err)
+		}
+		chainRes, err := chain.Compact(context.Background(), agent.CompactionRequest{
+			Trigger:  agent.CompactionReactive,
+			Messages: first.Messages,
+		})
+		if err != nil || !chainRes.Compacted {
+			t.Fatalf("chain reactive on already-pruned = (%+v, %v), want SlidingWindow to trim", chainRes, err)
+		}
+		if len(chainRes.Messages) != 2 || chainRes.Messages[0].Text() != "turn 1" {
+			t.Fatalf("expected SlidingWindow to keep turn 1 only, got %+v", chainRes.Messages)
+		}
+	})
+
+	t.Run("reactive overflow falls back to pruning oversized newest tool result when nothing older is eligible", func(t *testing.T) {
+		t.Parallel()
+
+		msgs := []llm.Message{
+			llm.UserMessage("inspect huge file"),
+			llm.AssistantMessageWithParts(llm.NewToolCallPart(llm.ToolCall{CallID: "c-big", Name: "read_file", Input: json.RawMessage(`{}`)})),
+			llm.ToolResultsMessage(llm.ToolResult{CallID: "c-big", Name: "read_file", Content: []llm.Part{llm.NewTextPart(strings.Repeat("z", 4000))}}),
+		}
+		pruner, err := compaction.NewToolPruner(compaction.ToolPrunerConfig{
+			HighWatermarkTokens: 100,
+			LowWatermarkTokens:  50,
+		})
+		if err != nil {
+			t.Fatalf("NewToolPruner: %v", err)
+		}
+
+		// Proactive still protects the newest tool output.
+		proRes, err := pruner.Compact(context.Background(), agent.CompactionRequest{
+			Trigger:  agent.CompactionProactive,
+			Messages: msgs,
+		})
+		if err != nil || proRes.Compacted {
+			t.Fatalf("proactive single huge output = (%+v, %v), want Compacted=false (protected)", proRes, err)
+		}
+
+		// Reactive overflow falls back to pruning the oversized newest result.
+		reactRes, err := pruner.Compact(context.Background(), agent.CompactionRequest{
+			Trigger:  agent.CompactionReactive,
+			Messages: msgs,
+		})
+		if err != nil || !reactRes.Compacted {
+			t.Fatalf("reactive single huge output = (%+v, %v), want Compacted=true", reactRes, err)
+		}
+		if err := llm.ValidateTranscript(reactRes.Messages); err != nil {
+			t.Fatalf("ValidateTranscript: %v", err)
+		}
+		if got := reactRes.Messages[2].Content[0].(*llm.ToolResultPart).Text(); got != "[pruned tool output: read_file (4000 bytes)]" {
+			t.Fatalf("reactive newest placeholder = %q", got)
+		}
+	})
 }

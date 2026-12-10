@@ -97,9 +97,11 @@ func (w *SlidingWindow) Compact(ctx context.Context, req agent.CompactionRequest
 			}
 			keepStart++
 		}
-	} else if keepStart == 0 && req.Trigger == agent.CompactionReactive && w.maxTurns == 0 {
-		// No explicit bound or ContextWindow was available on a reactive overflow;
-		// drop the oldest turn so the retry can shrink.
+	}
+	if keepStart == 0 && req.Trigger == agent.CompactionReactive {
+		// Provider reported context overflow even though turn/token estimates
+		// did not select a cut; drop the oldest complete turn so the reactive
+		// retry can shrink.
 		keepStart = 1
 	}
 
