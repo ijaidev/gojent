@@ -42,8 +42,8 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
     instructions and whole turns.
   - `compaction.Summarizer` (`NewSummarizer`, `SummarizerConfig`) for
     pluggable-model LLM summarization of older turns with bounded transcript
-    windowing, untrusted-transcript isolation, response validation, and usage
-    reporting.
+    windowing, untrusted-transcript prompt-injection mitigation framing,
+    response validation, and usage reporting.
   - `compaction.Chain` (`NewChain`, `ChainConfig`) for ordered multi-stage
     compaction with `TargetTokens` / `TargetFraction` short-circuiting and
     usage aggregation.
