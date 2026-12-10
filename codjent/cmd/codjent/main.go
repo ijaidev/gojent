@@ -91,13 +91,15 @@ func newService(ctx context.Context, cfg config.Config) (*app.Service, *catalog.
 	}
 
 	service, err := app.New(app.Config{
-		Store:             store,
-		Models:            providerCatalog,
-		Workspace:         cfg.Workspace,
-		DefaultProvider:   cfg.Provider,
-		DefaultModel:      cfg.Model,
-		DefaultAccessMode: cfg.AccessMode,
-		MaxSteps:          cfg.MaxSteps,
+		Store:              store,
+		Checkpoints:        store,
+		Models:             providerCatalog,
+		Workspace:          cfg.Workspace,
+		DefaultProvider:    cfg.Provider,
+		DefaultModel:       cfg.Model,
+		DefaultAccessMode:  cfg.AccessMode,
+		MaxSteps:           cfg.MaxSteps,
+		DisableAutoCompact: !cfg.AutoCompact,
 	})
 	if err != nil {
 		return nil, nil, errors.Join(fmt.Errorf("create service: %w", err), store.Close())

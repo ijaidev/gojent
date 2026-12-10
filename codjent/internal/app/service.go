@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ijaidev/gojent/codjent/internal/provider"
+	"github.com/ijaidev/gojent/compaction"
 	"github.com/ijaidev/gojent/core/llm"
 	"github.com/ijaidev/gojent/core/tool"
 	"github.com/ijaidev/gojent/tools/exec"
@@ -26,28 +27,32 @@ Use the available file tools to inspect and edit code. Use execute_command to ru
 
 // Config configures a codjent application service.
 type Config struct {
-	Store             Store
-	Models            provider.ModelSource
-	Workspace         string
-	Instructions      string
-	DefaultProvider   string
-	DefaultModel      string
-	DefaultAccessMode AccessMode
-	MaxSteps          int
+	Store              Store
+	Checkpoints        compaction.CheckpointStore
+	Models             provider.ModelSource
+	Workspace          string
+	Instructions       string
+	DefaultProvider    string
+	DefaultModel       string
+	DefaultAccessMode  AccessMode
+	MaxSteps           int
+	DisableAutoCompact bool
 }
 
 // Service owns threads, runs, approvals, and the agent loop.
 type Service struct {
 	store              Store
+	checkpoints        compaction.CheckpointStore
 	models             provider.ModelSource
 	workspace          string
 	instructions       string
 	customInstructions bool
 
-	defaultProvider   string
-	defaultModel      string
-	defaultAccessMode AccessMode
-	maxSteps          int
+	defaultProvider    string
+	defaultModel       string
+	defaultAccessMode  AccessMode
+	maxSteps           int
+	disableAutoCompact bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -165,9 +170,19 @@ func New(cfg Config) (*Service, error) {
 	instructions := strings.TrimSpace(cfg.Instructions)
 	customInstructions := instructions != ""
 
+	checkpoints := cfg.Checkpoints
+	if checkpoints == nil {
+		if storeCP, ok := cfg.Store.(compaction.CheckpointStore); ok {
+			checkpoints = storeCP
+		} else {
+			checkpoints = compaction.NewMemoryCheckpointStore()
+		}
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{
 		store:              cfg.Store,
+		checkpoints:        checkpoints,
 		models:             cfg.Models,
 		workspace:          workspace,
 		instructions:       instructions,
@@ -176,6 +191,7 @@ func New(cfg Config) (*Service, error) {
 		defaultModel:       defaultModel,
 		defaultAccessMode:  accessMode,
 		maxSteps:           maxSteps,
+		disableAutoCompact: cfg.DisableAutoCompact,
 		ctx:                ctx,
 		cancel:             cancel,
 		runs:               make(map[string]*run),

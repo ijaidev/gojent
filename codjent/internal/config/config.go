@@ -19,6 +19,9 @@ import (
 // DefaultMaxSteps is the default ReAct step limit. Zero means unlimited.
 const DefaultMaxSteps = 0
 
+// DefaultAutoCompact is the default automatic context compaction setting.
+const DefaultAutoCompact = true
+
 // Config is the fully resolved runtime configuration.
 type Config struct {
 	DataDir      string
@@ -28,6 +31,7 @@ type Config struct {
 	GoogleModels []string
 	MaxSteps     int
 	AccessMode   app.AccessMode
+	AutoCompact  bool
 }
 
 // Load reads configuration from the environment and applies defaults.
@@ -45,6 +49,7 @@ func Load() (Config, error) {
 		GoogleModels: splitCSV(os.Getenv("CODJENT_GOOGLE_MODELS")),
 		MaxSteps:     DefaultMaxSteps,
 		AccessMode:   app.AccessMode(envOr("CODJENT_ACCESS_MODE", string(app.DefaultAccessMode))),
+		AutoCompact:  DefaultAutoCompact,
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("CODJENT_MAX_STEPS")); raw != "" {
@@ -53,6 +58,13 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("config: CODJENT_MAX_STEPS: %w", err)
 		}
 		cfg.MaxSteps = n
+	}
+	if raw := strings.TrimSpace(os.Getenv("CODJENT_AUTO_COMPACT")); raw != "" {
+		enabled, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("config: CODJENT_AUTO_COMPACT: %w", err)
+		}
+		cfg.AutoCompact = enabled
 	}
 	if len(cfg.GoogleModels) == 0 {
 		cfg.GoogleModels = nil
@@ -79,6 +91,7 @@ func Parse(args []string, output io.Writer) (Config, error) {
 	fs.StringVar(&models, "google-models", models, "comma-separated Google model IDs")
 	fs.IntVar(&cfg.MaxSteps, "max-steps", cfg.MaxSteps, "maximum ReAct steps per run (0 = unlimited)")
 	fs.StringVar(&accessMode, "access-mode", accessMode, "default access mode: ask or full")
+	fs.BoolVar(&cfg.AutoCompact, "auto-compact", cfg.AutoCompact, "automatically compact long conversation context during runs")
 
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
