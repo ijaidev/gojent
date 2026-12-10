@@ -1246,6 +1246,242 @@ func TestCheckpoint_StaleOffsetAndEdgeCases(t *testing.T) {
 		}
 		assertMessageTexts(t, "kept newer checkpoint", mustLoad(t, wrapped, sess), []string{"newer-summary-4"})
 	})
+
+	t.Run("recreated session growing to stale checkpoint offset ignores stale checkpoint via prefix hash", func(t *testing.T) {
+		t.Parallel()
+		oldBase := session.NewMemory()
+		checkpoints := compaction.NewMemoryCheckpointStore()
+		oldWrapped, err := compaction.WrapStore(oldBase, checkpoints)
+		if err != nil {
+			t.Fatalf("WrapStore(oldBase): %v", err)
+		}
+		if err := oldWrapped.Append(ctx, sess, llm.UserMessage("old-u0"), llm.AssistantMessage("old-a0")); err != nil {
+			t.Fatalf("Append old: %v", err)
+		}
+		inner := agent.CompactorFunc(func(_ context.Context, req agent.CompactionRequest) (agent.CompactionResult, error) {
+			return agent.CompactionResult{
+				Compacted: true,
+				Messages:  []llm.Message{llm.UserMessage("summary:" + req.Messages[0].Text())},
+			}, nil
+		})
+		oldCompactor, err := oldWrapped.Compactor(inner)
+		if err != nil {
+			t.Fatalf("oldWrapped.Compactor: %v", err)
+		}
+		if _, err := oldCompactor.Compact(ctx, agent.CompactionRequest{
+			Messages: mustLoad(t, oldWrapped, sess),
+			Session:  &sess,
+		}); err != nil {
+			t.Fatalf("Compact old: %v", err)
+		}
+		cpOld, ok, err := checkpoints.LoadCheckpoint(ctx, sess)
+		if err != nil || !ok || cpOld.Offset != 2 || cpOld.PrefixHash == "" {
+			t.Fatalf("LoadCheckpoint old = (%+v, %v, %v), want Offset 2 with non-empty PrefixHash", cpOld, ok, err)
+		}
+
+		// Simulate raw session deletion/recreation with the same session key and checkpoint store.
+		newBase := session.NewMemory()
+		newWrapped, err := compaction.WrapStore(newBase, checkpoints)
+		if err != nil {
+			t.Fatalf("WrapStore(newBase): %v", err)
+		}
+		if err := newWrapped.Append(ctx, sess, llm.UserMessage("new-u0"), llm.AssistantMessage("new-a0")); err != nil {
+			t.Fatalf("Append new: %v", err)
+		}
+
+		// Raw length equals cpOld.Offset (2), but prefix hash differs: Load must ignore stale checkpoint.
+		assertMessageTexts(t, "recreated session load", mustLoad(t, newWrapped, sess), []string{"new-u0", "new-a0"})
+
+		// A new compaction on the recreated session replaces the stale equal-offset checkpoint.
+		newCompactor, err := newWrapped.Compactor(inner)
+		if err != nil {
+			t.Fatalf("newWrapped.Compactor: %v", err)
+		}
+		if _, err := newCompactor.Compact(ctx, agent.CompactionRequest{
+			Messages: mustLoad(t, newWrapped, sess),
+			Session:  &sess,
+		}); err != nil {
+			t.Fatalf("Compact new: %v", err)
+		}
+		assertMessageTexts(t, "recreated session compacted", mustLoad(t, newWrapped, sess), []string{"summary:new-u0"})
+	})
+
+	t.Run("concurrent append after request formation is preserved and not swallowed by checkpoint", func(t *testing.T) {
+		t.Parallel()
+		base := session.NewMemory()
+		checkpoints := compaction.NewMemoryCheckpointStore()
+		wrapped, err := compaction.WrapStore(base, checkpoints)
+		if err != nil {
+			t.Fatalf("WrapStore: %v", err)
+		}
+		if err := wrapped.Append(ctx, sess, llm.UserMessage("u0"), llm.AssistantMessage("a0")); err != nil {
+			t.Fatalf("Append initial: %v", err)
+		}
+
+		// Request formed when raw had [u0, a0].
+		reqMsgs := mustLoad(t, wrapped, sess)
+		// Another run appends [u1, a1] concurrently before Compact reads raw store.
+		if err := wrapped.Append(ctx, sess, llm.UserMessage("u1"), llm.AssistantMessage("a1")); err != nil {
+			t.Fatalf("Append concurrent: %v", err)
+		}
+
+		inner := agent.CompactorFunc(func(_ context.Context, req agent.CompactionRequest) (agent.CompactionResult, error) {
+			return agent.CompactionResult{
+				Compacted: true,
+				Messages:  []llm.Message{llm.UserMessage(fmt.Sprintf("summary-%d", len(req.Messages)))},
+			}, nil
+		})
+		compactor, err := wrapped.Compactor(inner)
+		if err != nil {
+			t.Fatalf("Compactor: %v", err)
+		}
+		if _, err := compactor.Compact(ctx, agent.CompactionRequest{
+			Messages: reqMsgs,
+			Session:  &sess,
+		}); err != nil {
+			t.Fatalf("Compact 1: %v", err)
+		}
+
+		cp, ok, err := checkpoints.LoadCheckpoint(ctx, sess)
+		if err != nil || !ok || cp.Offset != 2 {
+			t.Fatalf("LoadCheckpoint 1 = (%+v, %v, %v), want Offset 2", cp, ok, err)
+		}
+		assertMessageTexts(t, "concurrent messages preserved after first compact", mustLoad(t, wrapped, sess), []string{
+			"summary-2", "u1", "a1",
+		})
+
+		// Repeat from an existing checkpoint: request sees [summary-2, u1, a1], then concurrent u2 arrives.
+		reqMsgs2 := mustLoad(t, wrapped, sess)
+		if err := wrapped.Append(ctx, sess, llm.UserMessage("u2")); err != nil {
+			t.Fatalf("Append concurrent 2: %v", err)
+		}
+		if _, err := compactor.Compact(ctx, agent.CompactionRequest{
+			Messages: reqMsgs2,
+			Session:  &sess,
+		}); err != nil {
+			t.Fatalf("Compact 2: %v", err)
+		}
+		cp2, ok, err := checkpoints.LoadCheckpoint(ctx, sess)
+		if err != nil || !ok || cp2.Offset != 4 {
+			t.Fatalf("LoadCheckpoint 2 = (%+v, %v, %v), want Offset 4", cp2, ok, err)
+		}
+		assertMessageTexts(t, "concurrent message preserved after re-compact", mustLoad(t, wrapped, sess), []string{
+			"summary-3", "u2",
+		})
+	})
+
+	t.Run("separate compactor instances sharing MemoryCheckpointStore reject stale and equal-offset overwrites", func(t *testing.T) {
+		t.Parallel()
+		base := session.NewMemory()
+		checkpoints := compaction.NewMemoryCheckpointStore()
+		wrapped, err := compaction.WrapStore(base, checkpoints)
+		if err != nil {
+			t.Fatalf("WrapStore: %v", err)
+		}
+		if err := wrapped.Append(ctx, sess, llm.UserMessage("u0"), llm.AssistantMessage("a0")); err != nil {
+			t.Fatalf("Append initial: %v", err)
+		}
+
+		slowStarted := make(chan struct{})
+		releaseSlow := make(chan struct{})
+		compactorA, err := compaction.NewCheckpointingCompactor(base, checkpoints, agent.CompactorFunc(func(context.Context, agent.CompactionRequest) (agent.CompactionResult, error) {
+			close(slowStarted)
+			<-releaseSlow
+			return agent.CompactionResult{
+				Compacted: true,
+				Messages:  []llm.Message{llm.UserMessage("slow-equal-summary")},
+			}, nil
+		}))
+		if err != nil {
+			t.Fatalf("NewCheckpointingCompactor A: %v", err)
+		}
+		compactorB, err := compaction.NewCheckpointingCompactor(base, checkpoints, agent.CompactorFunc(func(context.Context, agent.CompactionRequest) (agent.CompactionResult, error) {
+			return agent.CompactionResult{
+				Compacted: true,
+				Messages:  []llm.Message{llm.UserMessage("winner-equal-summary")},
+			}, nil
+		}))
+		if err != nil {
+			t.Fatalf("NewCheckpointingCompactor B: %v", err)
+		}
+
+		initialMsgs := mustLoad(t, wrapped, sess)
+		slowDone := make(chan error, 1)
+		go func() {
+			_, err := compactorA.Compact(ctx, agent.CompactionRequest{
+				Messages: initialMsgs,
+				Session:  &sess,
+			})
+			slowDone <- err
+		}()
+
+		<-slowStarted
+		if _, err := compactorB.Compact(ctx, agent.CompactionRequest{
+			Messages: initialMsgs,
+			Session:  &sess,
+		}); err != nil {
+			t.Fatalf("compactorB.Compact: %v", err)
+		}
+		close(releaseSlow)
+		if err := <-slowDone; err != nil {
+			t.Fatalf("compactorA.Compact: %v", err)
+		}
+
+		// Equal-offset late finisher must not clobber the already-saved checkpoint.
+		assertMessageTexts(t, "equal-offset winner preserved", mustLoad(t, wrapped, sess), []string{"winner-equal-summary"})
+	})
+
+	t.Run("Store.Load rejects invalid checkpoint transcript from custom CheckpointStore", func(t *testing.T) {
+		t.Parallel()
+		var typedNilText *llm.TextPart
+		invalidCheckpoints := []struct {
+			name string
+			msgs []llm.Message
+		}{
+			{
+				name: "typed nil part",
+				msgs: []llm.Message{{Role: llm.RoleUser, Content: []llm.Part{typedNilText}}},
+			},
+			{
+				name: "orphaned tool result",
+				msgs: []llm.Message{
+					llm.ToolResultsMessage(llm.ToolResult{CallID: "missing", Name: "read", Content: []llm.Part{llm.NewTextPart("ok")}}),
+				},
+			},
+			{
+				name: "unresolved trailing tool call",
+				msgs: []llm.Message{
+					llm.UserMessage("hi"),
+					llm.AssistantMessageWithParts(llm.NewToolCallPart(llm.ToolCall{CallID: "c1", Name: "read", Input: json.RawMessage(`{}`)})),
+				},
+			},
+		}
+
+		for _, tc := range invalidCheckpoints {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				base := session.NewMemory()
+				if err := base.Append(ctx, sess, llm.UserMessage("u0"), llm.AssistantMessage("a0")); err != nil {
+					t.Fatalf("Append: %v", err)
+				}
+				cpStore := &stubCheckpointStore{
+					loadFn: func(context.Context, session.Session) (compaction.Checkpoint, bool, error) {
+						return compaction.Checkpoint{
+							Offset:   2,
+							Messages: tc.msgs,
+						}, true, nil
+					},
+				}
+				wrapped, err := compaction.WrapStore(base, cpStore)
+				if err != nil {
+					t.Fatalf("WrapStore: %v", err)
+				}
+				if _, err := wrapped.Load(ctx, sess); !errors.Is(err, compaction.ErrInvalidCheckpoint) {
+					t.Fatalf("Load err = %v, want ErrInvalidCheckpoint", err)
+				}
+			})
+		}
+	})
 }
 
 func TestCheckpoint_JSONRoundTripAndDeepClone(t *testing.T) {
@@ -1278,7 +1514,8 @@ func TestCheckpoint_JSONRoundTripAndDeepClone(t *testing.T) {
 	})
 
 	cp := compaction.Checkpoint{
-		Offset: 6,
+		Offset:     6,
+		PrefixHash: "0123456789abcdef",
 		Messages: []llm.Message{
 			llm.UserMessage("summary of earlier turns"),
 			assistant,
@@ -1298,10 +1535,13 @@ func TestCheckpoint_JSONRoundTripAndDeepClone(t *testing.T) {
 	if _, ok := rawMap["offset"]; !ok {
 		t.Errorf("JSON missing snake_case key \"offset\": %s", rawJSON)
 	}
+	if _, ok := rawMap["prefix_hash"]; !ok {
+		t.Errorf("JSON missing snake_case key \"prefix_hash\": %s", rawJSON)
+	}
 	if _, ok := rawMap["messages"]; !ok {
 		t.Errorf("JSON missing snake_case key \"messages\": %s", rawJSON)
 	}
-	if len(rawMap) != 2 {
+	if len(rawMap) != 3 {
 		t.Errorf("unexpected JSON keys in %s", rawJSON)
 	}
 
@@ -1309,7 +1549,7 @@ func TestCheckpoint_JSONRoundTripAndDeepClone(t *testing.T) {
 	if err := json.Unmarshal(rawJSON, &decoded); err != nil {
 		t.Fatalf("json.Unmarshal(Checkpoint): %v", err)
 	}
-	if decoded.Offset != 6 || len(decoded.Messages) != 3 {
+	if decoded.Offset != 6 || decoded.PrefixHash != "0123456789abcdef" || len(decoded.Messages) != 3 {
 		t.Fatalf("decoded = %+v", decoded)
 	}
 	if err := llm.ValidateTranscript(decoded.Messages); err != nil {

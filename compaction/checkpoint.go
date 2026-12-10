@@ -1,7 +1,10 @@
 package compaction
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"sync"
@@ -35,6 +38,10 @@ type Checkpoint struct {
 	// Offset is the number of raw messages in the underlying session.Store
 	// covered by Messages.
 	Offset int `json:"offset"`
+	// PrefixHash optionally binds the checkpoint to the canonical content hash
+	// of raw[:Offset] so a deleted and recreated session cannot resurrect a
+	// stale checkpoint.
+	PrefixHash string `json:"prefix_hash,omitempty"`
 	// Messages is the compacted transcript materialized in place of
 	// raw[:Offset].
 	Messages []llm.Message `json:"messages"`
@@ -65,13 +72,33 @@ func keyOf(sess session.Session) sessionKey {
 type MemoryCheckpointStore struct {
 	mu          sync.RWMutex
 	checkpoints map[sessionKey]Checkpoint
+	locks       *sessionLocks
 }
 
 // NewMemoryCheckpointStore constructs an empty in-memory CheckpointStore.
 func NewMemoryCheckpointStore() *MemoryCheckpointStore {
 	return &MemoryCheckpointStore{
 		checkpoints: make(map[sessionKey]Checkpoint),
+		locks:       newSessionLocks(),
 	}
+}
+
+func (m *MemoryCheckpointStore) sessionLocks() *sessionLocks {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	locks := m.locks
+	m.mu.RUnlock()
+	if locks != nil {
+		return locks
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.locks == nil {
+		m.locks = newSessionLocks()
+	}
+	return m.locks
 }
 
 // LoadCheckpoint implements CheckpointStore.
@@ -122,6 +149,9 @@ func (m *MemoryCheckpointStore) SaveCheckpoint(ctx context.Context, sess session
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if m.checkpoints == nil {
 		m.checkpoints = make(map[sessionKey]Checkpoint)
 	}
@@ -147,6 +177,7 @@ func WrapStore(base session.Store, checkpoints CheckpointStore) (*Store, error) 
 	if isNilValue(base) {
 		return nil, ErrNilStore
 	}
+	locks := resolveSessionLocks(base, checkpoints)
 	base = unwrapBaseStore(base)
 	if isNilValue(base) {
 		return nil, ErrNilStore
@@ -157,7 +188,7 @@ func WrapStore(base session.Store, checkpoints CheckpointStore) (*Store, error) 
 	return &Store{
 		base:        base,
 		checkpoints: checkpoints,
-		locks:       newSessionLocks(),
+		locks:       locks,
 	}, nil
 }
 
@@ -194,6 +225,19 @@ func (s *Store) Load(ctx context.Context, sess session.Session) ([]llm.Message, 
 	}
 	if !ok || cp.Offset <= 0 || cp.Offset > len(raw) || len(cp.Messages) == 0 {
 		return raw, nil
+	}
+	if err := validateCheckpointMessages(cp.Messages); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidCheckpoint, err)
+	}
+	if cp.PrefixHash != "" {
+		rawHash, hashErr := hashMessages(raw[:cp.Offset])
+		if hashErr != nil {
+			return nil, fmt.Errorf("compaction: hash raw prefix: %w", hashErr)
+		}
+		if rawHash != cp.PrefixHash {
+			// Underlying session history was reset or reused; ignore stale checkpoint.
+			return raw, nil
+		}
 	}
 
 	tail := raw[cp.Offset:]
@@ -251,7 +295,7 @@ type CheckpointingCompactor struct {
 // base must be the underlying raw session.Store (if a wrapped *Store is passed,
 // its underlying raw store is used automatically).
 func NewCheckpointingCompactor(base session.Store, checkpoints CheckpointStore, inner agent.Compactor) (*CheckpointingCompactor, error) {
-	return newCheckpointingCompactor(base, checkpoints, inner, newSessionLocks())
+	return newCheckpointingCompactor(base, checkpoints, inner, resolveSessionLocks(base, checkpoints))
 }
 
 func newCheckpointingCompactor(base session.Store, checkpoints CheckpointStore, inner agent.Compactor, locks *sessionLocks) (*CheckpointingCompactor, error) {
@@ -307,7 +351,10 @@ func (c *CheckpointingCompactor) Compact(ctx context.Context, req agent.Compacti
 		return agent.CompactionResult{}, err
 	}
 
-	var rawOffset int
+	var (
+		rawOffset  int
+		prefixHash string
+	)
 	if hasSess {
 		raw, loadErr := c.base.Load(ctx, sess)
 		if loadErr != nil {
@@ -316,7 +363,21 @@ func (c *CheckpointingCompactor) Compact(ctx context.Context, req agent.Compacti
 		if err := ctx.Err(); err != nil {
 			return agent.CompactionResult{}, err
 		}
-		rawOffset = len(raw)
+		existing, hasExisting, cpErr := c.checkpoints.LoadCheckpoint(ctx, sess)
+		if cpErr != nil {
+			return agent.CompactionResult{}, cpErr
+		}
+		if err := ctx.Err(); err != nil {
+			return agent.CompactionResult{}, err
+		}
+		rawOffset = resolveRawOffset(raw, req.Messages, existing, hasExisting)
+		if rawOffset > 0 {
+			var hashErr error
+			prefixHash, hashErr = hashMessages(raw[:rawOffset])
+			if hashErr != nil {
+				return agent.CompactionResult{}, fmt.Errorf("compaction: hash raw prefix: %w", hashErr)
+			}
+		}
 	}
 
 	innerReq := agent.CompactionRequest{
@@ -349,8 +410,9 @@ func (c *CheckpointingCompactor) Compact(ctx context.Context, req agent.Compacti
 	cloned := llm.CloneMessages(res.Messages)
 	if hasSess && rawOffset > 0 {
 		if saveErr := c.saveCheckpoint(ctx, sess, Checkpoint{
-			Offset:   rawOffset,
-			Messages: llm.CloneMessages(cloned),
+			Offset:     rawOffset,
+			PrefixHash: prefixHash,
+			Messages:   llm.CloneMessages(cloned),
 		}); saveErr != nil {
 			return agent.CompactionResult{Usage: res.Usage}, saveErr
 		}
@@ -374,14 +436,14 @@ func (c *CheckpointingCompactor) saveCheckpoint(ctx context.Context, sess sessio
 	if err != nil {
 		return err
 	}
-	if ok && existing.Offset > cp.Offset {
+	if ok && existing.Offset >= cp.Offset {
 		raw, err := c.base.Load(ctx, sess)
 		if err != nil {
 			return err
 		}
-		if existing.Offset <= len(raw) {
-			// A newer concurrent compaction already checkpointed further along
-			// the same raw transcript; avoid regressing the checkpoint offset.
+		if existing.Offset <= len(raw) && checkpointMatchesPrefix(existing, raw) {
+			// A newer or equal-offset concurrent compaction already checkpointed
+			// this raw transcript prefix; avoid regressing or clobbering it.
 			return nil
 		}
 	}
@@ -416,9 +478,97 @@ func resolveCompactionSession(ctx context.Context, reqSession *session.Session) 
 
 func cloneCheckpoint(cp Checkpoint) Checkpoint {
 	return Checkpoint{
-		Offset:   cp.Offset,
-		Messages: llm.CloneMessages(cp.Messages),
+		Offset:     cp.Offset,
+		PrefixHash: cp.PrefixHash,
+		Messages:   llm.CloneMessages(cp.Messages),
 	}
+}
+
+func hashMessages(messages []llm.Message) (string, error) {
+	h := sha256.New()
+	for i := range messages {
+		encoded, err := llm.MarshalMessage(messages[i])
+		if err != nil {
+			return "", err
+		}
+		_, _ = fmt.Fprintf(h, "%d:", len(encoded))
+		_, _ = h.Write(encoded)
+		_, _ = h.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func checkpointMatchesPrefix(cp Checkpoint, raw []llm.Message) bool {
+	if cp.Offset <= 0 || cp.Offset > len(raw) {
+		return false
+	}
+	if cp.PrefixHash == "" {
+		return true
+	}
+	got, err := hashMessages(raw[:cp.Offset])
+	return err == nil && got == cp.PrefixHash
+}
+
+type checkpointLocker interface {
+	sessionLocks() *sessionLocks
+}
+
+func resolveSessionLocks(base session.Store, checkpoints CheckpointStore) *sessionLocks {
+	if locker, ok := checkpoints.(checkpointLocker); ok {
+		if locks := locker.sessionLocks(); locks != nil {
+			return locks
+		}
+	}
+	if wrapped, ok := base.(*Store); ok && wrapped != nil && wrapped.locks != nil && wrapped.checkpoints == checkpoints {
+		return wrapped.locks
+	}
+	return newSessionLocks()
+}
+
+// resolveRawOffset maps reqMessages back to the exact prefix length of raw
+// covered by the compaction request, preventing concurrently appended messages
+// beyond reqMessages from being skipped by the saved checkpoint.
+func resolveRawOffset(raw, reqMessages []llm.Message, existing Checkpoint, hasExisting bool) int {
+	if len(raw) == 0 || len(reqMessages) == 0 {
+		return 0
+	}
+	if hasExisting && existing.Offset > 0 && existing.Offset <= len(raw) && checkpointMatchesPrefix(existing, raw) {
+		if len(existing.Messages) > 0 && len(reqMessages) >= len(existing.Messages) && messagesEqual(reqMessages[:len(existing.Messages)], existing.Messages) {
+			tail := reqMessages[len(existing.Messages):]
+			return existing.Offset + commonPrefixLen(raw[existing.Offset:], tail)
+		}
+	}
+	return commonPrefixLen(raw, reqMessages)
+}
+
+func commonPrefixLen(a, b []llm.Message) int {
+	limit := min(len(a), len(b))
+	matched := 0
+	for matched < limit {
+		if !messageEqual(a[matched], b[matched]) {
+			break
+		}
+		matched++
+	}
+	return matched
+}
+
+func messagesEqual(a, b []llm.Message) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !messageEqual(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func messageEqual(a, b llm.Message) bool {
+	ea, errA := llm.MarshalMessage(a)
+	eb, errB := llm.MarshalMessage(b)
+	return errA == nil && errB == nil && bytes.Equal(ea, eb)
 }
 
 func validateCheckpoint(cp Checkpoint) error {
