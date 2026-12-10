@@ -15,7 +15,7 @@ export const GET: APIRoute = async ({ site }) => {
     '',
     '> A small, strongly typed, standard-library-first agent runtime for Go with one streaming-first execution loop, typed tools, provider-neutral messages, and fail-closed tool policies.',
     '',
-    'Gojent has zero third-party dependencies in its root module (`core/agent`, `core/llm`, `core/tool`, `core/session`, `tools`, `providers/mockllm`). Model adapters (`providers/google`, `providers/openai`, `providers/anthropic`), durable stores (`stores/sqlite`, `stores/postgres`), the `mcp` client, and `telemetry` (OpenTelemetry GenAI instrumentation) live in independent child Go modules.',
+    'Gojent has zero third-party dependencies in its root module (`core/agent`, `core/llm`, `core/tool`, `core/session`, `compaction`, `tools`, `providers/mockllm`). Model adapters (`providers/google`, `providers/openai`, `providers/anthropic`), durable stores (`stores/sqlite`, `stores/postgres`), the `mcp` client, and `telemetry` (OpenTelemetry GenAI instrumentation) live in independent child Go modules.',
     '',
     'Status: Pre-1.0 beta (`v0.x`). Minor releases before `v1.0.0` may introduce breaking changes; pin explicit module versions in `go.mod` and check `CHANGELOG.md`.',
     '',

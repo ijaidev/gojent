@@ -95,7 +95,7 @@ interface ModuleRow {
 const MODULES: ModuleRow[] = [
   {
     module: 'github.com/ijaidev/gojent',
-    role: 'core/agent, core/llm, core/tool, core/session, tools, providers/mockllm',
+    role: 'core/agent, core/llm, core/tool, core/session, compaction, tools, providers/mockllm',
     posture: 'stdlib-only (0 requires)',
     isRoot: true,
     docHref: '/docs/quickstart',
@@ -380,6 +380,7 @@ const MODULES: ModuleRow[] = [
             The root <code class="rounded-[var(--radius-sm)] border border-border bg-code px-1.5 py-0.5 text-sm text-ink" translate="no">go.mod</code>
             declares only <code class="rounded-[var(--radius-sm)] border border-border bg-code px-1.5 py-0.5 text-sm text-ink" translate="no">go 1.25.5</code>.
             Every package under <code class="rounded-[var(--radius-sm)] border border-border bg-code px-1.5 py-0.5 text-sm text-ink" translate="no">core/*</code>,
+            <code class="rounded-[var(--radius-sm)] border border-border bg-code px-1.5 py-0.5 text-sm text-ink" translate="no">compaction</code>,
             <code class="rounded-[var(--radius-sm)] border border-border bg-code px-1.5 py-0.5 text-sm text-ink" translate="no">tools/*</code>,
             and <code class="rounded-[var(--radius-sm)] border border-border bg-code px-1.5 py-0.5 text-sm text-ink" translate="no">providers/mockllm</code>
             depends exclusively on the Go standard library.

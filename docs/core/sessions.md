@@ -81,4 +81,12 @@ func main() {
 }
 ```
 
-See [Session Stores](/docs/modules/stores) for `stores/sqlite` and `stores/postgres` configuration, or [pkg.go.dev](https://pkg.go.dev/github.com/ijaidev/gojent/core/session) for full API details.
+## Non-destructive compaction checkpoints
+
+`core/session.Store` stays strictly append-only with its two-method contract (`Load` and `Append`). When long-running conversations need cross-run context compaction without rewriting or deleting raw audit transcripts, layer [`compaction.WrapStore`](https://pkg.go.dev/github.com/ijaidev/gojent/compaction#WrapStore) and a `compaction.CheckpointStore` over any `session.Store` (`session.Memory`, `stores/sqlite`, or `stores/postgres`) and pair it with `(*compaction.Store).Compactor(inner)`:
+
+- `Append` forwards every new message directly to the underlying store untouched.
+- `Load` reads the raw transcript and materializes the latest valid `compaction.Checkpoint` prefix followed by raw messages appended after `Checkpoint.Offset`.
+- Checkpoints stay isolated by both `Session.ID` and `Session.ResourceID`, record atomically only after successful compaction, and bind a canonical `PrefixHash` so reused or truncated session IDs never resurrect stale state.
+
+See [Context Compaction](/docs/core/compaction) for runnable checkpointing examples, [Session Stores](/docs/modules/stores) for `stores/sqlite` and `stores/postgres` configuration, or [pkg.go.dev](https://pkg.go.dev/github.com/ijaidev/gojent/core/session) for full API details.
