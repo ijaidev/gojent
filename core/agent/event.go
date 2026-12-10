@@ -27,6 +27,24 @@ type StepStart struct {
 	Step int
 }
 
+// CompactionStart is emitted before a compactor runs.
+type CompactionStart struct {
+	Step           int
+	Trigger        CompactionTrigger
+	MessagesBefore int
+}
+
+// CompactionEnd is emitted exactly once for every CompactionStart.
+type CompactionEnd struct {
+	Step           int
+	Trigger        CompactionTrigger
+	MessagesBefore int
+	MessagesAfter  int
+	Compacted      bool
+	Usage          llm.Usage
+	Err            error
+}
+
 // MessageStart is emitted before streamed assistant output.
 type MessageStart struct {
 	Step int
@@ -116,19 +134,21 @@ type SubagentEvent struct {
 	Event        Event
 }
 
-func (RunStart) event()      {}
-func (StepStart) event()     {}
-func (MessageStart) event()  {}
-func (TextDelta) event()     {}
-func (ThinkingDelta) event() {}
-func (ToolCallDelta) event() {}
-func (MessageEnd) event()    {}
-func (ToolStart) event()     {}
-func (ToolUpdate) event()    {}
-func (ToolEnd) event()       {}
-func (StepEnd) event()       {}
-func (RunEnd) event()        {}
-func (SubagentEvent) event() {}
+func (RunStart) event()        {}
+func (StepStart) event()       {}
+func (CompactionStart) event() {}
+func (CompactionEnd) event()   {}
+func (MessageStart) event()    {}
+func (TextDelta) event()       {}
+func (ThinkingDelta) event()   {}
+func (ToolCallDelta) event()   {}
+func (MessageEnd) event()      {}
+func (ToolStart) event()       {}
+func (ToolUpdate) event()      {}
+func (ToolEnd) event()         {}
+func (StepEnd) event()         {}
+func (RunEnd) event()          {}
+func (SubagentEvent) event()   {}
 
 // Sink observes run events. Emit must not block indefinitely; use a buffered
 // channel or queue when forwarding events elsewhere.

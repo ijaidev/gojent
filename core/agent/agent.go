@@ -27,6 +27,7 @@ type Agent struct {
 	policy           Policy
 	approver         Approver
 	tracer           Tracer
+	compactor        Compactor
 	store            session.Store
 	budget           Budget
 	retry            RetryPolicy
@@ -62,6 +63,10 @@ type Config struct {
 	// Tracer observes run, model, and tool execution boundaries. A run
 	// tracer may override it.
 	Tracer Tracer
+	// Compactor optionally compacts the active conversation before model calls
+	// and on context-overflow errors. A run compactor may override it. It is
+	// not inherited across subagent boundaries.
+	Compactor Compactor
 	// Store persists conversations. The session identity remains per-run: a
 	// run without a Session fails with ErrSessionRequired.
 	Store session.Store
@@ -126,6 +131,7 @@ func New(cfg Config) (*Agent, error) {
 		policy:           cfg.Policy,
 		approver:         cfg.Approver,
 		tracer:           cfg.Tracer,
+		compactor:        cfg.Compactor,
 		store:            cfg.Store,
 		budget:           cfg.Budget,
 		retry:            cfg.Retry,

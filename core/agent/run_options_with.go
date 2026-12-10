@@ -243,3 +243,10 @@ func WithDisableTracerInheritance(disable bool) Option {
 		cfg.DisableTracerInheritance = disable
 	}
 }
+
+// WithCompactor overrides the compactor for one run.
+func WithCompactor(compactor Compactor) Option {
+	return func(cfg *RunOptions) {
+		cfg.Compactor = compactor
+	}
+}

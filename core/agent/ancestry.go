@@ -61,6 +61,16 @@ func withActiveCallID(ctx context.Context, callID string) context.Context {
 	return context.WithValue(ctx, runtimeContextKey{}, rt)
 }
 
+func withCompactionBudget(ctx context.Context) (context.Context, *budgetTracker) {
+	compactBudget := newBudgetTracker(nil, Budget{})
+	rt, ok := runtimeFromContext(ctx)
+	if !ok {
+		return ctx, compactBudget
+	}
+	rt.budget = compactBudget
+	return context.WithValue(ctx, runtimeContextKey{}, rt), compactBudget
+}
+
 func runtimeFromContext(ctx context.Context) (runRuntime, bool) {
 	if ctx == nil {
 		return runRuntime{}, false

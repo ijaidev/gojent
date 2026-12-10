@@ -24,6 +24,12 @@ func (*stubApprover) Approve(context.Context, agent.ToolRequest) (bool, error) {
 	return true, nil
 }
 
+type stubCompactor struct{}
+
+func (*stubCompactor) Compact(context.Context, agent.CompactionRequest) (agent.CompactionResult, error) {
+	return agent.CompactionResult{}, nil
+}
+
 func TestAgent_ApplyAgentOptions(t *testing.T) {
 	temperature := 0.4
 	maxTokens := 64
@@ -31,12 +37,14 @@ func TestAgent_ApplyAgentOptions(t *testing.T) {
 	model := &scriptModel{}
 	policy := &stubPolicy{}
 	approver := &stubApprover{}
+	compactor := &stubCompactor{}
 	store := &recordingStore{}
 	a := mustAgent(t, agent.Config{
 		Name:           "assistant",
 		Model:          model,
 		Policy:         policy,
 		Approver:       approver,
+		Compactor:      compactor,
 		Store:          store,
 		Budget:         agent.Budget{MaxSteps: 4, MaxToolCalls: 2, MaxTotalTokens: 100, MaxDuration: time.Minute},
 		Retry:          agent.RetryPolicy{MaxAttempts: 3, InitialDelay: time.Second, MaxDelay: time.Minute},
@@ -59,6 +67,9 @@ func TestAgent_ApplyAgentOptions(t *testing.T) {
 	}
 	if got.Approver != approver {
 		t.Errorf("Approver = %v, want the agent approver", got.Approver)
+	}
+	if got.Compactor != compactor {
+		t.Errorf("Compactor = %v, want the agent compactor", got.Compactor)
 	}
 	if got.Store != store {
 		t.Errorf("Store = %v, want the agent store", got.Store)
@@ -134,12 +145,14 @@ func TestAgent_ApplyAgentOptionsRunOverrides(t *testing.T) {
 	runModel := &scriptModel{}
 	runPolicy := &stubPolicy{}
 	runApprover := &stubApprover{}
+	runCompactor := &stubCompactor{}
 	runStore := &recordingStore{}
 	a := mustAgent(t, agent.Config{
 		Name:           "assistant",
 		Model:          &scriptModel{},
 		Policy:         &stubPolicy{},
 		Approver:       &stubApprover{},
+		Compactor:      &stubCompactor{},
 		Store:          &recordingStore{},
 		Budget:         agent.Budget{MaxSteps: 4, MaxToolCalls: 2, MaxTotalTokens: 100, MaxDuration: time.Minute},
 		Retry:          agent.RetryPolicy{MaxAttempts: 3, InitialDelay: time.Second, MaxDelay: time.Minute},
@@ -157,6 +170,7 @@ func TestAgent_ApplyAgentOptionsRunOverrides(t *testing.T) {
 		Model:          runModel,
 		Policy:         runPolicy,
 		Approver:       runApprover,
+		Compactor:      runCompactor,
 		Store:          runStore,
 		Budget:         agent.Budget{MaxSteps: 8},
 		Retry:          agent.RetryPolicy{MaxAttempts: 1},
@@ -178,6 +192,9 @@ func TestAgent_ApplyAgentOptionsRunOverrides(t *testing.T) {
 	}
 	if got.Approver != runApprover {
 		t.Errorf("Approver = %v, want the run approver", got.Approver)
+	}
+	if got.Compactor != runCompactor {
+		t.Errorf("Compactor = %v, want the run compactor", got.Compactor)
 	}
 	if got.Store != runStore {
 		t.Errorf("Store = %v, want the run store", got.Store)

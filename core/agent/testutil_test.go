@@ -110,9 +110,10 @@ func toolCallStep(calls ...llm.ToolCall) step {
 }
 
 type recordingStore struct {
-	mu      sync.Mutex
-	msgs    []llm.Message
-	batches [][]llm.Message
+	mu       sync.Mutex
+	msgs     []llm.Message
+	batches  [][]llm.Message
+	sessions []session.Session
 }
 
 var _ session.Store = (*recordingStore)(nil)
@@ -142,7 +143,16 @@ func (s *recordingStore) Append(_ context.Context, sess session.Session, message
 	}
 	s.msgs = append(s.msgs, batch...)
 	s.batches = append(s.batches, batch)
+	s.sessions = append(s.sessions, sess)
 	return nil
+}
+
+func (s *recordingStore) Sessions() []session.Session {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]session.Session, len(s.sessions))
+	copy(out, s.sessions)
+	return out
 }
 
 func (s *recordingStore) Messages() []llm.Message {

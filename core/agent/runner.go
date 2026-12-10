@@ -253,6 +253,7 @@ func (r *runner) run(ctx context.Context, input ...llm.Message) (resp *Response,
 
 	maxSteps := r.opts.Budget.steps()
 	finish := llm.FinishReasonStop
+	var lastUsage llm.Usage
 
 	for step := 0; ; step++ {
 		if err := budgetCtx.Err(); err != nil {
@@ -266,8 +267,53 @@ func (r *runner) run(ctx context.Context, input ...llm.Message) (resp *Response,
 		}
 
 		r.emit(StepStart{Step: step})
+		if r.opts.Compactor != nil {
+			updated, compacted, compactErr := r.compact(budgetCtx, step, CompactionProactive, lastUsage, conversation)
+			if compactErr != nil {
+				r.emit(StepEnd{Step: step, Err: compactErr})
+				return nil, compactErr
+			}
+			if compacted {
+				conversation = updated
+			}
+			if err := budgetCtx.Err(); err != nil {
+				ctxErr := r.contextError(budgetCtx)
+				r.emit(StepEnd{Step: step, Err: ctxErr})
+				return nil, ctxErr
+			}
+			if tokens, exceeded := r.budget.tokenBudgetExceeded(); exceeded {
+				budgetErr := fmt.Errorf("%w: %d tokens", ErrBudgetExceeded, tokens)
+				r.emit(StepEnd{Step: step, Err: budgetErr})
+				return r.response(conversation, finish), budgetErr
+			}
+		}
+
 		request := r.request(conversation)
-		response, modelErr := r.modelStep(budgetCtx, request, step)
+		response, overflowEligible, modelErr := r.modelStep(budgetCtx, request, step)
+		if modelErr != nil && r.opts.Compactor != nil && overflowEligible {
+			updated, compacted, compactErr := r.compact(budgetCtx, step, CompactionReactive, lastUsage, conversation)
+			if compactErr != nil {
+				r.emit(StepEnd{Step: step, Err: compactErr})
+				return nil, compactErr
+			}
+			if compacted {
+				conversation = updated
+			}
+			if err := budgetCtx.Err(); err != nil {
+				ctxErr := r.contextError(budgetCtx)
+				r.emit(StepEnd{Step: step, Err: ctxErr})
+				return nil, ctxErr
+			}
+			if tokens, exceeded := r.budget.tokenBudgetExceeded(); exceeded {
+				budgetErr := fmt.Errorf("%w: %d tokens", ErrBudgetExceeded, tokens)
+				r.emit(StepEnd{Step: step, Err: budgetErr})
+				return r.response(conversation, finish), budgetErr
+			}
+			if compacted {
+				request = r.request(conversation)
+				response, _, modelErr = r.modelStep(budgetCtx, request, step)
+			}
+		}
 		if modelErr != nil {
 			r.emit(StepEnd{Step: step, Err: modelErr})
 			return nil, modelErr
@@ -276,6 +322,7 @@ func (r *runner) run(ctx context.Context, input ...llm.Message) (resp *Response,
 		assistant := response.Message
 		conversation = append(conversation, assistant)
 		r.budget.recordUsage(response.Usage)
+		lastUsage = response.Usage
 		r.calls = append(r.calls, assistant.ToolCalls()...)
 		r.steps = step + 1
 		finish = response.FinishReason

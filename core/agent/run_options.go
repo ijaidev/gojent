@@ -29,6 +29,10 @@ type RunOptions struct {
 	// Tracer is used when nil; nested runs inherit the parent Tracer unless
 	// DisableTracerInheritance is set.
 	Tracer Tracer
+	// Compactor optionally compacts the active conversation before model calls
+	// and on context-overflow errors. The agent Compactor is used when nil; it
+	// is never implicitly inherited across subagent boundaries.
+	Compactor Compactor
 	// Budget bounds the run. Non-zero fields override the agent budget.
 	Budget Budget
 	// Retry configures transient model retries. Non-zero fields override the

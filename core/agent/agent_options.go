@@ -28,6 +28,9 @@ func (a *Agent) ApplyAgentOptions(opts RunOptions) RunOptions {
 	if opts.Tracer == nil {
 		opts.Tracer = a.tracer
 	}
+	if opts.Compactor == nil {
+		opts.Compactor = a.compactor
+	}
 	if opts.Store == nil {
 		opts.Store = a.store
 	}
