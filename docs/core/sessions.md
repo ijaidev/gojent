@@ -87,6 +87,6 @@ func main() {
 
 - `Append` forwards every new message directly to the underlying store untouched.
 - `Load` reads the raw transcript and materializes the latest valid `compaction.Checkpoint` prefix followed by raw messages appended after `Checkpoint.Offset`.
-- Checkpoints stay isolated by both `Session.ID` and `Session.ResourceID`, record atomically only after successful compaction, and bind a canonical `PrefixHash` so reused or truncated session IDs never resurrect stale state.
+- Checkpoints stay isolated by both `Session.ID` and `Session.ResourceID`, record atomically only after successful compaction, and bind a canonical `PrefixHash` (for checkpoints written by `CheckpointingCompactor`) so truncated or diverged raw histories ignore stale checkpoints. Because `PrefixHash` is optional on directly saved checkpoints (empty hashes skip prefix checks) and an identical raw prefix still matches, callers should clear associated checkpoints before reusing a `(Session.ID, Session.ResourceID)` identity.
 
 See [Context Compaction](/docs/core/compaction) for runnable checkpointing examples, [Session Stores](/docs/modules/stores) for `stores/sqlite` and `stores/postgres` configuration, or [pkg.go.dev](https://pkg.go.dev/github.com/ijaidev/gojent/core/session) for full API details.
