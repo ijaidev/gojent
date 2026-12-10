@@ -80,17 +80,16 @@ func (r *runner) compact(
 		MessagesBefore: before,
 	})
 
-	req := CompactionRequest{
-		Step:      step,
-		Trigger:   trigger,
-		Messages:  llm.CloneMessages(conversation),
-		Model:     r.opts.Model.ModelID(),
-		Limits:    r.opts.Model.Info().Limits,
-		LastUsage: lastUsage,
-		Session:   cloneSession(r.opts.Session),
-	}
-
 	result, err := guardValue(func() (CompactionResult, error) {
+		req := CompactionRequest{
+			Step:      step,
+			Trigger:   trigger,
+			Messages:  llm.CloneMessages(conversation),
+			Model:     r.opts.Model.ModelID(),
+			Limits:    r.opts.Model.Info().Limits,
+			LastUsage: lastUsage,
+			Session:   cloneSession(r.opts.Session),
+		}
 		return r.opts.Compactor.Compact(ctx, req)
 	})
 	if err != nil {

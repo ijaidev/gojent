@@ -785,9 +785,20 @@ func TestAgent_Compact_S4_FailClosedValidationIsolationAndPanics(t *testing.T) {
 		sess := &session.Session{ID: "orig-sess", ResourceID: "orig-tenant"}
 
 		// 1. Mutate req.Messages and req.Session, return Compacted: false.
-		model1 := &scriptModel{steps: []step{finalText("done-1")}}
+		var modelSession session.Session
+		var hasModelSession bool
+		model1 := &scriptModel{steps: []step{{
+			run: func(ctx context.Context, _ *llm.Request) (*llm.Response, error) {
+				modelSession, hasModelSession = session.FromContext(ctx)
+				return &llm.Response{
+					Message:      llm.AssistantMessage("done-1"),
+					FinishReason: llm.FinishReasonStop,
+				}, nil
+			},
+		}}}
 		noopMutator := agent.CompactorFunc(func(_ context.Context, req agent.CompactionRequest) (agent.CompactionResult, error) {
 			req.Session.ID = "mutated-sess"
+			req.Session.ResourceID = "mutated-tenant"
 			req.Messages[0].Role = llm.RoleAssistant
 			req.Messages[0].Content[0].(*llm.TextPart).Text = "mutated"
 			return agent.CompactionResult{Compacted: false}, nil
@@ -800,11 +811,23 @@ func TestAgent_Compact_S4_FailClosedValidationIsolationAndPanics(t *testing.T) {
 		if got := model1.Calls()[0].Messages[0]; got.Role != llm.RoleUser || got.Text() != "original" {
 			t.Errorf("model saw mutated message: %+v", got)
 		}
+		if !hasModelSession || modelSession != *sess {
+			t.Errorf("model context session = (%+v, %v), want (%+v, true)", modelSession, hasModelSession, *sess)
+		}
 		if resp1.Messages[0].Text() != "original" {
 			t.Errorf("resp1 saw mutated message: %+v", resp1.Messages[0])
 		}
 		if store.Messages()[0].Text() != "original" {
 			t.Errorf("store saw mutated message: %+v", store.Messages()[0])
+		}
+		recordedSessions := store.Sessions()
+		if len(recordedSessions) != 2 {
+			t.Fatalf("store recorded %d append sessions, want 2", len(recordedSessions))
+		}
+		for i, gotSess := range recordedSessions {
+			if gotSess != *sess {
+				t.Errorf("append[%d] session = %+v, want %+v", i, gotSess, *sess)
+			}
 		}
 
 		// 2. Return Compacted: true with caller-owned slice/parts, then mutate them before step 1.
@@ -973,6 +996,27 @@ func TestAgent_Compact_S4_FailClosedValidationIsolationAndPanics(t *testing.T) {
 			t.Errorf("reactive panic model calls = %d, want 1", mReact.CallCount())
 		}
 		assertCompactionEndPanic(t, sReact.Events(), agent.CompactionReactive)
+
+		// ModelID() or Info() panic during request construction must still emit paired CompactionEnd.
+		for _, mode := range []string{"model_id", "info"} {
+			t.Run("model_"+mode+"_panic_pairs_events", func(t *testing.T) {
+				panicModel := &panickingMetaModel{panicIn: mode}
+				sMeta := &eventRecorder{}
+				aMeta := mustAgent(t, agent.Config{
+					Name:  "panic-meta-" + mode,
+					Model: panicModel,
+					Compactor: agent.CompactorFunc(func(_ context.Context, _ agent.CompactionRequest) (agent.CompactionResult, error) {
+						return agent.CompactionResult{}, nil
+					}),
+				})
+				_, err := aMeta.GenerateWith(context.Background(), "go", agent.RunOptions{Sink: sMeta})
+				var pErr *agent.PanicError
+				if !errors.As(err, &pErr) || !strings.Contains(pErr.Error(), mode+" boom") {
+					t.Fatalf("%s panic err = %T %v, want *agent.PanicError(%s boom)", mode, err, err, mode)
+				}
+				assertCompactionEndPanic(t, sMeta.Events(), agent.CompactionProactive)
+			})
+		}
 	})
 
 	t.Run("invalid compacted transcripts fail closed before model call", func(t *testing.T) {
@@ -1515,18 +1559,48 @@ func assertCompactionEndError(t *testing.T, events []agent.Event, wantTrigger ag
 
 func assertCompactionEndPanic(t *testing.T, events []agent.Event, wantTrigger agent.CompactionTrigger) {
 	t.Helper()
+	var starts int
 	var ends []agent.CompactionEnd
 	for _, ev := range events {
-		if e, ok := ev.(agent.CompactionEnd); ok && e.Trigger == wantTrigger {
-			ends = append(ends, e)
+		switch e := ev.(type) {
+		case agent.CompactionStart:
+			if e.Trigger == wantTrigger {
+				starts++
+			}
+		case agent.CompactionEnd:
+			if e.Trigger == wantTrigger {
+				ends = append(ends, e)
+			}
 		}
 	}
-	if len(ends) == 0 {
-		t.Fatalf("missing CompactionEnd for trigger %q", wantTrigger)
+	if starts == 0 || starts != len(ends) {
+		t.Fatalf("CompactionStart/CompactionEnd count mismatch for %q: %d/%d", wantTrigger, starts, len(ends))
 	}
 	last := ends[len(ends)-1]
 	var panicErr *agent.PanicError
 	if !errors.As(last.Err, &panicErr) {
 		t.Errorf("CompactionEnd.Err = %T %v, want *agent.PanicError", last.Err, last.Err)
 	}
+}
+
+type panickingMetaModel struct {
+	panicIn string
+}
+
+func (m *panickingMetaModel) ModelID() string {
+	if m.panicIn == "model_id" {
+		panic("model_id boom")
+	}
+	return "panicking-meta"
+}
+
+func (m *panickingMetaModel) Info() llm.Info {
+	if m.panicIn == "info" {
+		panic("info boom")
+	}
+	return llm.Info{Provider: "test", Model: "panicking-meta"}
+}
+
+func (m *panickingMetaModel) Generate(context.Context, *llm.Request) (*llm.Response, error) {
+	return &llm.Response{Message: llm.AssistantMessage("unused"), FinishReason: llm.FinishReasonStop}, nil
 }
