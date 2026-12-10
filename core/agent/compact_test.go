@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -1507,18 +1508,23 @@ func TestAgent_Compact_S5_EventsAndBudgetRollup(t *testing.T) {
 		// Duration budget expires while waiting inside compactor -> ErrBudgetExceeded.
 		mDur := &scriptModel{steps: []step{finalText("unused")}}
 		sDur := &eventRecorder{}
+		var durEntered bool
 		aDur := mustAgent(t, agent.Config{
 			Name:  "duration-compact",
 			Model: mDur,
 			Compactor: agent.CompactorFunc(func(ctx context.Context, _ agent.CompactionRequest) (agent.CompactionResult, error) {
+				durEntered = true
 				<-ctx.Done()
 				return agent.CompactionResult{}, ctx.Err()
 			}),
 		})
 		_, err = aDur.GenerateWith(context.Background(), "go", agent.RunOptions{
 			Sink:   sDur,
-			Budget: agent.Budget{MaxDuration: time.Millisecond},
+			Budget: agent.Budget{MaxDuration: 50 * time.Millisecond},
 		})
+		if !durEntered {
+			t.Fatal("duration budget expired before compactor callback was entered")
+		}
 		if !errors.Is(err, agent.ErrBudgetExceeded) {
 			t.Fatalf("duration err = %v, want ErrBudgetExceeded", err)
 		}
@@ -1526,6 +1532,232 @@ func TestAgent_Compact_S5_EventsAndBudgetRollup(t *testing.T) {
 			t.Errorf("model calls = %d, want 0", mDur.CallCount())
 		}
 		assertCompactionEndError(t, sDur.Events(), agent.CompactionProactive, agent.ErrBudgetExceeded)
+
+		// Compactor cancels context but returns Compacted: true with nil error -> fail closed as canceled.
+		cancelNilCause := errors.New("canceled inside compactor returning nil")
+		ctxNil, cancelNil := context.WithCancelCause(context.Background())
+		mCancelNil := &scriptModel{steps: []step{finalText("unused")}}
+		sCancelNil := &eventRecorder{}
+		aCancelNil := mustAgent(t, agent.Config{
+			Name:  "cancel-nil-err",
+			Model: mCancelNil,
+			Compactor: agent.CompactorFunc(func(_ context.Context, _ agent.CompactionRequest) (agent.CompactionResult, error) {
+				cancelNil(cancelNilCause)
+				return agent.CompactionResult{
+					Messages:  []llm.Message{llm.UserMessage("compacted")},
+					Compacted: true,
+					Usage:     llm.Usage{TotalTokens: 7},
+				}, nil
+			}),
+		})
+		_, err = aCancelNil.GenerateWith(ctxNil, "go", agent.RunOptions{Sink: sCancelNil})
+		if !errors.Is(err, cancelNilCause) {
+			t.Fatalf("cancel-nil err = %v, want cancelNilCause", err)
+		}
+		if mCancelNil.CallCount() != 0 {
+			t.Errorf("model calls = %d, want 0", mCancelNil.CallCount())
+		}
+		assertCompactionEndError(t, sCancelNil.Events(), agent.CompactionProactive, cancelNilCause)
+	})
+
+	t.Run("nested summarizer agent usage is charged once without double-counting", func(t *testing.T) {
+		for _, reportUsage := range []bool{true, false} {
+			name := "explicit_usage"
+			if !reportUsage {
+				name = "implicit_nested_usage"
+			}
+			t.Run(name, func(t *testing.T) {
+				summarizer := mustAgent(t, agent.Config{
+					Name: "summarizer",
+					Model: &scriptModel{steps: []step{{
+						response: &llm.Response{
+							Message:      llm.AssistantMessage("summary"),
+							FinishReason: llm.FinishReasonStop,
+							Usage:        llm.Usage{PromptTokens: 20, CompletionTokens: 10, TotalTokens: 30},
+						},
+					}}},
+				})
+				mainModel := &scriptModel{steps: []step{{
+					response: &llm.Response{
+						Message:      llm.AssistantMessage("done"),
+						FinishReason: llm.FinishReasonStop,
+						Usage:        llm.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
+					},
+				}}}
+				sink := &eventRecorder{}
+				a := mustAgent(t, agent.Config{
+					Name:  "nested-budget",
+					Model: mainModel,
+					Compactor: agent.CompactorFunc(func(ctx context.Context, _ agent.CompactionRequest) (agent.CompactionResult, error) {
+						sumResp, err := summarizer.Generate(ctx, "summarize")
+						if err != nil {
+							return agent.CompactionResult{}, err
+						}
+						res := agent.CompactionResult{
+							Messages:  []llm.Message{llm.UserMessage(sumResp.Text)},
+							Compacted: true,
+						}
+						if reportUsage {
+							res.Usage = sumResp.Usage
+						}
+						return res, nil
+					}),
+				})
+				resp, err := a.GenerateWith(context.Background(), "go", agent.RunOptions{
+					Sink:   sink,
+					Budget: agent.Budget{MaxTotalTokens: 50},
+				})
+				if err != nil {
+					t.Fatalf("GenerateWith: %v", err)
+				}
+				// 30 (summarizer) + 15 (main) = 45 (<= 50; double-counting would hit 60 and fail).
+				if resp.Usage.TotalTokens != 45 {
+					t.Fatalf("TotalTokens = %d, want 45", resp.Usage.TotalTokens)
+				}
+			})
+		}
+	})
+
+	t.Run("reserves tool call IDs from accepted compacted messages", func(t *testing.T) {
+		echoTool := tool.MustNew(tool.Config[struct{}, string]{
+			ID:      "echo",
+			Execute: func(context.Context, struct{}) (string, error) { return "ok", nil },
+		})
+		model := &scriptModel{steps: []step{
+			toolCallStep(llm.ToolCall{CallID: "c1", Name: "echo", Input: json.RawMessage(`{}`)}),
+			finalText("done"),
+		}}
+		a := mustAgent(t, agent.Config{
+			Name:  "reserve-ids",
+			Model: model,
+			Tools: []tool.Tool{echoTool},
+			Compactor: agent.CompactorFunc(func(_ context.Context, req agent.CompactionRequest) (agent.CompactionResult, error) {
+				if req.Step != 0 {
+					return agent.CompactionResult{}, nil
+				}
+				return agent.CompactionResult{
+					Compacted: true,
+					Messages: []llm.Message{
+						llm.UserMessage("earlier"),
+						llm.AssistantMessageWithParts(llm.NewToolCallPart(llm.ToolCall{CallID: "c1", Name: "echo", Input: json.RawMessage(`{}`)})),
+						llm.ToolResultsMessage(llm.ToolResult{CallID: "c1", Name: "echo", Status: llm.ToolStatusCompleted, Content: []llm.Part{llm.NewTextPart("prior")}}),
+					},
+				}, nil
+			}),
+		})
+		resp, err := a.Generate(context.Background(), "go")
+		if err != nil {
+			t.Fatalf("Generate: %v", err)
+		}
+		if err := llm.ValidateTranscript(resp.Messages); err != nil {
+			t.Fatalf("final transcript invalid (duplicate tool call ID?): %v", err)
+		}
+		secondReq := model.Calls()[1]
+		if err := secondReq.Validate(); err != nil {
+			t.Fatalf("second model request invalid: %v", err)
+		}
+	})
+
+	t.Run("rejects self-referential cyclic ToolResultPart without stack overflow", func(t *testing.T) {
+		cyclic := llm.NewToolResultPart(llm.ToolResult{
+			CallID: "c1",
+			Name:   "echo",
+			Status: llm.ToolStatusCompleted,
+		})
+		cyclic.Content = []llm.Part{cyclic}
+		model := &scriptModel{steps: []step{finalText("unused")}}
+		a := mustAgent(t, agent.Config{
+			Name:  "cyclic-part",
+			Model: model,
+			Compactor: agent.CompactorFunc(func(_ context.Context, _ agent.CompactionRequest) (agent.CompactionResult, error) {
+				return agent.CompactionResult{
+					Compacted: true,
+					Messages: []llm.Message{
+						llm.AssistantMessageWithParts(llm.NewToolCallPart(llm.ToolCall{CallID: "c1", Name: "echo", Input: json.RawMessage(`{}`)})),
+						{Role: llm.RoleUser, Content: []llm.Part{cyclic}},
+					},
+				}, nil
+			}),
+		})
+		_, err := a.Generate(context.Background(), "go")
+		if !errors.Is(err, llm.ErrInvalidPart) && !errors.Is(err, llm.ErrInvalidToolResult) && !errors.Is(err, llm.ErrInvalidMessage) {
+			t.Fatalf("cyclic part err = %v, want invalid part/message error", err)
+		}
+		if model.CallCount() != 0 {
+			t.Errorf("model calls = %d, want 0", model.CallCount())
+		}
+	})
+
+	t.Run("BeforeModel policy error wrapping KindContextOverflow does not trigger reactive compaction", func(t *testing.T) {
+		model := &scriptModel{steps: []step{finalText("unused")}}
+		var reactiveCalled bool
+		policyErr := fmt.Errorf("policy denied: %w", &llm.Error{Kind: llm.KindContextOverflow})
+		a := mustAgent(t, agent.Config{
+			Name:  "policy-overflow",
+			Model: model,
+			Policy: agent.Hooks{
+				OnBeforeModel: func(_ context.Context, _ *agent.ModelRequest) error {
+					return policyErr
+				},
+			},
+			Compactor: agent.CompactorFunc(func(_ context.Context, req agent.CompactionRequest) (agent.CompactionResult, error) {
+				if req.Trigger == agent.CompactionReactive {
+					reactiveCalled = true
+				}
+				return agent.CompactionResult{}, nil
+			}),
+		})
+		_, err := a.Generate(context.Background(), "go")
+		if !errors.Is(err, policyErr) {
+			t.Fatalf("err = %v, want policyErr", err)
+		}
+		if reactiveCalled {
+			t.Fatal("reactive compaction must not run when BeforeModel aborts the step")
+		}
+		if model.CallCount() != 0 {
+			t.Errorf("model calls = %d, want 0", model.CallCount())
+		}
+	})
+
+	t.Run("produced visible delta on earlier retry attempt blocks reactive compaction with nil sink", func(t *testing.T) {
+		model := &scriptedStreamModel{
+			steps: []scriptedStreamStep{
+				{
+					events: []llm.StreamEvent{
+						llm.MessageStart{ID: "m1", Model: "stream-retry"},
+						llm.PartStart{Index: 0, Part: llm.NewTextPart("")},
+						llm.PartDelta{Index: 0, Kind: llm.PartTypeText, Text: "partial"},
+					},
+					recvErr: &llm.Error{Kind: llm.KindOverloaded},
+				},
+				{
+					openErr: &llm.Error{Kind: llm.KindContextOverflow},
+				},
+			},
+		}
+		var reactiveCalled bool
+		a := mustAgent(t, agent.Config{
+			Name:  "retry-produced-visible",
+			Model: model,
+			Retry: agent.RetryPolicy{MaxAttempts: 2, InitialDelay: time.Nanosecond, MaxDelay: time.Nanosecond},
+			Compactor: agent.CompactorFunc(func(_ context.Context, req agent.CompactionRequest) (agent.CompactionResult, error) {
+				if req.Trigger == agent.CompactionReactive {
+					reactiveCalled = true
+					return agent.CompactionResult{Messages: []llm.Message{llm.UserMessage("shrunk")}, Compacted: true}, nil
+				}
+				return agent.CompactionResult{}, nil
+			}),
+		})
+		_, err := a.Generate(context.Background(), "go")
+		if err == nil {
+			t.Fatal("expected context overflow error")
+		}
+		if reactiveCalled {
+			t.Fatal("reactive compaction must not run after an earlier attempt already produced visible output")
+		}
+		if model.CallCount() != 2 {
+			t.Errorf("model calls = %d, want 2", model.CallCount())
+		}
 	})
 }
 

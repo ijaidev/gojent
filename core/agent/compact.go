@@ -80,6 +80,7 @@ func (r *runner) compact(
 		MessagesBefore: before,
 	})
 
+	compactCtx, compactBudget := withCompactionBudget(ctx)
 	result, err := guardValue(func() (CompactionResult, error) {
 		req := CompactionRequest{
 			Step:      step,
@@ -90,8 +91,15 @@ func (r *runner) compact(
 			LastUsage: lastUsage,
 			Session:   cloneSession(r.opts.Session),
 		}
-		return r.opts.Compactor.Compact(ctx, req)
+		return r.opts.Compactor.Compact(compactCtx, req)
 	})
+	usage := result.Usage
+	if !hasUsage(usage) {
+		usage = compactBudget.snapshotUsage()
+	}
+	if err == nil && ctx.Err() != nil {
+		err = r.contextError(ctx)
+	}
 	if err != nil {
 		var panicErr *PanicError
 		if !errors.As(err, &panicErr) {
@@ -101,8 +109,8 @@ func (r *runner) compact(
 				err = fmt.Errorf("agent: compact: %w", err)
 			}
 		}
-		if r.budget != nil && hasUsage(result.Usage) {
-			r.budget.recordUsage(result.Usage)
+		if r.budget != nil && hasUsage(usage) {
+			r.budget.recordUsage(usage)
 		}
 		r.emit(CompactionEnd{
 			Step:           step,
@@ -110,15 +118,15 @@ func (r *runner) compact(
 			MessagesBefore: before,
 			MessagesAfter:  before,
 			Compacted:      false,
-			Usage:          result.Usage,
+			Usage:          usage,
 			Err:            err,
 		})
 		return conversation, false, err
 	}
 
 	if !result.Compacted {
-		if r.budget != nil && hasUsage(result.Usage) {
-			r.budget.recordUsage(result.Usage)
+		if r.budget != nil && hasUsage(usage) {
+			r.budget.recordUsage(usage)
 		}
 		r.emit(CompactionEnd{
 			Step:           step,
@@ -126,14 +134,14 @@ func (r *runner) compact(
 			MessagesBefore: before,
 			MessagesAfter:  before,
 			Compacted:      false,
-			Usage:          result.Usage,
+			Usage:          usage,
 		})
 		return conversation, false, nil
 	}
 
 	if validErr := validateCompactedTranscript(result.Messages); validErr != nil {
-		if r.budget != nil && hasUsage(result.Usage) {
-			r.budget.recordUsage(result.Usage)
+		if r.budget != nil && hasUsage(usage) {
+			r.budget.recordUsage(usage)
 		}
 		r.emit(CompactionEnd{
 			Step:           step,
@@ -141,15 +149,16 @@ func (r *runner) compact(
 			MessagesBefore: before,
 			MessagesAfter:  before,
 			Compacted:      false,
-			Usage:          result.Usage,
+			Usage:          usage,
 			Err:            validErr,
 		})
 		return conversation, false, validErr
 	}
 
 	updated := llm.CloneMessages(result.Messages)
-	if r.budget != nil && hasUsage(result.Usage) {
-		r.budget.recordUsage(result.Usage)
+	r.reserveToolCallIDs(updated)
+	if r.budget != nil && hasUsage(usage) {
+		r.budget.recordUsage(usage)
 	}
 	r.emit(CompactionEnd{
 		Step:           step,
@@ -157,9 +166,19 @@ func (r *runner) compact(
 		MessagesBefore: before,
 		MessagesAfter:  len(updated),
 		Compacted:      true,
-		Usage:          result.Usage,
+		Usage:          usage,
 	})
 	return updated, true, nil
+}
+
+func (r *runner) reserveToolCallIDs(messages []llm.Message) {
+	for i := range messages {
+		for _, call := range messages[i].ToolCalls() {
+			if call.CallID != "" {
+				r.usedCallID[call.CallID] = true
+			}
+		}
+	}
 }
 
 func validateCompactedTranscript(messages []llm.Message) error {
@@ -188,19 +207,28 @@ func validateCompactedTranscript(messages []llm.Message) error {
 }
 
 func validateNonNilPart(part llm.Part) error {
+	if err := checkPartPointer(part); err != nil {
+		return err
+	}
+	if result, ok := part.(*llm.ToolResultPart); ok {
+		for j, nested := range result.Content {
+			// Check direct children without recursing into nested ToolResultPart
+			// values (which are invalid and could form a cycle).
+			if err := checkPartPointer(nested); err != nil {
+				return fmt.Errorf("tool result content[%d]: %w", j, err)
+			}
+		}
+	}
+	return nil
+}
+
+func checkPartPointer(part llm.Part) error {
 	if part == nil {
 		return fmt.Errorf("%w: nil part", llm.ErrInvalidMessage)
 	}
 	rv := reflect.ValueOf(part)
 	if rv.Kind() == reflect.Pointer && rv.IsNil() {
 		return fmt.Errorf("%w: nil part (%T)", llm.ErrInvalidMessage, part)
-	}
-	if result, ok := part.(*llm.ToolResultPart); ok {
-		for j, nested := range result.Content {
-			if err := validateNonNilPart(nested); err != nil {
-				return fmt.Errorf("tool result content[%d]: %w", j, err)
-			}
-		}
 	}
 	return nil
 }

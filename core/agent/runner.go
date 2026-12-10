@@ -289,8 +289,8 @@ func (r *runner) run(ctx context.Context, input ...llm.Message) (resp *Response,
 		}
 
 		request := r.request(conversation)
-		response, producedVisible, modelErr := r.modelStep(budgetCtx, request, step)
-		if modelErr != nil && r.opts.Compactor != nil && !producedVisible && isContextOverflow(modelErr) {
+		response, overflowEligible, modelErr := r.modelStep(budgetCtx, request, step)
+		if modelErr != nil && r.opts.Compactor != nil && overflowEligible {
 			updated, compacted, compactErr := r.compact(budgetCtx, step, CompactionReactive, lastUsage, conversation)
 			if compactErr != nil {
 				r.emit(StepEnd{Step: step, Err: compactErr})

@@ -14,7 +14,9 @@ import (
 
 // modelStep runs one policy-wrapped model call. The caller owns StepStart and
 // StepEnd because a successful step continues into tool execution and
-// transcript persistence.
+// transcript persistence. The returned bool reports whether a model-originated
+// context-overflow error is eligible for reactive compaction (no visible output
+// produced and not aborted by a policy hook).
 func (r *runner) modelStep(ctx context.Context, request *llm.Request, step int) (*llm.Response, bool, error) {
 	if r.opts.Policy != nil {
 		modelRequest := &ModelRequest{Step: step, Request: request}
@@ -29,6 +31,7 @@ func (r *runner) modelStep(ctx context.Context, request *llm.Request, step int) 
 	}
 
 	response, producedVisible, callErr := r.callModel(ctx, request, step)
+	modelOverflowEligible := callErr != nil && !producedVisible && isContextOverflow(callErr)
 	if r.opts.Policy != nil {
 		modelResult := &ModelResult{
 			Step:     step,
@@ -39,7 +42,7 @@ func (r *runner) modelStep(ctx context.Context, request *llm.Request, step int) 
 		if err := callPolicy(func() error {
 			return r.opts.Policy.AfterModel(ctx, modelResult)
 		}); err != nil {
-			return nil, producedVisible, err
+			return nil, false, err
 		}
 		response, callErr = modelResult.Response, modelResult.Err
 	}
@@ -48,11 +51,11 @@ func (r *runner) modelStep(ctx context.Context, request *llm.Request, step int) 
 	}
 	if callErr != nil {
 		if ctx.Err() != nil {
-			return nil, producedVisible, r.contextError(ctx)
+			return nil, false, r.contextError(ctx)
 		}
-		return nil, producedVisible, callErr
+		return nil, modelOverflowEligible && isContextOverflow(callErr), callErr
 	}
-	return response, producedVisible, nil
+	return response, false, nil
 }
 
 func (r *runner) callModel(ctx context.Context, request *llm.Request, step int) (*llm.Response, bool, error) {
@@ -61,14 +64,16 @@ func (r *runner) callModel(ctx context.Context, request *llm.Request, step int) 
 		attempts = 1
 	}
 	var lastErr error
+	producedAny := false
 	for attempt := 1; attempt <= attempts; attempt++ {
 		response, emittedVisible, producedVisible, err := r.callModelOnce(ctx, request, step, attempt)
+		producedAny = producedAny || producedVisible
 		if err == nil {
-			return response, producedVisible, nil
+			return response, producedAny, nil
 		}
 		lastErr = err
 		if attempt == attempts || emittedVisible || !retryable(err) {
-			return nil, producedVisible, err
+			return nil, producedAny, err
 		}
 		delay := r.opts.Retry.delay(attempt)
 		if providerErr, ok := llm.AsError(err); ok && providerErr.RetryAfter > 0 {
@@ -78,11 +83,11 @@ func (r *runner) callModel(ctx context.Context, request *llm.Request, step int) 
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return nil, producedVisible, r.contextError(ctx)
+			return nil, producedAny, r.contextError(ctx)
 		case <-timer.C:
 		}
 	}
-	return nil, false, lastErr
+	return nil, producedAny, lastErr
 }
 
 func (r *runner) startModelTrace(ctx context.Context, step, attempt int, streaming bool, request *llm.Request) (traceCtx context.Context, end func(ModelTraceEnd)) {
