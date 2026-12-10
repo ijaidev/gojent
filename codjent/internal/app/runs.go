@@ -11,6 +11,7 @@ import (
 
 	"github.com/ijaidev/gojent/codjent/internal/provider"
 	"github.com/ijaidev/gojent/codjent/internal/provider/presets"
+	"github.com/ijaidev/gojent/compaction"
 	"github.com/ijaidev/gojent/core/agent"
 	"github.com/ijaidev/gojent/core/llm"
 	"github.com/ijaidev/gojent/core/session"
@@ -463,6 +464,12 @@ func (s *transcriptSink) snapshot(fallback error) []llm.Message {
 	return append([]llm.Message(nil), s.transcript.messages...)
 }
 
+func (s *transcriptSink) producedCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.transcript.messages)
+}
+
 func (t *runTranscript) startStep(step int) {
 	t.step = step
 	t.assistant = nil
@@ -721,12 +728,41 @@ func (s *Service) execute(r *run) {
 	tools = s.processes.wrap(tools, r.observer)
 	contextWindow := model.Info().Limits.ContextWindow
 
+	rawLLM := make([]llm.Message, 0, len(r.history)+1)
+	for _, message := range r.history {
+		rawLLM = append(rawLLM, message.ToLLM())
+	}
+	rawLLM = append(rawLLM, r.user.ToLLM())
+
+	input, err := s.materializeMessages(r.ctx, r.threadID, rawLLM)
+	if err != nil {
+		s.failRun(r, fmt.Errorf("load conversation context: %w", err))
+		return
+	}
+
+	transcript := &transcriptSink{}
+	var (
+		compactor agent.Compactor
+		runComp   *runCompactor
+	)
+	if !s.disableAutoCompact && r.thread.ParentThreadID == "" {
+		runComp, err = newRunCompactor(model, len(rawLLM), transcript, func(ev CompactionEvent) {
+			r.emit(EventCompaction, ev)
+		})
+		if err != nil {
+			s.failRun(r, fmt.Errorf("create compactor: %w", err))
+			return
+		}
+		compactor = runComp
+	}
+
 	a, err := agent.New(agent.Config{
 		Name:         "codjent",
 		Description:  "A coding agent that inspects and edits the workspace.",
 		Instructions: r.instructions,
 		Model:        model,
 		Tools:        tools,
+		Compactor:    compactor,
 		Policy: agent.Hooks{
 			OnBeforeTool: func(ctx context.Context, req *agent.ToolRequest) (agent.Decision, error) {
 				return s.beforeTool(r, ctx, req)
@@ -738,18 +774,11 @@ func (s *Service) execute(r *run) {
 		return
 	}
 
-	input := make([]llm.Message, 0, len(r.history)+1)
-	for _, message := range r.history {
-		input = append(input, message.ToLLM())
-	}
-	input = append(input, r.user.ToLLM())
-
 	effectiveReasoning := r.thread.ReasoningLevel
 	if effectiveReasoning != "" && !s.validReasoningLevelForModel(r.thread.Provider, r.thread.Model, effectiveReasoning) {
 		effectiveReasoning = ""
 	}
 
-	transcript := &transcriptSink{}
 	execution, err := a.StreamMessagesWith(r.ctx, input, agent.RunOptions{
 		Session:     &session.Session{ID: r.thread.ID},
 		Budget:      agent.Budget{MaxSteps: s.maxSteps},
@@ -792,6 +821,15 @@ func (s *Service) execute(r *run) {
 				continue
 			}
 			emitToolResult(r, typed)
+		case agent.CompactionEnd:
+			if typed.Usage.TotalTokens > 0 ||
+				typed.Usage.PromptTokens > 0 || typed.Usage.CompletionTokens > 0 {
+				r.emit(EventUsage, UsageEvent{
+					Step:          typed.Step,
+					Usage:         typed.Usage,
+					ContextWindow: contextWindow,
+				})
+			}
 		case agent.StepEnd:
 			if typed.Err == nil && (typed.Usage.TotalTokens > 0 ||
 				typed.Usage.PromptTokens > 0 || typed.Usage.CompletionTokens > 0) {
@@ -836,12 +874,16 @@ func (s *Service) execute(r *run) {
 		s.failRun(r, runErr)
 		return
 	}
-	messageIDs, err := s.persistResponse(r, final.Response)
+	messageIDs, appended, err := s.persistResponse(r, transcript)
 	if err != nil {
 		// The canonical response could not be written; keep the messages the
 		// event sink already observed instead of dropping the whole run.
 		_ = s.persistInterrupted(r, transcript, err)
 		s.failRun(r, fmt.Errorf("persist response: %w", err))
+		return
+	}
+	if err := s.persistAutoCheckpoint(r, rawLLM, appended, runComp); err != nil {
+		s.failRun(r, fmt.Errorf("persist compaction checkpoint: %w", err))
 		return
 	}
 	r.complete(final.Response, messageIDs)
@@ -983,19 +1025,13 @@ func (s *Service) persistInterrupted(r *run, transcript *transcriptSink, runErr 
 	return s.store.AppendMessages(ctx, converted...)
 }
 
-func (s *Service) persistResponse(r *run, resp *agent.Response) ([]string, error) {
-	offset := len(r.history) + 1
-	if r.instructions != "" {
-		offset++
-	}
-	if len(resp.Messages) < offset {
-		return nil, fmt.Errorf("unexpected response transcript length %d (want at least %d)", len(resp.Messages), offset)
-	}
+func (s *Service) persistResponse(r *run, transcript *transcriptSink) ([]string, []*Message, error) {
+	produced := transcript.snapshot(nil)
 
 	now := nowUTC()
-	messages := make([]*Message, 0, len(resp.Messages)-offset)
-	for i := offset; i < len(resp.Messages); i++ {
-		message := &resp.Messages[i]
+	messages := make([]*Message, 0, len(produced))
+	for i := range produced {
+		message := &produced[i]
 		if message.Role == llm.RoleSystem {
 			continue
 		}
@@ -1004,19 +1040,49 @@ func (s *Service) persistResponse(r *run, resp *agent.Response) ([]string, error
 		}
 	}
 	if len(messages) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
+
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.ctx), 5*time.Second)
 	defer cancel()
 	if err := s.store.AppendMessages(ctx, messages...); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	ids := make([]string, len(messages))
 	for i, message := range messages {
 		ids[i] = message.ID
 	}
-	return ids, nil
+	return ids, messages, nil
+}
+
+func (s *Service) persistAutoCheckpoint(r *run, rawAtStart []llm.Message, appended []*Message, runComp *runCompactor) error {
+	if runComp == nil || s.checkpoints == nil {
+		return nil
+	}
+	pending := runComp.pendingCheckpoint()
+	if pending == nil {
+		return nil
+	}
+	allRaw := make([]llm.Message, 0, len(rawAtStart)+len(appended))
+	allRaw = append(allRaw, rawAtStart...)
+	for _, m := range appended {
+		allRaw = append(allRaw, m.ToLLM())
+	}
+	if pending.coveredOffset <= 0 || pending.coveredOffset > len(allRaw) {
+		return nil
+	}
+	prefixHash, err := hashCompactionMessages(allRaw[:pending.coveredOffset])
+	if err != nil {
+		return fmt.Errorf("hash compacted prefix: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.ctx), 5*time.Second)
+	defer cancel()
+	return s.checkpoints.SaveCheckpoint(ctx, session.Session{ID: r.threadID}, compaction.Checkpoint{
+		Offset:     pending.coveredOffset,
+		PrefixHash: prefixHash,
+		Messages:   pending.messages,
+	})
 }
 
 // reasoningConfigForModel maps a thread's persisted reasoning level and

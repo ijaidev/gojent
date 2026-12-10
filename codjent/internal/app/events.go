@@ -14,6 +14,7 @@ const (
 	EventThinkingDelta    = "thinking_delta"
 	EventToolCall         = "tool_call"
 	EventToolResult       = "tool_result"
+	EventCompaction       = "compaction"
 	EventUsage            = "usage"
 	EventApprovalRequired = "approval_required"
 	EventApprovalResolved = "approval_resolved"
@@ -78,6 +79,17 @@ type ToolResultEvent struct {
 	Output  string `json:"output,omitempty"`
 	Error   string `json:"error,omitempty"`
 	Skipped bool   `json:"skipped,omitempty"`
+}
+
+// CompactionEvent reports automatic mid-run context compaction lifecycle
+// transitions. Routine no-op compaction checks are not emitted.
+type CompactionEvent struct {
+	ID      string `json:"id"`
+	Step    int    `json:"step"`
+	Trigger string `json:"trigger,omitempty"`
+	Status  string `json:"status"`
+	Summary string `json:"summary,omitempty"`
+	Error   string `json:"error,omitempty"`
 }
 
 // UsageEvent reports the token usage of one completed model step. ContextWindow

@@ -182,12 +182,10 @@ func TestCompactStreamsSummaryAndReplacesHistory(t *testing.T) {
 		t.Fatalf("completed update has error: %+v", completed)
 	}
 
+	// Raw persisted history stays append-only and intact after non-destructive /compact.
 	messages := threadMessages(t, h, sessionID)
-	if len(messages) != 1 {
-		t.Fatalf("persisted messages after compaction = %d: %+v", len(messages), messages)
-	}
-	if messages[0].Role() != llm.RoleUser || !strings.Contains(messages[0].Text(), summary) {
-		t.Fatalf("compacted message = %+v", messages[0])
+	if len(messages) != 4 {
+		t.Fatalf("persisted raw messages after compaction = %d, want 4: %+v", len(messages), messages)
 	}
 
 	completePrompt(t, h, 6, sessionID, "what did we decide?")
@@ -246,12 +244,10 @@ func TestCompactStreamsSummaryAndReplacesHistory(t *testing.T) {
 			replayedUserText += text
 		}
 	}
-	if !strings.Contains(replayedUserText, summary) {
-		t.Fatalf("resume replay = %q, want summary", replayedUserText)
-	}
-	for _, old := range []string{"remember the database", "remember the port"} {
-		if strings.Contains(replayedUserText, old) {
-			t.Fatalf("resume replay still contains %q: %s", old, replayedUserText)
+	// session/resume replays the full raw conversation history intact without erasing scrollback.
+	for _, want := range []string{"remember the database is postgres", "remember the port is 5432", "what did we decide?"} {
+		if !strings.Contains(replayedUserText, want) {
+			t.Fatalf("resume replay = %q, missing raw user message %q", replayedUserText, want)
 		}
 	}
 }
@@ -404,8 +400,8 @@ func TestCompactIdempotencyKeyReturnsCachedCompaction(t *testing.T) {
 	if got := model.CallCount(); got != calls {
 		t.Fatalf("duplicate /compact model calls = %d, want %d", got, calls)
 	}
-	if messages := threadMessages(t, h, sessionID); len(messages) != 1 {
-		t.Fatalf("messages after duplicate /compact = %d, want 1", len(messages))
+	if messages := threadMessages(t, h, sessionID); len(messages) != 2 {
+		t.Fatalf("raw messages after duplicate /compact = %d, want 2", len(messages))
 	}
 }
 
@@ -478,4 +474,78 @@ func TestCompactWithoutHistoryIsInvalid(t *testing.T) {
 	if messages := threadMessages(t, h, sessionID); len(messages) != 0 {
 		t.Fatalf("empty compaction persisted messages: %+v", messages)
 	}
+}
+
+func TestAutoCompactionEmitsACPUpdatesOnlyWhenCompactingOrFailing(t *testing.T) {
+	t.Run("silent on no-op step and emits compaction_update on reactive auto-compaction", func(t *testing.T) {
+		var streamCalls atomic.Int32
+		model := mockllm.New("Summary of earlier discussion.").ApplyOptions(
+			mockllm.WithUsage(llm.Usage{PromptTokens: 12, CompletionTokens: 8, TotalTokens: 20}),
+			mockllm.WithCustomStreamHandler(func(ctx context.Context, _ *llm.Request) (llm.Stream, error) {
+				switch streamCalls.Add(1) {
+				case 1:
+					return llm.NewSliceStream(ctx, textStep("turn 1 answer")), nil
+				case 2:
+					return nil, &llm.Error{Kind: llm.KindContextOverflow, Err: errors.New("window exceeded")}
+				default:
+					return llm.NewSliceStream(ctx, textStep("turn 2 recovered")), nil
+				}
+			}),
+		)
+		h := newHarness(t, func() llm.Model { return model })
+		initializeHarness(t, h)
+		cwd := t.TempDir()
+		sessionID := createSession(t, h, 2, cwd, nil)
+
+		// Turn 1: routine no-op compaction check emits zero compaction_update notifications.
+		turn1 := completePrompt(t, h, 3, sessionID, "first normal turn")
+		if got := compactionUpdateStatuses(turn1); len(got) != 0 {
+			t.Fatalf("turn 1 compaction_update statuses = %v, want empty", got)
+		}
+
+		// Turn 2: overflow triggers reactive auto-compaction and emits in_progress -> completed.
+		turn2 := completePrompt(t, h, 4, sessionID, "second turn triggers overflow")
+		statuses := compactionUpdateStatuses(turn2)
+		if len(statuses) != 2 || statuses[0] != "in_progress" || statuses[1] != "completed" {
+			t.Fatalf("turn 2 compaction_update statuses = %v, want [in_progress completed]", statuses)
+		}
+		completed := findCompactionUpdate(t, turn2, "completed")
+		if got := compactionSummaryText(t, completed); got != "Summary of earlier discussion." {
+			t.Fatalf("completed summary = %q, want %q", got, "Summary of earlier discussion.")
+		}
+
+		// Raw messages remain completely preserved on session/resume.
+		if raw := threadMessages(t, h, sessionID); len(raw) != 4 {
+			t.Fatalf("raw messages = %d, want 4", len(raw))
+		}
+	})
+
+	t.Run("emits failed compaction_update when auto-compaction fails", func(t *testing.T) {
+		var streamCalls atomic.Int32
+		model := mockllm.New("unused").ApplyOptions(
+			mockllm.WithCustomHandler(func(context.Context, *llm.Request) (*llm.Response, error) {
+				return nil, errors.New("summarizer unavailable")
+			}),
+			mockllm.WithCustomStreamHandler(func(ctx context.Context, _ *llm.Request) (llm.Stream, error) {
+				if streamCalls.Add(1) == 1 {
+					return llm.NewSliceStream(ctx, textStep("turn 1 answer")), nil
+				}
+				return nil, &llm.Error{Kind: llm.KindContextOverflow, Err: errors.New("window exceeded")}
+			}),
+		)
+		h := newHarness(t, func() llm.Model { return model })
+		initializeHarness(t, h)
+		sessionID := createSession(t, h, 2, t.TempDir(), nil)
+
+		completePrompt(t, h, 3, sessionID, "first turn")
+		turn2 := completePrompt(t, h, 4, sessionID, "second turn fails compaction")
+		statuses := compactionUpdateStatuses(turn2)
+		if len(statuses) != 2 || statuses[0] != "in_progress" || statuses[1] != "failed" {
+			t.Fatalf("turn 2 compaction_update statuses = %v, want [in_progress failed]", statuses)
+		}
+		failed := findCompactionUpdate(t, turn2, "failed")
+		if msg, _ := failed["error"].(string); !strings.Contains(msg, "summarizer unavailable") {
+			t.Fatalf("failed compaction_update error = %q", msg)
+		}
+	})
 }

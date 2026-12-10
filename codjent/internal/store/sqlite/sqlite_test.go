@@ -16,7 +16,9 @@ import (
 	"time"
 
 	"github.com/ijaidev/gojent/codjent/internal/app"
+	"github.com/ijaidev/gojent/compaction"
 	"github.com/ijaidev/gojent/core/llm"
+	"github.com/ijaidev/gojent/core/session"
 )
 
 func newTestStore(t *testing.T) (store *Store, path string) {
@@ -1138,5 +1140,146 @@ func TestCreateThreadFailsClosedWhenParentMissing(t *testing.T) {
 	}
 	if _, err := store.GetThread(ctx, orphan.ID); !errors.Is(err, app.ErrThreadNotFound) {
 		t.Fatalf("orphan thread was persisted despite missing parent: %v", err)
+	}
+}
+
+func TestCompactionCheckpointsLifecycleAndMigration(t *testing.T) {
+	ctx := context.Background()
+	store, dbPath := newTestStore(t)
+
+	// Simulate reopening an older database that lacks compaction_checkpoints,
+	// verifying idempotent migration across repeated New calls.
+	if _, err := store.db.ExecContext(ctx, `DROP TABLE compaction_checkpoints`); err != nil {
+		t.Fatalf("DROP TABLE compaction_checkpoints: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close before migrate: %v", err)
+	}
+
+	migrated1, err := New(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("New (migration 1): %v", err)
+	}
+	if err := migrated1.Close(); err != nil {
+		t.Fatalf("Close migrated1: %v", err)
+	}
+	store, err = New(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("New (migration 2): %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	thread := testThread()
+	if err := store.CreateThread(ctx, thread); err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+	sess := session.Session{ID: thread.ID}
+
+	if _, ok, err := store.LoadCheckpoint(ctx, sess); err != nil || ok {
+		t.Fatalf("initial LoadCheckpoint = (_, %v, %v), want (_, false, nil)", ok, err)
+	}
+
+	rawMsgs := []*app.Message{
+		{ID: "msg_1", ThreadID: thread.ID, Payload: llm.UserMessage("u1"), CreatedAt: time.Now().UTC()},
+		{ID: "msg_2", ThreadID: thread.ID, Payload: llm.AssistantMessage("a1"), CreatedAt: time.Now().UTC()},
+	}
+	if err := store.AppendMessages(ctx, rawMsgs...); err != nil {
+		t.Fatalf("AppendMessages: %v", err)
+	}
+
+	call := llm.NewToolCallPart(llm.ToolCall{
+		CallID: "call_1",
+		Name:   "read_file",
+		Input:  json.RawMessage(`{"path":"go.mod"}`),
+	})
+	if err := call.Set("openai", map[string]string{"item_id": "fc_1"}); err != nil {
+		t.Fatalf("call.Set: %v", err)
+	}
+	cp := compaction.Checkpoint{
+		Offset:     2,
+		PrefixHash: "abc123",
+		Messages: []llm.Message{
+			llm.UserMessage("Summary of earlier turns"),
+			llm.AssistantMessageWithParts(call),
+			llm.ToolResultsMessage(llm.ToolResult{
+				CallID:  "call_1",
+				Name:    "read_file",
+				Status:  llm.ToolStatusCompleted,
+				Content: []llm.Part{llm.NewTextPart("[pruned tool output: read_file (1200 bytes)]")},
+			}),
+		},
+	}
+	if err := store.SaveCheckpoint(ctx, sess, cp); err != nil {
+		t.Fatalf("SaveCheckpoint: %v", err)
+	}
+
+	loaded, ok, err := store.LoadCheckpoint(ctx, sess)
+	if err != nil || !ok {
+		t.Fatalf("LoadCheckpoint = (%+v, %v, %v), want ok=true", loaded, ok, err)
+	}
+	if loaded.Offset != 2 || loaded.PrefixHash != "abc123" || len(loaded.Messages) != 3 {
+		t.Fatalf("loaded checkpoint = %+v", loaded)
+	}
+	var itemMeta map[string]string
+	loadedCall := loaded.Messages[1].Content[0].(*llm.ToolCallPart)
+	if err := loadedCall.Get("openai", &itemMeta); err != nil || itemMeta["item_id"] != "fc_1" {
+		t.Fatalf("loaded call metadata = %v (err=%v), want item_id=fc_1", itemMeta, err)
+	}
+
+	// Raw messages remain completely intact.
+	listed, err := store.ListMessages(ctx, thread.ID)
+	if err != nil || len(listed) != 2 {
+		t.Fatalf("ListMessages = (%d, %v), want (2, nil)", len(listed), err)
+	}
+
+	// Validation fails closed and leaves existing checkpoint untouched.
+	var typedNilText *llm.TextPart
+	for _, bad := range []compaction.Checkpoint{
+		{Offset: 0, Messages: []llm.Message{llm.UserMessage("x")}},
+		{Offset: 1, Messages: nil},
+		{Offset: 1, Messages: []llm.Message{{Role: llm.RoleUser, Content: []llm.Part{typedNilText}}}},
+		{Offset: 1, Messages: []llm.Message{llm.AssistantMessageWithParts(call)}},
+	} {
+		if err := store.SaveCheckpoint(ctx, sess, bad); !errors.Is(err, compaction.ErrInvalidCheckpoint) {
+			t.Fatalf("SaveCheckpoint(%+v) = %v, want ErrInvalidCheckpoint", bad, err)
+		}
+	}
+	if err := store.SaveCheckpoint(ctx, session.Session{ID: "th_missing"}, cp); !errors.Is(err, app.ErrThreadNotFound) {
+		t.Fatalf("SaveCheckpoint missing thread = %v, want ErrThreadNotFound", err)
+	}
+
+	// CloneThread copies the active checkpoint atomically.
+	clone := testThread()
+	clone.ID = "th_clone"
+	if err := store.CloneThread(ctx, thread.ID, clone); err != nil {
+		t.Fatalf("CloneThread: %v", err)
+	}
+	clonedCP, ok, err := store.LoadCheckpoint(ctx, session.Session{ID: clone.ID})
+	if err != nil || !ok || clonedCP.Offset != 2 || clonedCP.PrefixHash != "abc123" || len(clonedCP.Messages) != 3 {
+		t.Fatalf("cloned checkpoint = (%+v, %v, %v), want copy of offset 2", clonedCP, ok, err)
+	}
+
+	// DeleteThread cascade-deletes the checkpoint for the deleted thread without affecting the clone.
+	if err := store.DeleteThread(ctx, thread.ID); err != nil {
+		t.Fatalf("DeleteThread: %v", err)
+	}
+	if _, ok, err := store.LoadCheckpoint(ctx, sess); err != nil || ok {
+		t.Fatalf("LoadCheckpoint after delete = (_, %v, %v), want (_, false, nil)", ok, err)
+	}
+	if _, ok, err := store.LoadCheckpoint(ctx, session.Session{ID: clone.ID}); err != nil || !ok {
+		t.Fatalf("clone checkpoint after parent delete = (_, %v, %v), want ok=true", ok, err)
+	}
+
+	// ReplaceMessages clears any stale checkpoint in the same transaction.
+	if err := store.ReplaceMessages(ctx, clone.ID, &app.Message{
+		ID:        "msg_replaced",
+		ThreadID:  clone.ID,
+		Payload:   llm.UserMessage("replaced"),
+		CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("ReplaceMessages: %v", err)
+	}
+	if _, ok, err := store.LoadCheckpoint(ctx, session.Session{ID: clone.ID}); err != nil || ok {
+		t.Fatalf("LoadCheckpoint after ReplaceMessages = (_, %v, %v), want (_, false, nil)", ok, err)
 	}
 }

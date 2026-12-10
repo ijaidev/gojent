@@ -644,6 +644,12 @@ func (s *runStreamState) handle(event app.Event) bool {
 			return false
 		}
 		s.toolResult(result)
+	case app.EventCompaction:
+		comp, ok := event.Data.(app.CompactionEvent)
+		if !ok || comp.ID == "" || comp.Status == "" {
+			return false
+		}
+		s.server.notifyCompaction(s.sessionID, comp.ID, comp.Status, comp.Summary, comp.Error)
 	case app.EventApprovalRequired:
 		approval, ok := event.Data.(app.ApprovalRequiredEvent)
 		if !ok {

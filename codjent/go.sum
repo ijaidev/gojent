@@ -128,8 +128,8 @@ github.com/gorilla/websocket v1.5.3 h1:saDtZ6Pbx/0u+bgYQ3q96pZgCzfhKXGPqt7kZ72aN
 github.com/gorilla/websocket v1.5.3/go.mod h1:YR8l580nyteQvAITg2hZ9XVh4b55+EU/adAjf1fMHhE=
 github.com/hashicorp/golang-lru/v2 v2.0.7 h1:a+bsQ5rvGLjzHuww6tVxozPZFVghXaHOwFs4luLUK2k=
 github.com/hashicorp/golang-lru/v2 v2.0.7/go.mod h1:QeFd9opnmA6QUJc5vARoKUSoFhyfM2/ZepoAG6RGpeM=
-github.com/ijaidev/gojent v0.4.0 h1:SxENrAdVHiCOSzxCAQALHT3qzEa1PZQ8ABNoQhiRmf8=
-github.com/ijaidev/gojent v0.4.0/go.mod h1:lN8VQuutu3+5xwb77ZUa4hJ0MyZjIJ6U8GQ2Qe1EVxE=
+github.com/ijaidev/gojent v0.6.0 h1:YoOeP6oYmy9IvFJ1r8NEFJdtVaPTsvY/zMQXW+ZNbgg=
+github.com/ijaidev/gojent v0.6.0/go.mod h1:lN8VQuutu3+5xwb77ZUa4hJ0MyZjIJ6U8GQ2Qe1EVxE=
 github.com/ijaidev/gojent/mcp v0.2.0 h1:9BvT4algfkwA86x5V9M8a+JZ6qhekFjjSqUq8W8gq2o=
 github.com/ijaidev/gojent/mcp v0.2.0/go.mod h1:A+3CUo9AqJhaCYn5a2jByTyQgjbHtPaCm5CwbVjoAZY=
 github.com/ijaidev/gojent/providers/anthropic v0.2.0 h1:e6Pyfo9xfBUIshiFUkhLVdlxgBOG9hcLRmexu02kLQg=

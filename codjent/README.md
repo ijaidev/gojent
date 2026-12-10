@@ -101,8 +101,12 @@ session registers `task_create`, `task_list`, and `task_update` (`plan_update`),
 supports `plan` collaboration mode, registers `ask_user` when the client
 advertises `capabilities.elicitation.form`, gates mutating tools via
 `session/request_permission` with inline diffs and locations, streams live
-`execute_command` output via `terminal_update` / `terminal_output_chunk`, and
-supports explicit `/compact` history summarization.
+`execute_command` output via `terminal_update` / `terminal_output_chunk`, runs
+automatic mid-run context compaction and reactive context-overflow recovery
+(`ToolPruner` → `Summarizer` → `SlidingWindow`, emitting `compaction_update`
+only when compaction runs or fails), and supports explicit `/compact` history
+summarization backed by non-destructive SQLite checkpoints so `session/resume`
+keeps full raw conversation history.
 
 ## Configuration
 
@@ -115,6 +119,7 @@ supports explicit `/compact` history summarization.
 | `CODJENT_GOOGLE_MODELS` | unset | Google model IDs used when seeding a Google provider on first run |
 | `CODJENT_ACCESS_MODE` | `ask` | `ask` or `full` |
 | `CODJENT_MAX_STEPS` | `0` (unlimited) | ReAct step limit per run |
+| `CODJENT_AUTO_COMPACT` | `true` | Enable automatic mid-run context compaction (`--auto-compact`) |
 
 The default data directory follows OS conventions:
 
@@ -129,7 +134,8 @@ mode. Pass `--data-dir .local/codjent` for a repository-local database.
 
 - `internal/app` owns the thread/run lifecycle, approval gate, event log, and
   transcript persistence contract.
-- `internal/store/sqlite` implements `app.Store` and provider persistence.
+- `internal/store/sqlite` implements `app.Store`, `compaction.CheckpointStore`,
+  and provider persistence.
 - `internal/provider` defines the provider seam; `internal/provider/catalog`
   owns the SQLite-backed dynamic catalog with cross-process `PRAGMA data_version`
   synchronization; `internal/provider/presets` owns the embedded/cached preset

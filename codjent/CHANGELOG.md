@@ -9,6 +9,30 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 ## [Unreleased]
 
+### Added
+
+- Default-on automatic mid-run context compaction and single-attempt reactive
+  `llm.KindContextOverflow` recovery on main-thread runs using Gojent `v0.6.0`'s
+  `compaction.Chain` (`ToolPruner` → active-model `Summarizer` →
+  `SlidingWindow`), rolling compaction token usage into run usage reporting and
+  emitting ACP `compaction_update` notifications only when compaction executes
+  or fails (staying silent on routine no-op steps).
+- Non-destructive SQLite compaction checkpoints (`compaction_checkpoints` table
+  via idempotent schema migration implementing `compaction.CheckpointStore`),
+  preserving full append-only raw history in `messages` for `session/resume`
+  replay, copying active checkpoints on `CloneThread`, cascade-deleting them on
+  `DeleteThread`, and validating `PrefixHash` staleness on load.
+- `--auto-compact` / `CODJENT_AUTO_COMPACT` configuration kill-switch (default
+  `true`, flag overrides environment variable).
+
+### Changed
+
+- Upgraded `github.com/ijaidev/gojent` dependency from `v0.4.0` to `v0.6.0`.
+- Migrated manual `/compact` from destructive `ReplaceMessages` history
+  deletion to non-destructive SQLite checkpoint persistence while preserving
+  `compaction_summary_chunk` streaming, cancellation safety, and thread
+  busy-state serialization.
+
 ## [0.5.0] - 2026-12-08
 
 ### Added

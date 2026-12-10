@@ -10,11 +10,14 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"time"
 
 	"github.com/ijaidev/gojent/codjent/internal/app"
+	"github.com/ijaidev/gojent/compaction"
 	"github.com/ijaidev/gojent/core/llm"
+	"github.com/ijaidev/gojent/core/session"
 
 	// Register the pure-Go SQLite driver with database/sql.
 	_ "modernc.org/sqlite"
@@ -53,6 +56,15 @@ CREATE TABLE IF NOT EXISTS messages (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS compaction_checkpoints (
+    thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+    raw_offset INTEGER NOT NULL,
+    prefix_hash TEXT NOT NULL DEFAULT '',
+    format_version INTEGER NOT NULL DEFAULT %d,
+    messages TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS providers (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -89,14 +101,17 @@ CREATE INDEX IF NOT EXISTS idx_messages_thread_seq ON messages(thread_id, seq);
 CREATE INDEX IF NOT EXISTS idx_threads_provider ON threads(provider);
 CREATE INDEX IF NOT EXISTS idx_provider_models_position ON provider_models(provider_id, position);
 CREATE INDEX IF NOT EXISTS idx_provider_headers_position ON provider_headers(provider_id, position);
-`, llm.FormatVersion)
+`, llm.FormatVersion, llm.FormatVersion)
 
-// Store is a SQLite-backed app.Store.
+// Store is a SQLite-backed app.Store and compaction.CheckpointStore.
 type Store struct {
 	db *sql.DB
 }
 
-var _ app.Store = (*Store)(nil)
+var (
+	_ app.Store                  = (*Store)(nil)
+	_ compaction.CheckpointStore = (*Store)(nil)
+)
 
 // New opens (or creates) a SQLite database and applies the schema.
 func New(ctx context.Context, path string) (*Store, error) {
@@ -554,6 +569,15 @@ func (s *Store) CloneThread(ctx context.Context, sourceID string, clone *app.Thr
 		return fmt.Errorf("sqlite: clone messages: %w", err)
 	}
 
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO compaction_checkpoints (thread_id, raw_offset, prefix_hash, format_version, messages, updated_at)
+		SELECT ?, raw_offset, prefix_hash, format_version, messages, updated_at
+		FROM compaction_checkpoints WHERE thread_id = ?`,
+		clone.ID, sourceID,
+	); err != nil {
+		return fmt.Errorf("sqlite: clone compaction checkpoint: %w", err)
+	}
+
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("sqlite: commit clone: %w", err)
 	}
@@ -670,6 +694,9 @@ func (s *Store) ReplaceMessages(ctx context.Context, threadID string, messages .
 	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE thread_id = ?`, threadID); err != nil {
 		return fmt.Errorf("sqlite: clear messages: %w", err)
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM compaction_checkpoints WHERE thread_id = ?`, threadID); err != nil {
+		return fmt.Errorf("sqlite: clear compaction checkpoint: %w", err)
+	}
 	if err := insertMessages(ctx, tx, threadID, messages); err != nil {
 		return err
 	}
@@ -749,6 +776,175 @@ func (s *Store) ListMessages(ctx context.Context, threadID string) ([]*app.Messa
 		return nil, fmt.Errorf("sqlite: list messages: %w", err)
 	}
 	return messages, nil
+}
+
+// LoadCheckpoint implements compaction.CheckpointStore.
+func (s *Store) LoadCheckpoint(ctx context.Context, sess session.Session) (compaction.Checkpoint, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return compaction.Checkpoint{}, false, err
+	}
+	if err := sess.Validate(); err != nil {
+		return compaction.Checkpoint{}, false, err
+	}
+
+	var (
+		rawOffset     int
+		prefixHash    string
+		formatVersion int
+		rawMessages   string
+	)
+	err := s.db.QueryRowContext(ctx, `
+		SELECT raw_offset, prefix_hash, format_version, messages
+		FROM compaction_checkpoints
+		WHERE thread_id = ?`, sess.ID,
+	).Scan(&rawOffset, &prefixHash, &formatVersion, &rawMessages)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return compaction.Checkpoint{}, false, nil
+		}
+		return compaction.Checkpoint{}, false, fmt.Errorf("sqlite: load compaction checkpoint: %w", err)
+	}
+	if formatVersion != llm.FormatVersion {
+		return compaction.Checkpoint{}, false, fmt.Errorf("%w: got %d, want %d",
+			llm.ErrUnsupportedFormatVersion, formatVersion, llm.FormatVersion)
+	}
+
+	var encoded []json.RawMessage
+	if err := json.Unmarshal([]byte(rawMessages), &encoded); err != nil {
+		return compaction.Checkpoint{}, false, fmt.Errorf("sqlite: decode compaction checkpoint: %w", err)
+	}
+	messages := make([]llm.Message, 0, len(encoded))
+	for i, raw := range encoded {
+		msg, err := llm.UnmarshalMessage(raw)
+		if err != nil {
+			return compaction.Checkpoint{}, false, fmt.Errorf("sqlite: decode compaction checkpoint message %d: %w", i, err)
+		}
+		messages = append(messages, msg)
+	}
+	return compaction.Checkpoint{
+		Offset:     rawOffset,
+		PrefixHash: prefixHash,
+		Messages:   messages,
+	}, true, nil
+}
+
+// SaveCheckpoint implements compaction.CheckpointStore.
+func (s *Store) SaveCheckpoint(ctx context.Context, sess session.Session, cp compaction.Checkpoint) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := sess.Validate(); err != nil {
+		return err
+	}
+	if err := validateCheckpoint(cp); err != nil {
+		return err
+	}
+
+	encoded := make([]json.RawMessage, 0, len(cp.Messages))
+	for i := range cp.Messages {
+		raw, err := llm.MarshalMessage(cp.Messages[i])
+		if err != nil {
+			return fmt.Errorf("sqlite: encode compaction checkpoint message %d: %w", i, err)
+		}
+		encoded = append(encoded, json.RawMessage(raw))
+	}
+	payload, err := json.Marshal(encoded)
+	if err != nil {
+		return fmt.Errorf("sqlite: marshal compaction checkpoint: %w", err)
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("sqlite: begin save compaction checkpoint: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var exists int
+	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM threads WHERE id = ?`, sess.ID).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return app.ErrThreadNotFound
+		}
+		return fmt.Errorf("sqlite: find thread for checkpoint: %w", err)
+	}
+
+	now := formatTime(time.Now().UTC())
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO compaction_checkpoints (thread_id, raw_offset, prefix_hash, format_version, messages, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(thread_id) DO UPDATE SET
+			raw_offset = excluded.raw_offset,
+			prefix_hash = excluded.prefix_hash,
+			format_version = excluded.format_version,
+			messages = excluded.messages,
+			updated_at = excluded.updated_at`,
+		sess.ID, cp.Offset, cp.PrefixHash, llm.FormatVersion, string(payload), now,
+	); err != nil {
+		return fmt.Errorf("sqlite: save compaction checkpoint: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE threads SET updated_at = ? WHERE id = ?`, now, sess.ID); err != nil {
+		return fmt.Errorf("sqlite: touch thread for checkpoint: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("sqlite: commit compaction checkpoint: %w", err)
+	}
+	return nil
+}
+
+func validateCheckpoint(cp compaction.Checkpoint) error {
+	if cp.Offset <= 0 {
+		return fmt.Errorf("%w: offset must be positive, got %d", compaction.ErrInvalidCheckpoint, cp.Offset)
+	}
+	if len(cp.Messages) == 0 {
+		return fmt.Errorf("%w: empty messages", compaction.ErrInvalidCheckpoint)
+	}
+	for i := range cp.Messages {
+		for j, part := range cp.Messages[i].Content {
+			if isNilPart(part) {
+				return fmt.Errorf("%w: message %d content[%d]: nil part", compaction.ErrInvalidCheckpoint, i, j)
+			}
+			if result, ok := part.(*llm.ToolResultPart); ok {
+				for k, nested := range result.Content {
+					if isNilPart(nested) {
+						return fmt.Errorf("%w: message %d content[%d] tool result content[%d]: nil part", compaction.ErrInvalidCheckpoint, i, j, k)
+					}
+				}
+			}
+		}
+	}
+	if err := llm.ValidateTranscript(cp.Messages); err != nil {
+		return fmt.Errorf("%w: %w", compaction.ErrInvalidCheckpoint, err)
+	}
+	if last := cp.Messages[len(cp.Messages)-1]; last.Role == llm.RoleAssistant {
+		for _, call := range last.ToolCalls() {
+			switch call.EffectiveKind() {
+			case llm.ToolKindFunction, llm.ToolKindCustom, llm.ToolKindMCP:
+				return fmt.Errorf("%w: unresolved trailing tool call %q", compaction.ErrInvalidCheckpoint, call.CallID)
+			}
+		}
+	}
+	return nil
+}
+
+func isNilPart(part llm.Part) bool {
+	if part == nil {
+		return true
+	}
+	v := reflect.ValueOf(part)
+	switch v.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return v.IsNil()
+	default:
+		return false
+	}
 }
 
 // Close implements app.Store.

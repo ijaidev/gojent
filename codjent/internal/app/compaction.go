@@ -2,12 +2,18 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 
+	"github.com/ijaidev/gojent/compaction"
+	"github.com/ijaidev/gojent/core/agent"
 	"github.com/ijaidev/gojent/core/llm"
+	"github.com/ijaidev/gojent/core/session"
 )
 
 const (
@@ -23,20 +29,22 @@ Keep decisions, the current task state, important files and commands, unresolved
 )
 
 // Compaction is one explicit, in-flight transcript compaction. StartCompaction
-// reserves the thread; Run performs the model call and atomic replacement;
+// reserves the thread; Run performs the model call and atomic checkpoint write;
 // Release clears the reservation after terminal updates are emitted.
 type Compaction struct {
 	// ID identifies this compaction in progress updates.
 	ID string
 
-	service      *Service
-	threadID     string
-	thread       *Thread
-	history      []*Message
-	instructions string
-	ctx          context.Context
-	cancel       context.CancelFunc
-	stopService  func() bool
+	service        *Service
+	threadID       string
+	thread         *Thread
+	activeMessages []llm.Message
+	rawOffset      int
+	prefixHash     string
+	instructions   string
+	ctx            context.Context
+	cancel         context.CancelFunc
+	stopService    func() bool
 }
 
 // CompactionResult is a successful compaction's outcome.
@@ -86,6 +94,17 @@ func (s *Service) StartCompaction(ctx context.Context, threadID, instructions st
 		s.mu.Unlock()
 		return nil, fmt.Errorf("%w: thread has no conversation history to compact", ErrInvalidInput)
 	}
+	rawLLM := messagesToLLM(history)
+	activeMessages, err := s.materializeMessages(ctx, threadID, rawLLM)
+	if err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	prefixHash, err := hashCompactionMessages(rawLLM)
+	if err != nil {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("compaction: hash raw transcript: %w", err)
+	}
 
 	compactionCtx, cancel := context.WithCancel(ctx)
 	// A closing service must stop compaction even when the transport context
@@ -96,15 +115,17 @@ func (s *Service) StartCompaction(ctx context.Context, threadID, instructions st
 	s.mu.Unlock()
 
 	return &Compaction{
-		ID:           id,
-		service:      s,
-		threadID:     threadID,
-		thread:       thread,
-		history:      history,
-		instructions: instructions,
-		ctx:          compactionCtx,
-		cancel:       cancel,
-		stopService:  stopService,
+		ID:             id,
+		service:        s,
+		threadID:       threadID,
+		thread:         thread,
+		activeMessages: activeMessages,
+		rawOffset:      len(rawLLM),
+		prefixHash:     prefixHash,
+		instructions:   instructions,
+		ctx:            compactionCtx,
+		cancel:         cancel,
+		stopService:    stopService,
 	}, nil
 }
 
@@ -114,10 +135,11 @@ func (c *Compaction) Cancel() {
 	c.cancel()
 }
 
-// Run summarizes the captured transcript and, only on success, atomically
-// replaces the stored history with one summary message. progress receives
-// summary text deltas in order. Run must be called exactly once, and Release
-// must be called after the terminal updates are emitted.
+// Run summarizes the captured materialized transcript and, only on success,
+// atomically records a non-destructive checkpoint covering the raw thread
+// history without deleting stored messages. progress receives summary text
+// deltas in order. Run must be called exactly once, and Release must be called
+// after the terminal updates are emitted.
 func (c *Compaction) Run(progress func(string)) (result *CompactionResult, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -126,7 +148,8 @@ func (c *Compaction) Run(progress func(string)) (result *CompactionResult, err e
 		}
 	}()
 
-	model, err := c.service.models.NewModel(c.ctx, c.thread.Provider, c.thread.Model)
+	runCtx := session.NewContext(c.ctx, session.Session{ID: c.threadID})
+	model, err := c.service.models.NewModel(runCtx, c.thread.Provider, c.thread.Model)
 	if err != nil {
 		if c.ctx.Err() != nil {
 			return nil, ErrCompactionCanceled
@@ -134,7 +157,7 @@ func (c *Compaction) Run(progress func(string)) (result *CompactionResult, err e
 		return nil, fmt.Errorf("create model: %w", err)
 	}
 
-	request, err := compactionRequest(c.history, c.instructions, model.Info())
+	request, err := compactionRequest(c.activeMessages, c.instructions, model.Info())
 	if err != nil {
 		return nil, err
 	}
@@ -142,7 +165,7 @@ func (c *Compaction) Run(progress func(string)) (result *CompactionResult, err e
 		return nil, fmt.Errorf("compaction request: %w", err)
 	}
 
-	summary, err := streamCompactionSummary(c.ctx, model, request, progress)
+	summary, err := streamCompactionSummary(runCtx, model, request, progress)
 	if err != nil {
 		if c.ctx.Err() != nil {
 			return nil, ErrCompactionCanceled
@@ -157,17 +180,18 @@ func (c *Compaction) Run(progress func(string)) (result *CompactionResult, err e
 		return nil, ErrCompactionCanceled
 	}
 
-	message := &Message{
-		ID:        newID("msg"),
-		ThreadID:  c.threadID,
-		Payload:   llm.UserMessageWithParts(llm.NewTextPart(compactionSummaryPrefix + summary)),
-		CreatedAt: nowUTC(),
+	cp := compaction.Checkpoint{
+		Offset:     c.rawOffset,
+		PrefixHash: c.prefixHash,
+		Messages: []llm.Message{
+			llm.UserMessageWithParts(llm.NewTextPart(compactionSummaryPrefix + summary)),
+		},
 	}
-	if err := c.service.store.ReplaceMessages(c.ctx, c.threadID, message); err != nil {
+	if err := c.service.checkpoints.SaveCheckpoint(c.ctx, session.Session{ID: c.threadID}, cp); err != nil {
 		if c.ctx.Err() != nil {
 			return nil, ErrCompactionCanceled
 		}
-		return nil, fmt.Errorf("replace history: %w", err)
+		return nil, fmt.Errorf("save compaction checkpoint: %w", err)
 	}
 	return &CompactionResult{ID: c.ID, Summary: summary}, nil
 }
@@ -275,7 +299,7 @@ func validateCompactionResponse(response *llm.Response) error {
 // compactionRequest builds a single-user-message summarization request. The
 // transcript is flattened text so provider replay never sees stale tool calls
 // or results.
-func compactionRequest(history []*Message, instructions string, info llm.Info) (*llm.Request, error) {
+func compactionRequest(history []llm.Message, instructions string, info llm.Info) (*llm.Request, error) {
 	limit := compactionTranscriptLimit(info, len(instructions))
 	if limit <= 0 {
 		return nil, fmt.Errorf("%w: compaction instructions leave no room for conversation transcript", ErrInvalidInput)
@@ -327,17 +351,15 @@ func compactionTranscriptLimit(info llm.Info, instructionBytes int) int {
 	return limit
 }
 
-func compactionTranscript(history []*Message, limit int) string {
+func compactionTranscript(history []llm.Message, limit int) string {
 	var builder strings.Builder
-	for _, message := range history {
-		if message == nil {
-			continue
-		}
+	for i := range history {
+		message := &history[i]
 		text := compactionMessageText(message)
 		if text == "" {
 			continue
 		}
-		switch message.Payload.Role {
+		switch message.Role {
 		case llm.RoleUser:
 			builder.WriteString("User:\n")
 		case llm.RoleAssistant:
@@ -357,9 +379,9 @@ func compactionTranscript(history []*Message, limit int) string {
 	return truncateCompactionTail(transcript, limit)
 }
 
-func compactionMessageText(message *Message) string {
-	parts := make([]string, 0, len(message.Payload.Content))
-	for _, part := range message.Payload.Content {
+func compactionMessageText(message *llm.Message) string {
+	parts := make([]string, 0, len(message.Content))
+	for _, part := range message.Content {
 		switch typed := part.(type) {
 		case *llm.TextPart:
 			if text := strings.TrimSpace(typed.Text); text != "" {
@@ -415,4 +437,289 @@ func truncateCompactionTail(text string, limit int) string {
 		return marker
 	}
 	return marker + "\n" + string(runes[len(runes)-limit:])
+}
+
+type staticSessionStore struct {
+	messages []llm.Message
+}
+
+func (s staticSessionStore) Load(_ context.Context, _ session.Session) ([]llm.Message, error) {
+	return llm.CloneMessages(s.messages), nil
+}
+
+func (s staticSessionStore) Append(_ context.Context, _ session.Session, _ ...llm.Message) error {
+	return nil
+}
+
+func messagesToLLM(messages []*Message) []llm.Message {
+	out := make([]llm.Message, 0, len(messages))
+	for _, msg := range messages {
+		if msg == nil {
+			continue
+		}
+		out = append(out, msg.ToLLM())
+	}
+	return out
+}
+
+// materializeMessages applies the latest valid compaction checkpoint (if any)
+// over raw using compaction.WrapStore, falling back cleanly to raw when a
+// checkpoint is absent, out of bounds, prefix-mismatched, or invalid.
+func (s *Service) materializeMessages(ctx context.Context, threadID string, raw []llm.Message) ([]llm.Message, error) {
+	if len(raw) == 0 || s.checkpoints == nil {
+		return llm.CloneMessages(raw), nil
+	}
+	wrapped, err := compaction.WrapStore(staticSessionStore{messages: raw}, s.checkpoints)
+	if err != nil {
+		return nil, err
+	}
+	loaded, err := wrapped.Load(ctx, session.Session{ID: threadID})
+	if err != nil {
+		if errors.Is(err, compaction.ErrInvalidCheckpoint) {
+			return llm.CloneMessages(raw), nil
+		}
+		return nil, err
+	}
+	return loaded, nil
+}
+
+// hashCompactionMessages computes the canonical SHA-256 digest matching
+// compaction.Checkpoint.PrefixHash.
+func hashCompactionMessages(messages []llm.Message) (string, error) {
+	h := sha256.New()
+	for i := range messages {
+		encoded, err := llm.MarshalMessage(messages[i])
+		if err != nil {
+			return "", err
+		}
+		_, _ = fmt.Fprintf(h, "%d:", len(encoded))
+		_, _ = h.Write(encoded)
+		_, _ = h.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+type pendingCheckpoint struct {
+	coveredOffset int
+	messages      []llm.Message
+}
+
+type runCompactor struct {
+	chain           *compaction.Chain
+	rawCountAtStart int
+	transcript      *transcriptSink
+	emit            func(CompactionEvent)
+
+	mu             sync.Mutex
+	activeID       string
+	activeStep     int
+	activeTrigger  string
+	activeNotified bool
+	pending        *pendingCheckpoint
+}
+
+type compactionProgressModel struct {
+	base    llm.Model
+	onStart func()
+}
+
+func (m *compactionProgressModel) ModelID() string {
+	return m.base.ModelID()
+}
+
+func (m *compactionProgressModel) Info() llm.Info {
+	return m.base.Info()
+}
+
+func (m *compactionProgressModel) Generate(ctx context.Context, req *llm.Request) (*llm.Response, error) {
+	if m.onStart != nil {
+		m.onStart()
+	}
+	return m.base.Generate(ctx, req)
+}
+
+func newRunCompactor(model llm.Model, rawCountAtStart int, transcript *transcriptSink, emit func(CompactionEvent)) (*runCompactor, error) {
+	rc := &runCompactor{
+		rawCountAtStart: rawCountAtStart,
+		transcript:      transcript,
+		emit:            emit,
+	}
+
+	pruner, err := compaction.NewToolPruner(compaction.ToolPrunerConfig{
+		HighWatermarkFraction: 0.80,
+		LowWatermarkFraction:  0.60,
+		ProtectRecentTurns:    1,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create tool pruner: %w", err)
+	}
+
+	summarizer, err := compaction.NewSummarizer(compaction.SummarizerConfig{
+		Model:              &compactionProgressModel{base: model, onStart: rc.emitInProgress},
+		Instructions:       compactionInstructions,
+		SummaryPrefix:      compactionSummaryPrefix,
+		TriggerFraction:    0.80,
+		ProtectRecentTurns: 1,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create summarizer: %w", err)
+	}
+
+	window, err := compaction.NewSlidingWindow(compaction.SlidingWindowConfig{
+		MaxTokensFraction: 0.80,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create sliding window: %w", err)
+	}
+
+	chain, err := compaction.NewChain(compaction.ChainConfig{
+		Stages:         []agent.Compactor{pruner, summarizer, window},
+		TargetFraction: 0.60,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create compaction chain: %w", err)
+	}
+
+	rc.chain = chain
+	return rc, nil
+}
+
+func (rc *runCompactor) emitInProgress() {
+	rc.mu.Lock()
+	if rc.activeID == "" || rc.activeNotified {
+		rc.mu.Unlock()
+		return
+	}
+	rc.activeNotified = true
+	ev := CompactionEvent{
+		ID:      rc.activeID,
+		Step:    rc.activeStep,
+		Trigger: rc.activeTrigger,
+		Status:  "in_progress",
+	}
+	rc.mu.Unlock()
+	if rc.emit != nil {
+		rc.emit(ev)
+	}
+}
+
+func (rc *runCompactor) Compact(ctx context.Context, req agent.CompactionRequest) (agent.CompactionResult, error) {
+	id := newID("cmp")
+	trigger := string(req.Trigger)
+	producedBefore := 0
+	if rc.transcript != nil {
+		producedBefore = rc.transcript.producedCount()
+	}
+
+	rc.mu.Lock()
+	rc.activeID = id
+	rc.activeStep = req.Step
+	rc.activeTrigger = trigger
+	rc.activeNotified = false
+	rc.mu.Unlock()
+
+	defer func() {
+		rc.mu.Lock()
+		rc.activeID = ""
+		rc.activeNotified = false
+		rc.mu.Unlock()
+	}()
+
+	if req.Session != nil {
+		if _, ok := session.FromContext(ctx); !ok {
+			ctx = session.NewContext(ctx, *req.Session)
+		}
+	}
+
+	if req.Trigger == agent.CompactionReactive {
+		rc.emitInProgress()
+	}
+
+	res, err := rc.chain.Compact(ctx, req)
+	if err != nil {
+		if ctx.Err() == nil {
+			rc.emitInProgress()
+			if rc.emit != nil {
+				rc.emit(CompactionEvent{
+					ID:      id,
+					Step:    req.Step,
+					Trigger: trigger,
+					Status:  "failed",
+					Error:   err.Error(),
+				})
+			}
+		} else if rc.wasNotified() && rc.emit != nil {
+			rc.emit(CompactionEvent{
+				ID:      id,
+				Step:    req.Step,
+				Trigger: trigger,
+				Status:  "cancelled", //nolint:misspell // ACP defines the British spelling.
+				Error:   "compaction interrupted",
+			})
+		}
+		return res, err
+	}
+
+	if !res.Compacted {
+		if rc.wasNotified() && rc.emit != nil {
+			rc.emit(CompactionEvent{
+				ID:      id,
+				Step:    req.Step,
+				Trigger: trigger,
+				Status:  "completed",
+			})
+		}
+		return res, nil
+	}
+
+	rc.emitInProgress()
+	if rc.emit != nil {
+		rc.emit(CompactionEvent{
+			ID:      id,
+			Step:    req.Step,
+			Trigger: trigger,
+			Status:  "completed",
+			Summary: extractCompactionSummary(res.Messages),
+		})
+	}
+	if ctx.Err() == nil && rc.rawCountAtStart+producedBefore > 0 && len(res.Messages) > 0 {
+		rc.mu.Lock()
+		rc.pending = &pendingCheckpoint{
+			coveredOffset: rc.rawCountAtStart + producedBefore,
+			messages:      llm.CloneMessages(res.Messages),
+		}
+		rc.mu.Unlock()
+	}
+	return res, nil
+}
+
+func (rc *runCompactor) wasNotified() bool {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	return rc.activeNotified
+}
+
+func (rc *runCompactor) pendingCheckpoint() *pendingCheckpoint {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	if rc.pending == nil {
+		return nil
+	}
+	return &pendingCheckpoint{
+		coveredOffset: rc.pending.coveredOffset,
+		messages:      llm.CloneMessages(rc.pending.messages),
+	}
+}
+
+func extractCompactionSummary(messages []llm.Message) string {
+	for i := range messages {
+		if messages[i].Role != llm.RoleUser {
+			continue
+		}
+		text := messages[i].Text()
+		if strings.HasPrefix(text, compactionSummaryPrefix) {
+			return strings.TrimSpace(strings.TrimPrefix(text, compactionSummaryPrefix))
+		}
+	}
+	return ""
 }
