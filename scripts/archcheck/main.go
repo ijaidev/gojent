@@ -323,9 +323,9 @@ func run(root string) ([]violation, error) {
 			})
 		}
 
-		// Check AST invariants: no fmt stdout writes in core, snake_case JSON tags in core/tools,
+		// Check AST invariants: no fmt stdout writes in core, snake_case JSON tags in core/tools/compaction,
 		// httpheader.Merge usage in external providers, and reachable conformance suite calls in tests.
-		checkJSONTags := !isTest && (from == "core" || from == "tools") &&
+		checkJSONTags := !isTest && (from == "core" || from == "tools" || from == "compaction") &&
 			!strings.HasPrefix(rel, "core/llm/llmtest/") &&
 			!strings.HasPrefix(rel, "core/session/sessiontest/")
 		checkCoreFmt := from == "core" && !isTest && (len(fmtAliases) > 0 || fmtDotImport)
@@ -441,6 +441,8 @@ func areaFor(rel string) string {
 		return "store:" + pathSegment(rel, "stores/")
 	case strings.HasPrefix(rel, "tools/"):
 		return "tools"
+	case strings.HasPrefix(rel, "compaction/"):
+		return "compaction"
 	case strings.HasPrefix(rel, "mcp/"):
 		return "mcp"
 	case strings.HasPrefix(rel, "telemetry/"):
@@ -492,6 +494,8 @@ func importArea(importPath string) (string, bool) {
 		return "store:" + firstSegment(strings.TrimPrefix(rest, "stores/")), true
 	case rest == "tools" || strings.HasPrefix(rest, "tools/"):
 		return "tools", true
+	case rest == "compaction" || strings.HasPrefix(rest, "compaction/"):
+		return "compaction", true
 	case rest == "mcp" || strings.HasPrefix(rest, "mcp/"):
 		return "mcp", true
 	case rest == "telemetry" || strings.HasPrefix(rest, "telemetry/"):
@@ -535,6 +539,8 @@ func allowed(from, to string) bool {
 		return to == "core"
 	case "tools":
 		return to == "core"
+	case "compaction":
+		return to == "core"
 	case "mcp":
 		return to == "core"
 	case "telemetry":
@@ -563,7 +569,7 @@ func allowed(from, to string) bool {
 // providers/mockllm is the only provider that lives in the root module.
 func stdlibOnly(area string) bool {
 	switch area {
-	case "core", "tools", "root", "providers/internal", "provider:mockllm", "codjent/acp":
+	case "core", "tools", "compaction", "root", "providers/internal", "provider:mockllm", "codjent/acp":
 		return true
 	default:
 		return false
@@ -1031,7 +1037,7 @@ func checkStructJSONTags(node *ast.StructType, fset *token.FileSet, rel, from st
 					line:       fset.Position(field.Tag.Pos()).Line,
 					from:       from,
 					importPath: fmt.Sprintf("json:%q", jsonTag),
-					reason:     "public JSON struct tags in core and tools must declare an explicit snake_case name",
+					reason:     "public JSON struct tags in core, tools, and compaction must declare an explicit snake_case name",
 				})
 				continue
 			}
@@ -1041,7 +1047,7 @@ func checkStructJSONTags(node *ast.StructType, fset *token.FileSet, rel, from st
 					line:       fset.Position(field.Tag.Pos()).Line,
 					from:       from,
 					importPath: fmt.Sprintf("json:%q", key),
-					reason:     "public JSON struct tags in core and tools must use snake_case",
+					reason:     "public JSON struct tags in core, tools, and compaction must use snake_case",
 				})
 			}
 			continue
@@ -1055,7 +1061,7 @@ func checkStructJSONTags(node *ast.StructType, fset *token.FileSet, rel, from st
 				line:       fset.Position(field.Pos()).Line,
 				from:       from,
 				importPath: exportedNames[0],
-				reason:     "exported fields in JSON-tagged core/tools structs must declare a snake_case json tag or json:\"-\"",
+				reason:     "exported fields in JSON-tagged core/tools/compaction structs must declare a snake_case json tag or json:\"-\"",
 			})
 		}
 	}
