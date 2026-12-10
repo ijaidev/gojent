@@ -17,6 +17,8 @@ func TestAreaFor(t *testing.T) {
 	}{
 		{name: "core", path: "core/llm/llm.go", want: "core"},
 		{name: "tools", path: "tools/fs/fs.go", want: "tools"},
+		{name: "compaction", path: "compaction/compaction.go", want: "compaction"},
+		{name: "compaction subpackage", path: "compaction/internal/helper.go", want: "compaction"},
 		{name: "root mock provider", path: "providers/mockllm/mockllm.go", want: "provider:mockllm"},
 		{name: "shared provider helper", path: "providers/internal/httpheader/httpheader.go", want: "providers/internal"},
 		{name: "external provider", path: "providers/anthropic/anthropic.go", want: "provider:anthropic"},
@@ -57,6 +59,8 @@ func TestImportArea(t *testing.T) {
 		{name: "shared provider helper", importPath: "github.com/ijaidev/gojent/providers/internal/httpheader", want: "providers/internal", wantOK: true},
 		{name: "store", importPath: "github.com/ijaidev/gojent/stores/sqlite", want: "store:sqlite", wantOK: true},
 		{name: "tools", importPath: "github.com/ijaidev/gojent/tools/fs", want: "tools", wantOK: true},
+		{name: "compaction", importPath: "github.com/ijaidev/gojent/compaction", want: "compaction", wantOK: true},
+		{name: "compaction subpackage", importPath: "github.com/ijaidev/gojent/compaction/internal", want: "compaction", wantOK: true},
 		{name: "telemetry", importPath: "github.com/ijaidev/gojent/telemetry", want: "telemetry", wantOK: true},
 		{name: "telemetry subpackage", importPath: "github.com/ijaidev/gojent/telemetry/internal", want: "telemetry", wantOK: true},
 		{name: "codjent app", importPath: "github.com/ijaidev/gojent/codjent/internal/app", want: "codjent/app", wantOK: true},
@@ -90,6 +94,14 @@ func TestAllowed(t *testing.T) {
 		{name: "core may not import tools", from: "core", to: "tools", want: false},
 		{name: "tools may import core", from: "tools", to: "core", want: true},
 		{name: "tools may not import a provider", from: "tools", to: "provider:mockllm", want: false},
+		{name: "compaction may import core", from: "compaction", to: "core", want: true},
+		{name: "compaction may import itself", from: "compaction", to: "compaction", want: true},
+		{name: "core may not import compaction", from: "core", to: "compaction", want: false},
+		{name: "tools may not import compaction", from: "tools", to: "compaction", want: false},
+		{name: "compaction may not import tools", from: "compaction", to: "tools", want: false},
+		{name: "compaction may not import a provider", from: "compaction", to: "provider:mockllm", want: false},
+		{name: "compaction may not import a store", from: "compaction", to: "store:sqlite", want: false},
+		{name: "compaction may not import telemetry", from: "compaction", to: "telemetry", want: false},
 		{name: "provider may import core", from: "provider:openai", to: "core", want: true},
 		{name: "provider may import shared helpers", from: "provider:openai", to: "providers/internal", want: true},
 		{name: "provider may import itself", from: "provider:openai", to: "provider:openai", want: true},
@@ -145,6 +157,7 @@ func TestStdlibOnly(t *testing.T) {
 	}{
 		{name: "core", area: "core", want: true},
 		{name: "tools", area: "tools", want: true},
+		{name: "compaction", area: "compaction", want: true},
 		{name: "root", area: "root", want: true},
 		{name: "shared provider helpers", area: "providers/internal", want: true},
 		{name: "root mock provider", area: "provider:mockllm", want: true},
@@ -209,6 +222,12 @@ import (
 `)
 	writeFile(t, root, "tools/fs/fs.go", `package fs
 import _ "github.com/ijaidev/gojent/core/tool"
+`)
+	writeFile(t, root, "compaction/compaction.go", `package compaction
+import (
+	_ "github.com/ijaidev/gojent/core/agent"
+	_ "github.com/ijaidev/gojent/core/llm"
+)
 `)
 	writeFile(t, root, "providers/internal/httpheader/httpheader.go", "package httpheader\n")
 	writeFile(t, root, "providers/mockllm/mockllm.go", `package mockllm
@@ -488,6 +507,14 @@ type BadToolInput struct {
 	MaxBytes int `+"`json:\"maxBytes\"`"+`
 }
 `)
+	writeFile(t, root, "compaction/types.go", `package compaction
+type GoodCheckpoint struct {
+	SummaryText string `+"`json:\"summary_text\"`"+`
+}
+type BadCheckpoint struct {
+	SummaryText string `+"`json:\"summaryText\"`"+`
+}
+`)
 	// ACP uses external protocol camelCase and is allowed.
 	writeFile(t, root, "codjent/internal/acp/proto.go", `package acp
 type Req struct {
@@ -499,11 +526,11 @@ type Req struct {
 	if err != nil {
 		t.Fatalf("run() error = %v", err)
 	}
-	if len(violations) != 5 {
-		t.Fatalf("run() violations = %d, want 5:\n%s", len(violations), joinViolations(violations))
+	if len(violations) != 6 {
+		t.Fatalf("run() violations = %d, want 6:\n%s", len(violations), joinViolations(violations))
 	}
 	joined := joinViolations(violations)
-	for _, want := range []string{"userId", ",omitempty", "Untagged", "baseObj", "maxBytes"} {
+	for _, want := range []string{"userId", ",omitempty", "Untagged", "baseObj", "maxBytes", "summaryText"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("violations missing %q:\n%s", want, joined)
 		}
@@ -774,6 +801,53 @@ import _ "github.com/ijaidev/gojent/telemetry"
 		`telemetry/bad_dep.go:2: telemetry imports "github.com/ijaidev/gojent/providers/openai"`,
 		`core/agent/bad.go:2: core imports "github.com/ijaidev/gojent/telemetry"`,
 		`mcp/bad.go:2: mcp imports "github.com/ijaidev/gojent/telemetry"`,
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("violations missing %q:\n%s", want, joined)
+		}
+	}
+}
+
+func TestRunCompactionRestrictions(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	writeFile(t, root, "go.mod", "module github.com/ijaidev/gojent\n\ngo 1.25.5\n")
+	writeFile(t, root, "compaction/ok.go", `package compaction
+import (
+	"context"
+	_ "github.com/ijaidev/gojent/core/agent"
+	_ "github.com/ijaidev/gojent/core/llm"
+	_ "github.com/ijaidev/gojent/core/session"
+)
+var _ = context.Background
+`)
+	writeFile(t, root, "compaction/bad_provider.go", `package compaction
+import _ "github.com/ijaidev/gojent/providers/mockllm"
+`)
+	writeFile(t, root, "compaction/bad_tools.go", `package compaction
+import _ "github.com/ijaidev/gojent/tools/fs"
+`)
+	writeFile(t, root, "compaction/bad_third_party.go", `package compaction
+import _ "github.com/example/tokenizer"
+`)
+	writeFile(t, root, "core/agent/bad_compaction.go", `package agent
+import _ "github.com/ijaidev/gojent/compaction"
+`)
+
+	violations, err := run(root)
+	if err != nil {
+		t.Fatalf("run() error = %v", err)
+	}
+	if len(violations) != 4 {
+		t.Fatalf("run() violations = %d, want 4:\n%s", len(violations), joinViolations(violations))
+	}
+	joined := joinViolations(violations)
+	for _, want := range []string{
+		`compaction/bad_provider.go:2: compaction imports "github.com/ijaidev/gojent/providers/mockllm"`,
+		`compaction/bad_tools.go:2: compaction imports "github.com/ijaidev/gojent/tools/fs"`,
+		`compaction/bad_third_party.go:2: compaction imports "github.com/example/tokenizer"`,
+		`core/agent/bad_compaction.go:2: core imports "github.com/ijaidev/gojent/compaction"`,
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("violations missing %q:\n%s", want, joined)
