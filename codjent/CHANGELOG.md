@@ -9,6 +9,8 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-11
+
 ### Added
 
 - Default-on automatic mid-run context compaction and single-attempt reactive
@@ -158,7 +160,8 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
   persistence, runtime provider settings catalog, HTTP/SSE API, image
   attachments, and workspace tools.
 
-[Unreleased]: https://github.com/ijaidev/gojent/compare/codjent/v0.5.0...HEAD
+[Unreleased]: https://github.com/ijaidev/gojent/compare/codjent/v0.6.0...HEAD
+[0.6.0]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.6.0
 [0.5.0]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.5.0
 [0.4.0]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.4.0
 [0.3.0]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.3.0
