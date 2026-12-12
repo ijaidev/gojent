@@ -24,7 +24,8 @@ under a new `## [x.y.z] - YYYY-MM-DD` heading.
 
 - Stop advertising MCP elicitation capabilities when no `ElicitationHandler` is
   configured or when `WithElicitationModes()` disables all modes, declining
-  unsupported or disabled elicitation modes without invoking the handler.
+  disabled `form` and `url` elicitation modes without invoking the handler
+  (unknown elicitation modes continue to return an error).
 
 ## [0.2.0] - 2026-12-02
 
