@@ -86,9 +86,11 @@ type subagentBridge struct {
 	rootSess *session
 
 	mu        sync.Mutex
+	closed    bool
 	children  map[string]*acpSubagent
 	bySession map[string]*acpSubagent
 	callRefs  map[string][]string
+	pumpWG    sync.WaitGroup
 }
 
 type acpSubagent struct {
@@ -97,6 +99,10 @@ type acpSubagent struct {
 	sessionID       string
 	parentSessionID string
 	acpSess         *session
+	terminals       *runTerminals
+
+	termMu        sync.Mutex
+	liveTerminals map[string]*terminalStream
 
 	mu              sync.Mutex
 	title           string
@@ -226,6 +232,7 @@ func (b *subagentBridge) handleCreated(ev subagent.Event) {
 		sessionID:       ev.SessionID,
 		parentSessionID: parentSessionID,
 		acpSess:         childACP,
+		terminals:       newRunTerminals(),
 		title:           ev.Title,
 		description:     ev.Description,
 		cwd:             cwd,
@@ -236,7 +243,16 @@ func (b *subagentBridge) handleCreated(ev subagent.Event) {
 	b.mu.Lock()
 	b.children[ev.SubagentID] = child
 	b.bySession[ev.SessionID] = child
+	startPump := !b.closed
+	if startPump {
+		b.pumpWG.Add(1)
+	}
 	b.mu.Unlock()
+	if startPump {
+		go b.pumpChildTerminals(child)
+	} else {
+		child.terminals.close()
+	}
 
 	b.server.registerChildSession(child)
 	if ev.ParentCallID != "" {
@@ -319,6 +335,10 @@ func (b *subagentBridge) handleIdle(ev subagent.Event) {
 	if child == nil {
 		return
 	}
+	// Deliver any causally prior terminal start/output/exit events before
+	// announcing that the child session reached idle.
+	child.flushAllTerminals()
+
 	child.mu.Lock()
 
 	turn := ev.Turn
@@ -462,11 +482,14 @@ func (b *subagentBridge) handleAgentEvent(ev subagent.Event) {
 
 		b.server.notifySessionUpdate(child.sessionID, pendingFields)
 		b.server.notifySessionUpdate(child.sessionID, inProgressFields)
+		child.terminals.announce(typed.Call.ID)
+		child.flushAnnouncedTerminals()
 
 	case agent.ToolEnd:
 		if typed.Call.ID == "" {
 			return
 		}
+		child.flushAnnouncedTerminals()
 		child.mu.Lock()
 		var record *toolCallRecord
 		if child.permissions != nil {
@@ -505,9 +528,12 @@ func (b *subagentBridge) handleAgentEvent(ev subagent.Event) {
 			text = typed.Err.Error()
 		}
 
-		content := make([]map[string]any, 0, 3)
+		content := make([]map[string]any, 0, 4)
 		if typed.Err == nil && record != nil {
 			content = append(content, child.acpSess.completedDiff(record)...)
+		}
+		if terminal := child.terminalContent(typed.Call.ID); terminal != nil {
+			content = append(content, terminal)
 		}
 		for _, linkedSessionID := range b.takeSessionLinksForTool(child.sessionID, typed.Call.ID, typed.Call.Name, text) {
 			content = append(content, map[string]any{
@@ -619,6 +645,80 @@ func (b *subagentBridge) allChildSessionIDs() []string {
 		ids = append(ids, id)
 	}
 	return ids
+}
+
+func (b *subagentBridge) observeProcess(ev app.ChildProcessEvent) {
+	var child *acpSubagent
+	if ev.SessionID != "" {
+		child = b.lookupBySession(ev.SessionID)
+	}
+	if child == nil && ev.SubagentID != "" {
+		child = b.lookupChild(ev.SubagentID)
+	}
+	if child == nil || child.terminals == nil {
+		return
+	}
+	child.terminals.observe(ev.ProcessEvent)
+}
+
+func (b *subagentBridge) pumpChildTerminals(child *acpSubagent) {
+	defer b.pumpWG.Done()
+	for {
+		select {
+		case <-child.terminals.done:
+			child.flushAllTerminals()
+			return
+		case <-child.terminals.wake:
+			child.flushAnnouncedTerminals()
+		}
+	}
+}
+
+func (b *subagentBridge) close() {
+	b.mu.Lock()
+	b.closed = true
+	children := make([]*acpSubagent, 0, len(b.children))
+	for _, child := range b.children {
+		children = append(children, child)
+	}
+	b.mu.Unlock()
+	for _, child := range children {
+		if child.terminals != nil {
+			child.terminals.close()
+		}
+	}
+	b.pumpWG.Wait()
+}
+
+func (c *acpSubagent) flushAnnouncedTerminals() {
+	if c == nil || c.terminals == nil || c.bridge == nil {
+		return
+	}
+	c.termMu.Lock()
+	defer c.termMu.Unlock()
+	for _, ev := range c.terminals.takeAnnounced() {
+		emitTerminalEvent(c.bridge.server, c.sessionID, &c.liveTerminals, ev)
+	}
+}
+
+func (c *acpSubagent) flushAllTerminals() {
+	if c == nil || c.terminals == nil || c.bridge == nil {
+		return
+	}
+	c.termMu.Lock()
+	defer c.termMu.Unlock()
+	for _, ev := range c.terminals.takeAll() {
+		emitTerminalEvent(c.bridge.server, c.sessionID, &c.liveTerminals, ev)
+	}
+}
+
+func (c *acpSubagent) terminalContent(callID string) map[string]any {
+	if c == nil {
+		return nil
+	}
+	c.termMu.Lock()
+	defer c.termMu.Unlock()
+	return terminalContentFor(c.liveTerminals, callID)
 }
 
 func (c *acpSubagent) beginAction() func(resuming bool) {
@@ -980,5 +1080,8 @@ func (sess *session) closeSubagents(ctx context.Context, server *Server) {
 		if err := sess.subagents.Close(closeCtx); err != nil && !errors.Is(err, app.ErrClosed) && server != nil {
 			server.logger.Printf("session %s: close subagents: %v", sess.id, err)
 		}
+	}
+	if sess.subagentBridge != nil {
+		sess.subagentBridge.close()
 	}
 }

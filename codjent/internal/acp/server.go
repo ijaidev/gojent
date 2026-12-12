@@ -127,10 +127,11 @@ func (s *Server) prepareSession(sess *session) error {
 		additionalDirs = append(additionalDirs, sess.roots[1:]...)
 	}
 	subagents, err := s.service.NewSessionSubagents(app.SessionSubagentConfig{
-		ParentThreadID: sess.id,
-		Cwd:            sess.cwd,
-		AdditionalDirs: additionalDirs,
-		Observer:       bridge.observe,
+		ParentThreadID:  sess.id,
+		Cwd:             sess.cwd,
+		AdditionalDirs:  additionalDirs,
+		Observer:        bridge.observe,
+		ProcessObserver: bridge.observeProcess,
 		Approval: func(ctx context.Context, req app.ChildToolApprovalRequest) (app.ToolApprovalDecision, error) {
 			return s.approveChildTool(ctx, sess, req)
 		},

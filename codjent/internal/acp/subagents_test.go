@@ -2,6 +2,7 @@ package acp
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1719,4 +1721,124 @@ func TestSubagentPermissionEmitsRequiresActionStateUpdates(t *testing.T) {
 	want := []string{"running", "requires_action", "running", "idle"}
 	assertStateSequence(t, childStates, want)
 	assertStateSequence(t, parentMirroredStates, want)
+}
+
+func TestSubagentExecuteCommandStreamsLiveTerminals(t *testing.T) {
+	workspace := t.TempDir()
+	h := newHarness(t, customStreamModel(func(ctx context.Context, req *llm.Request) (llm.Stream, error) {
+		prompt := lastUserText(req)
+		results := allToolResults(req)
+		switch prompt {
+		case "run in worker":
+			if _, ok := results["root_spawn"]; !ok {
+				return sliceStream(ctx, toolCallStep(llm.ToolCall{
+					CallID: "root_spawn",
+					Name:   "subagent_spawn",
+					Input:  json.RawMessage(`{"profile":"worker","prompt":"echo in child","wait":true}`),
+				})...), nil
+			}
+			return sliceStream(ctx, textStep("root done")...), nil
+		case "echo in child":
+			if _, ok := results["child_exec"]; !ok {
+				return sliceStream(ctx, toolCallStep(llm.ToolCall{
+					CallID: "child_exec",
+					Name:   "execute_command",
+					Input:  json.RawMessage(`{"command":"printf 'subagent-term-out\\n'"}`),
+				})...), nil
+			}
+			return sliceStream(ctx, textStep("child done")...), nil
+		default:
+			return sliceStream(ctx, textStep("unexpected")...), nil
+		}
+	}))
+	initializeHarness(t, h)
+	rootID := createSession(t, h, 2, workspace, nil)
+	promptText(h, 3, rootID, "run in worker")
+
+	frames := collectUntilRootIdle(h, rootID, func(map[string]any) string {
+		return permissionAllowOnce
+	}, nil)
+
+	var (
+		childID            string
+		terminalID         string
+		sawToolBeforeStart bool
+		sawToolCall        bool
+		sawTerminalStart   bool
+		sawTerminalExit    bool
+		sawTerminalAnchor  bool
+		sawExitBeforeIdle  bool
+		output             strings.Builder
+	)
+	for _, f := range frames {
+		if f.update == nil {
+			continue
+		}
+		if f.sessionID == rootID && f.update["sessionUpdate"] == "subagent_update" {
+			if sid, ok := f.update["sessionId"].(string); ok && sid != "" {
+				childID = sid
+			}
+		}
+		if childID == "" || f.sessionID != childID {
+			continue
+		}
+		switch f.update["sessionUpdate"] {
+		case "tool_call_update":
+			if f.update["toolCallId"] == "child_exec" {
+				sawToolCall = true
+				if f.update["status"] == "completed" {
+					if content, ok := f.update["content"].([]any); ok {
+						for _, item := range content {
+							if block, ok := item.(map[string]any); ok && block["type"] == "terminal" && block["terminalId"] == terminalID {
+								sawTerminalAnchor = true
+							}
+						}
+					}
+				}
+			}
+		case "terminal_update":
+			if _, hasCmd := f.update["command"]; hasCmd {
+				sawTerminalStart = true
+				sawToolBeforeStart = sawToolCall
+				terminalID, _ = f.update["terminalId"].(string)
+			}
+			if exit, ok := f.update["exitStatus"].(map[string]any); ok {
+				if code, ok := exit["exitCode"].(float64); !ok || code != 0 {
+					t.Fatalf("child terminal exitStatus = %v, want exitCode 0", exit)
+				}
+				sawTerminalExit = true
+			}
+		case "terminal_output_chunk":
+			if f.update["terminalId"] == terminalID {
+				encoded, _ := f.update["data"].(string)
+				decoded, err := base64.StdEncoding.DecodeString(encoded)
+				if err != nil {
+					t.Fatalf("decode terminal_output_chunk: %v", err)
+				}
+				output.Write(decoded)
+			}
+		case "state_update":
+			if f.update["state"] == "idle" {
+				sawExitBeforeIdle = sawTerminalExit
+			}
+		}
+	}
+	if !sawTerminalStart || terminalID == "" {
+		t.Fatal("expected child terminal_update start")
+	}
+	if !sawToolBeforeStart {
+		t.Fatal("child terminal_update arrived before initial tool_call_update")
+	}
+	if !strings.Contains(output.String(), "subagent-term-out") {
+		t.Fatalf("child terminal output = %q, want subagent-term-out", output.String())
+	}
+	if !sawTerminalExit {
+		t.Fatal("expected child terminal_update exitStatus")
+	}
+	if !sawExitBeforeIdle {
+		t.Fatal("child terminal exitStatus did not arrive before child idle")
+	}
+	if !sawTerminalAnchor {
+		t.Fatal("child completed tool_call_update missing terminal content anchor")
+	}
 }
