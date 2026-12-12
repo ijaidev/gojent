@@ -293,7 +293,7 @@ func TestSubagentsIgnoresUntrustedWorkspaceFilesAndEnforcesDynamicAllowlist(t *t
 	}
 
 	slices.Sort(explorerTools)
-	wantExplorer := []string{"glob_files", "grep_files", "list_files", "read_file"}
+	wantExplorer := []string{"glob_files", "grep_files", "list_files", "load_skill", "read_file"}
 	if !slices.Equal(explorerTools, wantExplorer) {
 		t.Fatalf("explorer tools = %v, want %v", explorerTools, wantExplorer)
 	}

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ijaidev/gojent/codjent/internal/harness"
 	"github.com/ijaidev/gojent/core/agent"
 	"github.com/ijaidev/gojent/core/llm"
 	"github.com/ijaidev/gojent/core/session"
@@ -31,6 +32,7 @@ var explorerToolNames = []string{
 	"list_files",
 	"glob_files",
 	"grep_files",
+	"load_skill",
 }
 
 var workerToolNames = []string{
@@ -40,6 +42,7 @@ var workerToolNames = []string{
 	"list_files",
 	"glob_files",
 	"grep_files",
+	"load_skill",
 	"execute_command",
 	"process_status",
 	"read_process_output",
@@ -96,6 +99,7 @@ type SessionSubagents struct {
 	closed         bool
 	execTools      []*exec.Tools
 	contextWindows map[string]int
+	childTrackers  map[string]*harness.ScopedInstructionsTracker
 
 	closeStartOnce sync.Once
 	closeDone      chan struct{}
@@ -131,6 +135,7 @@ func (s *Service) NewSessionSubagents(cfg SessionSubagentConfig) (*SessionSubage
 
 	host := &SessionSubagents{
 		contextWindows: make(map[string]int),
+		childTrackers:  make(map[string]*harness.ScopedInstructionsTracker),
 	}
 
 	profiles := []subagent.Profile{
@@ -167,7 +172,7 @@ func (s *Service) NewSessionSubagents(cfg SessionSubagentConfig) (*SessionSubage
 		},
 		Workspace: scopedWorkspace,
 		ToolBuilder: func(ctx context.Context, req subagent.ToolBuildRequest) ([]tool.Tool, error) {
-			return host.buildTools(ctx, s.store, parentThreadID, parentCwd, additionalDirs, cfg.ProcessObserver, req)
+			return host.buildTools(ctx, s.store, parentThreadID, parentCwd, additionalDirs, s.userHome, cfg.ProcessObserver, req)
 		},
 		RunHooks: func(ctx context.Context, meta subagent.RunMeta) subagent.RunHooksResult {
 			return s.subagentRunHooks(ctx, host, parentThreadID, cfg.Approval, meta)
@@ -373,7 +378,7 @@ func (h *SessionSubagents) setContextWindow(sessionID string, window int) {
 	h.contextWindows[sessionID] = window
 }
 
-func (h *SessionSubagents) buildTools(ctx context.Context, store Store, rootThreadID, parentCwd string, parentAdditionalDirs []string, processObserver ChildProcessObserver, req subagent.ToolBuildRequest) ([]tool.Tool, error) {
+func (h *SessionSubagents) buildTools(ctx context.Context, store Store, rootThreadID, parentCwd string, parentAdditionalDirs []string, userHome string, processObserver ChildProcessObserver, req subagent.ToolBuildRequest) ([]tool.Tool, error) {
 	if len(req.RequestedTools) == 0 {
 		return nil, nil
 	}
@@ -400,7 +405,7 @@ func (h *SessionSubagents) buildTools(ctx context.Context, store Store, rootThre
 		}
 	}
 
-	tools, execTools, err := newToolsForNames(cwd, additionalDirs, req.RequestedTools, req.SubagentID, processObserver)
+	tools, execTools, err := newToolsForNames(cwd, additionalDirs, userHome, req.RequestedTools, req.SubagentID, processObserver)
 	if err != nil {
 		return nil, err
 	}
@@ -419,7 +424,7 @@ func (h *SessionSubagents) buildTools(ctx context.Context, store Store, rootThre
 	return tools, nil
 }
 
-func newToolsForNames(workspace string, additionalDirs, requested []string, subagentID string, processObserver ChildProcessObserver) ([]tool.Tool, *exec.Tools, error) {
+func newToolsForNames(workspace string, additionalDirs []string, userHome string, requested []string, subagentID string, processObserver ChildProcessObserver) ([]tool.Tool, *exec.Tools, error) {
 	fsConfig := fs.Config{BaseDir: workspace, AdditionalDirs: additionalDirs}
 
 	var (
@@ -493,6 +498,13 @@ func newToolsForNames(workspace string, additionalDirs, requested []string, suba
 			builtTool, err = fs.NewGlobFilesTool(fsConfig)
 		case "grep_files":
 			builtTool, err = fs.NewGrepFilesTool(fsConfig)
+		case "load_skill":
+			catalog := harness.DiscoverSkills(harness.SkillsConfig{
+				Cwd:            workspace,
+				AdditionalDirs: additionalDirs,
+				UserHome:       userHome,
+			})
+			builtTool, err = harness.NewLoadSkillTool(catalog)
 		case "execute_command", "process_status", "read_process_output", "wait_process", "kill_process":
 			var ok bool
 			builtTool, ok = execByName[name]
@@ -662,10 +674,44 @@ func (s *Service) subagentRunHooks(
 		}
 	}
 
+	subBundle := harness.LoadStartupInstructions(harness.InstructionsConfig{
+		Cwd:            cwd,
+		AdditionalDirs: childDirs,
+		UserHome:       s.userHome,
+		MaxBytes:       s.projectDocMaxBytes,
+	})
+	subSkills := harness.DiscoverSkills(harness.SkillsConfig{
+		Cwd:            cwd,
+		AdditionalDirs: childDirs,
+		UserHome:       s.userHome,
+	})
+	extraInstructions := make([]string, 0, 2)
+	if agentsText := subBundle.Format(); agentsText != "" {
+		extraInstructions = append(extraInstructions, agentsText)
+	}
+	if skillsText := subSkills.FormatPromptIndex(); skillsText != "" {
+		extraInstructions = append(extraInstructions, skillsText)
+	}
+	instructions = appendInstructions(instructions, extraInstructions)
+
+	host.mu.Lock()
+	childTracker := host.childTrackers[meta.Session.ID]
+	if childTracker == nil {
+		childTracker = subBundle.NewScopedTracker()
+		host.childTrackers[meta.Session.ID] = childTracker
+	}
+	host.mu.Unlock()
+
 	return subagent.RunHooksResult{
 		Model:        model,
 		Instructions: instructions,
 		Policy: agent.Hooks{
+			OnAfterTool: func(toolCtx context.Context, res *agent.ToolResult) {
+				if activeSess, ok := session.FromContext(toolCtx); ok && activeSess.ID != "" && activeSess.ID != meta.Session.ID {
+					return
+				}
+				attachScopedInstructions(childTracker, res)
+			},
 			OnBeforeTool: func(toolCtx context.Context, req *agent.ToolRequest) (agent.Decision, error) {
 				args := string(req.Call.Arguments)
 				if args == "" {

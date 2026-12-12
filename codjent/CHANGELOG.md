@@ -9,6 +9,11 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 ## [Unreleased]
 
+### Added
+
+- Open-standard `AGENTS.md` / `AGENTS.override.md` instruction discovery (`~/.agents/` global, git-root-to-`cwd` ancestor walk, and sorted additional workspace roots) with a configurable combined 32 KiB byte cap (`--project-doc-max-bytes` / `CODJENT_PROJECT_DOC_MAX_BYTES`), cache-safe lazy loading of deeper subdirectory instruction files on first file touch via tool-result attachment, and subagent inheritance for each subagent's effective workspace or git worktree.
+- Full `agentskills.io` progressive-disclosure skill support across workspace `.agents/skills` and user-global `~/.agents/skills` (workspace overriding user on name collision): strict frontmatter/directory validation, deterministic Tier-1 skill catalog in startup system instructions, read-only `load_skill` tool (supporting `SKILL.md` plus `references/` and `assets/` with strict per-skill symlink containment without widening workspace file sandboxing), and explicit `$<skill-name>` prompt expansion in ACP turns.
+
 ## [0.7.0] - 2026-12-12
 
 ### Added

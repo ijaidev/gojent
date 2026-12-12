@@ -76,6 +76,11 @@ func (b *lockedBuffer) String() string {
 
 func newHarness(t *testing.T, newModel func() llm.Model) *harness {
 	t.Helper()
+	return newHarnessWithConfig(t, t.TempDir(), 0, newModel)
+}
+
+func newHarnessWithConfig(t *testing.T, userHome string, projectDocMaxBytes int, newModel func() llm.Model) *harness {
+	t.Helper()
 	store, err := sqlite.New(context.Background(), filepath.Join(t.TempDir(), "codjent.db"))
 	if err != nil {
 		t.Fatalf("sqlite.New: %v", err)
@@ -96,12 +101,14 @@ func newHarness(t *testing.T, newModel func() llm.Model) *harness {
 		t.Fatalf("provider.NewRegistry: %v", err)
 	}
 	service, err := app.New(app.Config{
-		Store:           store,
-		Models:          registry,
-		Workspace:       t.TempDir(),
-		DefaultProvider: "mock",
-		DefaultModel:    "mock-1",
-		MaxSteps:        10,
+		Store:              store,
+		Models:             registry,
+		Workspace:          t.TempDir(),
+		DefaultProvider:    "mock",
+		DefaultModel:       "mock-1",
+		MaxSteps:           10,
+		ProjectDocMaxBytes: projectDocMaxBytes,
+		UserHome:           userHome,
 	})
 	if err != nil {
 		t.Fatalf("app.New: %v", err)

@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -9,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ijaidev/gojent/codjent/internal/harness"
 	"github.com/ijaidev/gojent/codjent/internal/provider"
 	"github.com/ijaidev/gojent/codjent/internal/provider/presets"
 	"github.com/ijaidev/gojent/compaction"
@@ -48,16 +50,18 @@ type RunInfo struct {
 }
 
 type run struct {
-	id           string
-	threadID     string
-	thread       *Thread
-	history      []*Message
-	user         *Message
-	approval     ToolApprovalFunc
-	observer     ProcessObserver
-	extraTools   []tool.Tool
-	subagents    *SessionSubagents
-	instructions string
+	id                 string
+	threadID           string
+	thread             *Thread
+	history            []*Message
+	user               *Message
+	approval           ToolApprovalFunc
+	observer           ProcessObserver
+	extraTools         []tool.Tool
+	subagents          *SessionSubagents
+	instructions       string
+	skills             *harness.SkillCatalog
+	scopedInstructions *harness.ScopedInstructionsTracker
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -276,7 +280,26 @@ func (s *Service) StartMessageWith(ctx context.Context, threadID string, input S
 	r.observer = input.Observer
 	r.extraTools = append([]tool.Tool(nil), input.Tools...)
 	r.subagents = input.Subagents
-	r.instructions = appendInstructions(s.instructionsFor(thread.Cwd), input.Instructions)
+	thHarness := s.harnessForThreadLocked(thread)
+	skills := input.Skills
+	if skills == nil {
+		skills = harness.DiscoverSkills(harness.SkillsConfig{
+			Cwd:            thread.Cwd,
+			AdditionalDirs: thread.AdditionalDirs,
+			UserHome:       s.userHome,
+		})
+	}
+	r.skills = skills
+	r.scopedInstructions = thHarness.tracker
+	extraInstructions := make([]string, 0, len(input.Instructions)+2)
+	if agentsText := thHarness.bundle.Format(); agentsText != "" {
+		extraInstructions = append(extraInstructions, agentsText)
+	}
+	if skillsText := skills.FormatPromptIndex(); skillsText != "" {
+		extraInstructions = append(extraInstructions, skillsText)
+	}
+	extraInstructions = append(extraInstructions, input.Instructions...)
+	r.instructions = appendInstructions(s.instructionsFor(thread.Cwd), extraInstructions)
 	s.runs[r.id] = r
 	s.activeByThread[threadID] = r.id
 	s.wg.Add(1)
@@ -610,6 +633,17 @@ func (s *Service) execute(r *run) {
 		combined = append(combined, r.extraTools...)
 		tools = combined
 	}
+	if r.skills != nil && len(r.skills.Skills()) > 0 && !hasToolNamed(tools, "load_skill") {
+		loadSkillTool, skillErr := harness.NewLoadSkillTool(r.skills)
+		if skillErr != nil {
+			s.failRun(r, fmt.Errorf("create load_skill tool: %w", skillErr))
+			return
+		}
+		combined := make([]tool.Tool, 0, len(tools)+1)
+		combined = append(combined, tools...)
+		combined = append(combined, loadSkillTool)
+		tools = combined
+	}
 	if r.thread.ParentThreadID == "" && !hasToolNamed(tools, "subagent_spawn") {
 		subHost := r.getSubagents()
 		if subHost == nil {
@@ -673,6 +707,9 @@ func (s *Service) execute(r *run) {
 		Policy: agent.Hooks{
 			OnBeforeTool: func(ctx context.Context, req *agent.ToolRequest) (agent.Decision, error) {
 				return s.beforeTool(r, ctx, req)
+			},
+			OnAfterTool: func(ctx context.Context, res *agent.ToolResult) {
+				s.afterTool(r, ctx, res)
 			},
 		},
 	})
@@ -866,6 +903,43 @@ func (s *Service) beforeTool(r *run, ctx context.Context, req *agent.ToolRequest
 		return agent.Deny, nil
 	}
 	return agent.Allow, nil
+}
+
+func (s *Service) afterTool(r *run, ctx context.Context, res *agent.ToolResult) {
+	if r.scopedInstructions == nil || res == nil || res.Err != nil || res.Result == nil {
+		return
+	}
+	if sess, ok := session.FromContext(ctx); ok && sess.ID != "" && sess.ID != r.thread.ID {
+		return
+	}
+	attachScopedInstructions(r.scopedInstructions, res)
+}
+
+func attachScopedInstructions(tracker *harness.ScopedInstructionsTracker, res *agent.ToolResult) {
+	if tracker == nil || res == nil || res.Err != nil || res.Result == nil {
+		return
+	}
+	switch res.Call.Name {
+	case "read_file", "write_file", "edit_file":
+	default:
+		return
+	}
+	var args struct {
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal(res.Call.Arguments, &args); err != nil || strings.TrimSpace(args.Path) == "" {
+		return
+	}
+	scoped := tracker.ForFile(args.Path)
+	if scoped == "" {
+		return
+	}
+	if len(res.Result.Content) == 0 && res.Result.Data != nil {
+		if parts, err := res.Result.Parts(); err == nil {
+			res.Result.Content = parts
+		}
+	}
+	res.Result.Content = append(res.Result.Content, llm.NewTextPart("\n\n"+scoped))
 }
 
 func emitToolResult(r *run, event agent.ToolEnd) {

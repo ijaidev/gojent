@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/ijaidev/gojent/codjent/internal/harness"
 	googleprovider "github.com/ijaidev/gojent/codjent/internal/provider/google"
 )
 
@@ -21,15 +22,20 @@ const DefaultMaxSteps = 0
 // DefaultAutoCompact is the default automatic context compaction setting.
 const DefaultAutoCompact = true
 
+// DefaultProjectDocMaxBytes is the default combined byte cap for AGENTS.md
+// instruction files loaded in a session.
+const DefaultProjectDocMaxBytes = harness.DefaultProjectDocMaxBytes
+
 // Config is the fully resolved runtime configuration.
 type Config struct {
-	DataDir      string
-	Workspace    string
-	Provider     string
-	Model        string
-	GoogleModels []string
-	MaxSteps     int
-	AutoCompact  bool
+	DataDir            string
+	Workspace          string
+	Provider           string
+	Model              string
+	GoogleModels       []string
+	MaxSteps           int
+	AutoCompact        bool
+	ProjectDocMaxBytes int
 }
 
 // Load reads configuration from the environment and applies defaults.
@@ -40,13 +46,14 @@ func Load() (Config, error) {
 	}
 
 	cfg := Config{
-		DataDir:      dataDir,
-		Workspace:    strings.TrimSpace(os.Getenv("CODJENT_WORKSPACE")),
-		Provider:     strings.TrimSpace(os.Getenv("CODJENT_PROVIDER")),
-		Model:        strings.TrimSpace(os.Getenv("CODJENT_MODEL")),
-		GoogleModels: splitCSV(os.Getenv("CODJENT_GOOGLE_MODELS")),
-		MaxSteps:     DefaultMaxSteps,
-		AutoCompact:  DefaultAutoCompact,
+		DataDir:            dataDir,
+		Workspace:          strings.TrimSpace(os.Getenv("CODJENT_WORKSPACE")),
+		Provider:           strings.TrimSpace(os.Getenv("CODJENT_PROVIDER")),
+		Model:              strings.TrimSpace(os.Getenv("CODJENT_MODEL")),
+		GoogleModels:       splitCSV(os.Getenv("CODJENT_GOOGLE_MODELS")),
+		MaxSteps:           DefaultMaxSteps,
+		AutoCompact:        DefaultAutoCompact,
+		ProjectDocMaxBytes: DefaultProjectDocMaxBytes,
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("CODJENT_MAX_STEPS")); raw != "" {
@@ -62,6 +69,13 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("config: CODJENT_AUTO_COMPACT: %w", err)
 		}
 		cfg.AutoCompact = enabled
+	}
+	if raw := strings.TrimSpace(os.Getenv("CODJENT_PROJECT_DOC_MAX_BYTES")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("config: CODJENT_PROJECT_DOC_MAX_BYTES: %w", err)
+		}
+		cfg.ProjectDocMaxBytes = n
 	}
 	if len(cfg.GoogleModels) == 0 {
 		cfg.GoogleModels = nil
@@ -87,6 +101,7 @@ func Parse(args []string, output io.Writer) (Config, error) {
 	fs.StringVar(&models, "google-models", models, "comma-separated Google model IDs")
 	fs.IntVar(&cfg.MaxSteps, "max-steps", cfg.MaxSteps, "maximum ReAct steps per run (0 = unlimited)")
 	fs.BoolVar(&cfg.AutoCompact, "auto-compact", cfg.AutoCompact, "automatically compact long conversation context during runs")
+	fs.IntVar(&cfg.ProjectDocMaxBytes, "project-doc-max-bytes", cfg.ProjectDocMaxBytes, "combined byte cap for loaded AGENTS.md instruction files")
 
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
@@ -102,6 +117,9 @@ func (c Config) Validate() error {
 	}
 	if c.MaxSteps < 0 {
 		return fmt.Errorf("config: max steps must be zero (unlimited) or positive")
+	}
+	if c.ProjectDocMaxBytes <= 0 {
+		return fmt.Errorf("config: project doc max bytes must be positive")
 	}
 	return nil
 }

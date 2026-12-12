@@ -99,6 +99,7 @@ func newService(ctx context.Context, cfg config.Config) (*app.Service, *catalog.
 		DefaultModel:       cfg.Model,
 		MaxSteps:           cfg.MaxSteps,
 		DisableAutoCompact: !cfg.AutoCompact,
+		ProjectDocMaxBytes: cfg.ProjectDocMaxBytes,
 	})
 	if err != nil {
 		return nil, nil, errors.Join(fmt.Errorf("create service: %w", err), store.Close())

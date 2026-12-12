@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 
 	"github.com/ijaidev/gojent/codjent/internal/app"
+	codharness "github.com/ijaidev/gojent/codjent/internal/harness"
 	"github.com/ijaidev/gojent/codjent/internal/provider"
 	"github.com/ijaidev/gojent/core/llm"
 	"github.com/ijaidev/gojent/core/tool"
@@ -68,6 +69,7 @@ type session struct {
 	mcp            *sessionMCP
 	tasks          *sessionTasks
 	askUser        tool.Tool
+	skills         *codharness.SkillCatalog
 	subagents      *app.SessionSubagents
 	subagentBridge *subagentBridge
 	planMode       atomic.Bool
@@ -130,6 +132,11 @@ func (s *Server) prepareSession(sess *session) error {
 	if len(sess.roots) > 1 {
 		additionalDirs = append(additionalDirs, sess.roots[1:]...)
 	}
+	sess.skills = codharness.DiscoverSkills(codharness.SkillsConfig{
+		Cwd:            sess.cwd,
+		AdditionalDirs: additionalDirs,
+		UserHome:       s.service.UserHome(),
+	})
 	subagents, err := s.service.NewSessionSubagents(app.SessionSubagentConfig{
 		ParentThreadID:  sess.id,
 		Cwd:             sess.cwd,

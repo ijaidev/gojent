@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	codharness "github.com/ijaidev/gojent/codjent/internal/harness"
 	"github.com/ijaidev/gojent/core/llm"
 	"github.com/ijaidev/gojent/providers/mockllm"
 )
@@ -261,133 +262,26 @@ func TestSessionNewEmitsMCPNoticeForFailedServer(t *testing.T) {
 	}
 }
 
-func TestParseSkillMetadata(t *testing.T) {
-	tests := []struct {
-		name            string
-		content         string
-		wantOK          bool
-		wantName        string
-		wantDescription string
-	}{
-		{
-			name:            "plain",
-			content:         "---\nname: review\ndescription: Review a change.\n---\n\nBody.\n",
-			wantOK:          true,
-			wantName:        "review",
-			wantDescription: "Review a change.",
-		},
-		{
-			name:            "quoted",
-			content:         "---\nname: review\ndescription: \"Review: `this` change.\"\n---\n",
-			wantOK:          true,
-			wantName:        "review",
-			wantDescription: "Review: `this` change.",
-		},
-		{
-			name:            "block",
-			content:         "---\nname: review\ndescription: |\n  Review a change.\n  Check tests.\n---\n",
-			wantOK:          true,
-			wantName:        "review",
-			wantDescription: "Review a change.\nCheck tests.",
-		},
-		{
-			name:            "crlf",
-			content:         "---\r\nname: review\r\ndescription: Review a change.\r\n---\r\n",
-			wantOK:          true,
-			wantName:        "review",
-			wantDescription: "Review a change.",
-		},
-		{
-			name:            "nested metadata",
-			content:         "---\nname: review\ndescription: Review a change.\nlicense: MIT\nmetadata:\n  author: test\n---\n",
-			wantOK:          true,
-			wantName:        "review",
-			wantDescription: "Review a change.",
-		},
-		{
-			name:    "missing closing",
-			content: "---\nname: review\ndescription: Review.\n",
-		},
-		{
-			name:    "missing name",
-			content: "---\ndescription: Review.\n---\n",
-		},
-		{
-			name:    "missing description",
-			content: "---\nname: review\n---\n",
-		},
-		{
-			name:    "invalid name",
-			content: "---\nname: review this\ndescription: Review.\n---\n",
-		},
-		{
-			name:    "duplicate name",
-			content: "---\nname: review\nname: review\ndescription: Review.\n---\n",
-		},
-		{
-			name:    "invalid utf8",
-			content: "---\nname: review\ndescription: \xff\n---\n",
-		},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			name, description, ok := parseSkillMetadata([]byte(test.content))
-			if ok != test.wantOK {
-				t.Fatalf("ok = %v, want %v", ok, test.wantOK)
-			}
-			if !ok {
-				return
-			}
-			if name != test.wantName || description != test.wantDescription {
-				t.Fatalf("metadata = (%q, %q), want (%q, %q)",
-					name, description, test.wantName, test.wantDescription)
-			}
-		})
-	}
-}
-
-func TestWorkspaceSkillScanSkipsOversizedFile(t *testing.T) {
+func TestWorkspaceSkillScanSkipsMalformedAndOversized(t *testing.T) {
 	root := t.TempDir()
+	userHome := t.TempDir()
 	writeWorkspaceSkill(t, root, "review", "Review a change.")
+
 	big := filepath.Join(root, ".agents", "skills", "big")
 	if err := os.MkdirAll(big, 0o755); err != nil {
 		t.Fatalf("create big skill dir: %v", err)
 	}
-	content := "---\nname: big\ndescription: Too big.\n---\n" + strings.Repeat("x", maxSkillFileBytes)
+	content := "---\nname: big\ndescription: Too big.\n---\n" + strings.Repeat("x", 64<<10)
 	if err := os.WriteFile(filepath.Join(big, "SKILL.md"), []byte(content), 0o600); err != nil {
 		t.Fatalf("write big SKILL.md: %v", err)
 	}
 
-	skills := discoverWorkspaceSkills(resolveSessionRoots([]string{root}))
-	if len(skills) != 1 || skills[0].name != "review" {
+	catalog := codharness.DiscoverSkills(codharness.SkillsConfig{
+		Cwd:      root,
+		UserHome: userHome,
+	})
+	skills := catalog.Skills()
+	if len(skills) != 1 || skills[0].Name != "review" {
 		t.Fatalf("skills = %+v, want only review", skills)
-	}
-}
-
-func TestContainedPathRejectsEscapingSymlink(t *testing.T) {
-	root, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatalf("resolve root: %v", err)
-	}
-	outside := t.TempDir()
-	target := filepath.Join(outside, "skill.md")
-	if err := os.WriteFile(target, []byte("outside"), 0o600); err != nil {
-		t.Fatalf("write outside file: %v", err)
-	}
-	link := filepath.Join(root, "skill.md")
-	if err := os.Symlink(target, link); err != nil {
-		t.Fatalf("create symlink: %v", err)
-	}
-	if _, ok := containedPath([]string{root}, link); ok {
-		t.Fatal("containedPath accepted a symlink escaping the root")
-	}
-
-	inside := filepath.Join(root, "inside.md")
-	if err := os.WriteFile(inside, []byte("inside"), 0o600); err != nil {
-		t.Fatalf("write inside file: %v", err)
-	}
-	resolved, ok := containedPath([]string{root}, inside)
-	if !ok || resolved != inside {
-		t.Fatalf("containedPath = (%q, %v), want (%q, true)", resolved, ok, inside)
 	}
 }

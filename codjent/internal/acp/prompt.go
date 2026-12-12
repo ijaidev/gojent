@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ijaidev/gojent/codjent/internal/app"
+	codharness "github.com/ijaidev/gojent/codjent/internal/harness"
 	"github.com/ijaidev/gojent/core/llm"
 	"github.com/ijaidev/gojent/core/tool"
 )
@@ -87,15 +88,18 @@ func (s *Server) prompt(ctx context.Context, raw json.RawMessage) (any, *rpcErro
 		instructions = append(instructions, planModeInstructions)
 	}
 
+	expandedContent, _ := codharness.ExpandSkillPrompt(content, sess.skills)
+
 	permissions := newRunPermissions(planMode)
 	terminals := newRunTerminals()
 	startReady := sess.prepareRunStart()
 	run, err := s.service.StartMessageWith(ctx, sess.id, app.StartMessageInput{
-		Content:      content,
+		Content:      expandedContent,
 		Attachments:  attachments,
 		Tools:        sess.runTools(),
 		Subagents:    sess.subagents,
 		Instructions: instructions,
+		Skills:       sess.skills,
 		Approval: func(ctx context.Context, req app.ToolApprovalRequest) (app.ToolApprovalDecision, error) {
 			return s.approveTool(ctx, sess, permissions, req)
 		},

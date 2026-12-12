@@ -19,6 +19,7 @@ func clearConfigEnv(t *testing.T) {
 		"CODJENT_GOOGLE_MODELS",
 		"CODJENT_MAX_STEPS",
 		"CODJENT_AUTO_COMPACT",
+		"CODJENT_PROJECT_DOC_MAX_BYTES",
 		"XDG_DATA_HOME",
 	} {
 		t.Setenv(key, "")
@@ -40,8 +41,8 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Provider != "" || cfg.Model != "" {
 		t.Fatalf("provider/model = %q/%q", cfg.Provider, cfg.Model)
 	}
-	if cfg.MaxSteps != DefaultMaxSteps || !cfg.AutoCompact {
-		t.Fatalf("steps/autoCompact = %d/%v", cfg.MaxSteps, cfg.AutoCompact)
+	if cfg.MaxSteps != DefaultMaxSteps || !cfg.AutoCompact || cfg.ProjectDocMaxBytes != DefaultProjectDocMaxBytes {
+		t.Fatalf("steps/autoCompact/projectDocMaxBytes = %d/%v/%d", cfg.MaxSteps, cfg.AutoCompact, cfg.ProjectDocMaxBytes)
 	}
 	if cfg.DatabasePath() != filepath.Join(dir, "codjent.db") {
 		t.Fatalf("database path = %q", cfg.DatabasePath())
@@ -160,6 +161,13 @@ func TestValidation(t *testing.T) {
 	}
 	if _, err := Parse([]string{"--max-steps", "-1"}, io.Discard); err == nil {
 		t.Fatal("expected negative max steps error")
+	}
+	if _, err := Parse([]string{"--project-doc-max-bytes", "0"}, io.Discard); err == nil {
+		t.Fatal("expected non-positive project doc max bytes error")
+	}
+	customDoc, err := Parse([]string{"--project-doc-max-bytes", "8192"}, io.Discard)
+	if err != nil || customDoc.ProjectDocMaxBytes != 8192 {
+		t.Fatalf("Parse --project-doc-max-bytes = (%+v, %v)", customDoc, err)
 	}
 }
 

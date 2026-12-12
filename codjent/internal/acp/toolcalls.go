@@ -56,7 +56,7 @@ func argumentNumber(arguments map[string]any, key string) int {
 // toolKind maps a tool name to the ACP tool kind.
 func toolKind(name string) string {
 	switch name {
-	case "read_file", "list_files":
+	case "read_file", "list_files", "load_skill":
 		return "read"
 	case "glob_files", "grep_files":
 		return "search"
@@ -77,7 +77,7 @@ func toolNeedsPermission(name string) bool {
 	switch name {
 	case "write_file", "edit_file", "execute_command", "kill_process", "subagent_cleanup", "subagent_cancel":
 		return true
-	case "read_file", "list_files", "glob_files", "grep_files",
+	case "read_file", "list_files", "glob_files", "grep_files", "load_skill",
 		"process_status", "read_process_output", "wait_process",
 		"task_create", "task_list", "task_update", "ask_user",
 		"subagent_spawn", "subagent_send", "subagent_wait",
@@ -106,6 +106,14 @@ func toolTitle(name, rawArguments string) string {
 	switch name {
 	case "read_file":
 		return titleWithPath("Read file", path)
+	case "load_skill":
+		if skillName := argumentString(arguments, "name"); skillName != "" {
+			if resource := argumentString(arguments, "resource"); resource != "" {
+				return "Load skill " + skillName + " (" + resource + ")"
+			}
+			return "Load skill " + skillName
+		}
+		return "Load skill"
 	case "write_file":
 		return titleWithPath("Write file", path)
 	case "edit_file":

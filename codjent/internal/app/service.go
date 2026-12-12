@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ijaidev/gojent/codjent/internal/harness"
 	"github.com/ijaidev/gojent/codjent/internal/provider"
 	"github.com/ijaidev/gojent/compaction"
 	"github.com/ijaidev/gojent/core/llm"
@@ -36,6 +37,17 @@ type Config struct {
 	DefaultModel       string
 	MaxSteps           int
 	DisableAutoCompact bool
+	ProjectDocMaxBytes int
+	// UserHome optionally overrides the user home directory for ~/.agents
+	// discovery (primarily for deterministic tests).
+	UserHome string
+}
+
+type threadHarnessState struct {
+	cwd            string
+	additionalDirs []string
+	bundle         harness.InstructionBundle
+	tracker        *harness.ScopedInstructionsTracker
 }
 
 // Service owns threads, runs, approvals, and the agent loop.
@@ -51,6 +63,8 @@ type Service struct {
 	defaultModel       string
 	maxSteps           int
 	disableAutoCompact bool
+	projectDocMaxBytes int
+	userHome           string
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -62,6 +76,7 @@ type Service struct {
 	activeByThread map[string]string
 	deleting       map[string]bool
 	updating       map[string]bool
+	threadHarness  map[string]*threadHarnessState
 	wg             sync.WaitGroup
 	closeOnce      sync.Once
 	closeErr       error
@@ -169,6 +184,11 @@ func New(cfg Config) (*Service, error) {
 		}
 	}
 
+	projectDocMaxBytes := cfg.ProjectDocMaxBytes
+	if projectDocMaxBytes <= 0 {
+		projectDocMaxBytes = harness.DefaultProjectDocMaxBytes
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{
 		store:              cfg.Store,
@@ -181,12 +201,15 @@ func New(cfg Config) (*Service, error) {
 		defaultModel:       defaultModel,
 		maxSteps:           maxSteps,
 		disableAutoCompact: cfg.DisableAutoCompact,
+		projectDocMaxBytes: projectDocMaxBytes,
+		userHome:           strings.TrimSpace(cfg.UserHome),
 		ctx:                ctx,
 		cancel:             cancel,
 		runs:               make(map[string]*run),
 		activeByThread:     make(map[string]string),
 		deleting:           make(map[string]bool),
 		updating:           make(map[string]bool),
+		threadHarness:      make(map[string]*threadHarnessState),
 		workspaces: map[workspaceKey]*workspaceTools{
 			{cwd: workspace}: {tools: tools, execTools: execTools},
 		},
@@ -218,6 +241,42 @@ func (s *Service) ReloadProviders(ctx context.Context) error {
 // Workspace returns the absolute workspace root used by tools.
 func (s *Service) Workspace() string {
 	return s.workspace
+}
+
+// ProjectDocMaxBytes returns the configured combined byte cap for AGENTS.md
+// instruction files.
+func (s *Service) ProjectDocMaxBytes() int {
+	return s.projectDocMaxBytes
+}
+
+// UserHome returns the optional user-home override configured on the service
+// (empty means os.UserHomeDir).
+func (s *Service) UserHome() string {
+	return s.userHome
+}
+
+// harnessForThreadLocked returns the cached startup instruction bundle and
+// session-scoped lazy nested-instruction tracker for thread, rebuilding when
+// the thread's workspace root set changes. Caller must hold s.mu.
+func (s *Service) harnessForThreadLocked(thread *Thread) *threadHarnessState {
+	if existing := s.threadHarness[thread.ID]; existing != nil &&
+		existing.cwd == thread.Cwd && slices.Equal(existing.additionalDirs, thread.AdditionalDirs) {
+		return existing
+	}
+	bundle := harness.LoadStartupInstructions(harness.InstructionsConfig{
+		Cwd:            thread.Cwd,
+		AdditionalDirs: thread.AdditionalDirs,
+		UserHome:       s.userHome,
+		MaxBytes:       s.projectDocMaxBytes,
+	})
+	state := &threadHarnessState{
+		cwd:            thread.Cwd,
+		additionalDirs: slices.Clone(thread.AdditionalDirs),
+		bundle:         bundle,
+		tracker:        bundle.NewScopedTracker(),
+	}
+	s.threadHarness[thread.ID] = state
+	return state
 }
 
 // CreateThread persists a new thread.
@@ -374,6 +433,7 @@ func (s *Service) UpdateThread(ctx context.Context, id string, input UpdateThrea
 	}
 	var staleSubagents []*SessionSubagents
 	if workspaceChanged {
+		delete(s.threadHarness, id)
 		staleSubagents = s.detachThreadSubagentsForCloseLocked(id)
 	}
 	if len(staleSubagents) == 0 {
@@ -626,6 +686,9 @@ func (s *Service) DeleteThread(ctx context.Context, id string) error {
 		return ErrThreadBusy
 	}
 	err := s.store.DeleteThread(ctx, id)
+	if err == nil {
+		delete(s.threadHarness, id)
+	}
 	s.mu.Unlock()
 	return err
 }

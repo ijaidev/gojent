@@ -94,9 +94,7 @@ does not expose `providers/*` methods.
 registers their tools, appends server instructions, and reports MCP identity
 metadata on tool calls. Failed optional MCP servers emit `notice` warnings.
 
-`session/new` and `session/resume` advertise `compact` and workspace skills
-(`<root>/.agents/skills/*/SKILL.md`) via `available_commands_update`. Every
-session registers `task_create`, `task_list`, and `task_update` (`plan_update`),
+`session/new` and `session/resume` load open-standard `AGENTS.md` / `AGENTS.override.md` instructions (user `~/.agents/`, git-root-to-`cwd`, sorted additional roots, 32 KiB combined cap, plus cache-safe lazy nested subdirectory loading on file touch) and discover `agentskills.io` skills across workspace `<root>/.agents/skills/*/SKILL.md` and user `~/.agents/skills/*/SKILL.md` (advertising `$<name>` via `available_commands_update`, exposing a Tier-1 catalog in system instructions, providing read-only `load_skill`, and expanding explicit `$<name>` invocations in prompts). Every session registers `task_create`, `task_list`, and `task_update` (`plan_update`),
 supports `plan` collaboration mode, registers `ask_user` when the client
 advertises `capabilities.elicitation.form`, gates mutating tools via
 `session/request_permission` with inline diffs and locations, streams live
@@ -118,6 +116,7 @@ keeps full raw conversation history.
 | `CODJENT_GOOGLE_MODELS` | unset | Google model IDs used when seeding a Google provider on first run |
 | `CODJENT_MAX_STEPS` | `0` (unlimited) | ReAct step limit per run |
 | `CODJENT_AUTO_COMPACT` | `true` | Enable automatic mid-run context compaction (`--auto-compact`) |
+| `CODJENT_PROJECT_DOC_MAX_BYTES` | `32768` | Combined byte cap for loaded `AGENTS.md` / `AGENTS.override.md` files (`--project-doc-max-bytes`) |
 
 The default data directory follows OS conventions:
 

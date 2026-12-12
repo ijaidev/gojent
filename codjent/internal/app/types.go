@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/ijaidev/gojent/codjent/internal/harness"
 	"github.com/ijaidev/gojent/core/llm"
 	"github.com/ijaidev/gojent/core/tool"
 )
@@ -269,6 +270,9 @@ type StartMessageInput struct {
 	// Instructions append transport-provided system context, such as MCP
 	// server instructions, to the workspace instructions for this run.
 	Instructions []string `json:"-"`
+	// Skills optionally supplies a pre-discovered session skill catalog so
+	// ACP command advertisement and model runs share the same snapshot.
+	Skills *harness.SkillCatalog `json:"-"`
 }
 
 // UpdateThreadInput is a partial thread update.
