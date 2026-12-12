@@ -119,7 +119,7 @@ func (s *Server) resumeSession(ctx context.Context, raw json.RawMessage) (any, *
 			configs[index].Dir = cwd
 		}
 	}
-	mcpSession, statuses, mcpErr := connectSessionMCP(ctx, configs, s.mcpElicitationHandler(thread.ID))
+	mcpSession, statuses, mcpErr := connectSessionMCP(ctx, configs, s.mcpElicitationHandler(thread.ID), s.mcpElicitationModes())
 	if mcpErr != nil {
 		_ = mcpSession.close()
 		s.logger.Printf("session/resume: mcp configuration: %v", mcpErr)
@@ -219,7 +219,7 @@ func (s *Server) forkSession(ctx context.Context, raw json.RawMessage) (any, *rp
 	if err != nil {
 		return nil, mapAppError(err, params.SessionID)
 	}
-	mcpSession, statuses, mcpErr := connectSessionMCP(ctx, configs, s.mcpElicitationHandler(clone.ID))
+	mcpSession, statuses, mcpErr := connectSessionMCP(ctx, configs, s.mcpElicitationHandler(clone.ID), s.mcpElicitationModes())
 	if mcpErr != nil {
 		_ = mcpSession.close()
 		s.rollbackForkedThread(ctx, clone.ID)

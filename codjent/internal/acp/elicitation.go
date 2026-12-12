@@ -23,30 +23,6 @@ const (
 	elicitationCancel   = "cancel"
 )
 
-type toolCallIDContextKey struct{}
-
-func withToolCallID(ctx context.Context, callID string) context.Context {
-	if callID == "" {
-		return ctx
-	}
-	return context.WithValue(ctx, toolCallIDContextKey{}, callID)
-}
-
-func toolCallIDFromContext(ctx context.Context) string {
-	id, _ := ctx.Value(toolCallIDContextKey{}).(string)
-	return id
-}
-
-// toolCallContextTool attaches the active tool call ID onto ctx so downstream
-// ACP elicitation requests can populate ElicitationSessionScope.toolCallId.
-type toolCallContextTool struct {
-	tool.Tool
-}
-
-func (t *toolCallContextTool) Execute(ctx context.Context, call tool.Call) (tool.Result, error) {
-	return t.Tool.Execute(withToolCallID(ctx, call.ID), call)
-}
-
 // askUserInput is the model-facing shape of the ask_user tool.
 type askUserInput struct {
 	Message   string            `json:"message" description:"What you need from the user and why"`
@@ -74,7 +50,7 @@ type askUserResult struct {
 
 // newAskUserTool exposes form elicitation to the model.
 func newAskUserTool(s *Server, sess *session) (tool.Tool, error) {
-	base, err := tool.New(tool.Config[askUserInput, askUserResult]{
+	return tool.New(tool.Config[askUserInput, askUserResult]{
 		ID:          "ask_user",
 		Description: "Ask the user one or more structured questions when a decision, preference, or missing detail blocks progress. Returns the submitted answers, or a declined/cancelled action.", //nolint:misspell // ACP defines the British spelling.
 		Execute: func(ctx context.Context, input askUserInput) (askUserResult, error) {
@@ -88,7 +64,7 @@ func newAskUserTool(s *Server, sess *session) (tool.Tool, error) {
 				"message":         strings.TrimSpace(input.Message),
 				"requestedSchema": schema,
 			}
-			if callID := toolCallIDFromContext(ctx); callID != "" {
+			if callID := tool.CallIDFromContext(ctx); callID != "" {
 				params["toolCallId"] = callID
 			}
 			endAction := sess.beginAction(ctx, func() {
@@ -120,10 +96,6 @@ func newAskUserTool(s *Server, sess *session) (tool.Tool, error) {
 			}
 		},
 	})
-	if err != nil {
-		return nil, err
-	}
-	return &toolCallContextTool{Tool: base}, nil
 }
 
 // askUserSchema builds the restricted flat form schema ACP clients accept.
@@ -251,7 +223,7 @@ func (s *Server) mcpElicitationHandler(sessionID string) mcp.ElicitationHandler 
 			return mcp.ElicitationResponse{Action: mcp.ElicitationDecline}, nil
 		}
 
-		if callID := toolCallIDFromContext(ctx); callID != "" {
+		if callID := tool.CallIDFromContext(ctx); callID != "" {
 			params["toolCallId"] = callID
 		}
 		var endAction func(bool, func())
@@ -335,6 +307,19 @@ func decodeElicitationResponse(raw json.RawMessage) (elicitationResponse, error)
 // setClientCapabilities records the capabilities that gate optional ACP
 // features. ACP requires capability objects to be explicitly present and
 // non-null.
+// mcpElicitationModes returns the MCP elicitation modes the connected ACP
+// client advertised during initialize.
+func (s *Server) mcpElicitationModes() []mcp.ElicitationMode {
+	var modes []mcp.ElicitationMode
+	if s.formElicitation.Load() {
+		modes = append(modes, mcp.ElicitationForm)
+	}
+	if s.urlElicitation.Load() {
+		modes = append(modes, mcp.ElicitationURL)
+	}
+	return modes
+}
+
 func (s *Server) setClientCapabilities(raw json.RawMessage) {
 	var capabilities struct {
 		Elicitation struct {

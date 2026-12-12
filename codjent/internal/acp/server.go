@@ -368,7 +368,7 @@ func (s *Server) newSession(ctx context.Context, raw json.RawMessage) (any, *rpc
 		return nil, mapAppError(err, "")
 	}
 
-	mcpSession, statuses, mcpErr := connectSessionMCP(ctx, mcpConfigs, s.mcpElicitationHandler(thread.ID))
+	mcpSession, statuses, mcpErr := connectSessionMCP(ctx, mcpConfigs, s.mcpElicitationHandler(thread.ID), s.mcpElicitationModes())
 	if mcpErr != nil {
 		_ = mcpSession.close()
 		s.discardNewSession(ctx, thread.ID)
