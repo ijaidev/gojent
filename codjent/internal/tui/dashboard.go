@@ -72,6 +72,10 @@ func (m *Model) updateDashboard(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			cmd := m.triggerCatalogRefresh()
 			return m, cmd
 		}
+	case "M":
+		if m.mcpStore != nil {
+			m.openMCPView()
+		}
 	}
 	return m, nil
 }
@@ -143,9 +147,11 @@ func (m *Model) viewDashboard() string {
 	}
 	b.WriteString(m.styles.panel.Render(strings.TrimRight(list.String(), "\n")))
 	b.WriteString("\n")
-	b.WriteString(m.styles.help.Render(
-		"↑/↓ navigate · a add preset · c custom · Enter/e edit · m models · t enable/disable · d delete · r refresh catalog · q quit",
-	))
+	helpText := "↑/↓ navigate · a add preset · c custom · Enter/e edit · m models · t enable/disable · d delete · r refresh catalog · q quit"
+	if m.mcpStore != nil {
+		helpText = "↑/↓ navigate · a add preset · c custom · Enter/e edit · m models · M mcp servers · t enable/disable · d delete · r refresh · q quit"
+	}
+	b.WriteString(m.styles.help.Render(helpText))
 	return b.String()
 }
 

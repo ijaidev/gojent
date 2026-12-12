@@ -20,6 +20,7 @@ func clearConfigEnv(t *testing.T) {
 		"CODJENT_MAX_STEPS",
 		"CODJENT_AUTO_COMPACT",
 		"CODJENT_PROJECT_DOC_MAX_BYTES",
+		"CODJENT_MCP_DEFER_THRESHOLD",
 		"XDG_DATA_HOME",
 	} {
 		t.Setenv(key, "")
@@ -41,8 +42,8 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Provider != "" || cfg.Model != "" {
 		t.Fatalf("provider/model = %q/%q", cfg.Provider, cfg.Model)
 	}
-	if cfg.MaxSteps != DefaultMaxSteps || !cfg.AutoCompact || cfg.ProjectDocMaxBytes != DefaultProjectDocMaxBytes {
-		t.Fatalf("steps/autoCompact/projectDocMaxBytes = %d/%v/%d", cfg.MaxSteps, cfg.AutoCompact, cfg.ProjectDocMaxBytes)
+	if cfg.MaxSteps != DefaultMaxSteps || !cfg.AutoCompact || cfg.ProjectDocMaxBytes != DefaultProjectDocMaxBytes || cfg.MCPDeferThreshold != DefaultMCPDeferThreshold {
+		t.Fatalf("steps/autoCompact/projectDocMaxBytes/mcpDeferThreshold = %d/%v/%d/%d", cfg.MaxSteps, cfg.AutoCompact, cfg.ProjectDocMaxBytes, cfg.MCPDeferThreshold)
 	}
 	if cfg.DatabasePath() != filepath.Join(dir, "codjent.db") {
 		t.Fatalf("database path = %q", cfg.DatabasePath())
@@ -168,6 +169,18 @@ func TestValidation(t *testing.T) {
 	customDoc, err := Parse([]string{"--project-doc-max-bytes", "8192"}, io.Discard)
 	if err != nil || customDoc.ProjectDocMaxBytes != 8192 {
 		t.Fatalf("Parse --project-doc-max-bytes = (%+v, %v)", customDoc, err)
+	}
+	if _, err := Parse([]string{"--mcp-defer-threshold", "-1"}, io.Discard); err == nil {
+		t.Fatal("expected negative mcp defer threshold error")
+	}
+	deferZero, err := Parse([]string{"--mcp-defer-threshold", "0"}, io.Discard)
+	if err != nil || deferZero.MCPDeferThreshold != 0 {
+		t.Fatalf("Parse --mcp-defer-threshold 0 = (%+v, %v)", deferZero, err)
+	}
+	t.Setenv("CODJENT_MCP_DEFER_THRESHOLD", "24")
+	envDefer, err := Load()
+	if err != nil || envDefer.MCPDeferThreshold != 24 {
+		t.Fatalf("Load CODJENT_MCP_DEFER_THRESHOLD = (%+v, %v)", envDefer, err)
 	}
 }
 

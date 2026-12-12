@@ -83,20 +83,24 @@ func (s *Server) prompt(ctx context.Context, raw json.RawMessage) (any, *rpcErro
 	}
 	planMode := thread.Thread.CollaborationMode == app.CollaborationPlan
 	sess.planMode.Store(planMode)
+	mcpSnap := sess.buildMCPRunSnapshot(s.service.MCPDeferThreshold())
 	instructions := sess.mcpInstructions()
+	if mcpSnap != nil && mcpSnap.summaryBlock != "" {
+		instructions = append(instructions, mcpSnap.summaryBlock)
+	}
 	if planMode {
 		instructions = append(instructions, planModeInstructions)
 	}
 
 	expandedContent, _ := codharness.ExpandSkillPrompt(content, sess.skills)
 
-	permissions := newRunPermissions(planMode)
+	permissions := newRunPermissionsWithMCP(planMode, mcpSnap)
 	terminals := newRunTerminals()
 	startReady := sess.prepareRunStart()
 	run, err := s.service.StartMessageWith(ctx, sess.id, app.StartMessageInput{
 		Content:      expandedContent,
 		Attachments:  attachments,
-		Tools:        sess.runTools(),
+		Tools:        sess.runTools(mcpSnap),
 		Subagents:    sess.subagents,
 		Instructions: instructions,
 		Skills:       sess.skills,
@@ -264,11 +268,15 @@ func imageExtension(mimeType string) string {
 }
 
 // runTools is the complete transport-provided tool set for one ACP run: the
-// session's task tracker, its subagent tools, its MCP servers, and ask_user
-// when the client supports form elicitation.
-func (sess *session) runTools() []tool.Tool {
+// session's task tracker, its subagent tools, its MCP tools (direct or
+// deferred), and ask_user when the client supports form elicitation.
+func (sess *session) runTools(mcpSnap *mcpRunSnapshot) []tool.Tool {
 	subagentTools := sess.subagents.Tools()
-	count := len(sess.mcpTools()) + len(subagentTools)
+	var mcpTools []tool.Tool
+	if mcpSnap != nil {
+		mcpTools = mcpSnap.tools
+	}
+	count := len(mcpTools) + len(subagentTools)
 	if sess.tasks != nil {
 		count += len(sess.tasks.tools)
 	}
@@ -280,7 +288,7 @@ func (sess *session) runTools() []tool.Tool {
 		tools = append(tools, sess.tasks.tools...)
 	}
 	tools = append(tools, subagentTools...)
-	tools = append(tools, sess.mcpTools()...)
+	tools = append(tools, mcpTools...)
 	if sess.askUser != nil {
 		tools = append(tools, sess.askUser)
 	}
@@ -717,7 +725,11 @@ func (s *runStreamState) toolCall(call app.ToolCallEvent, status string) {
 	if call.ID == "" {
 		return
 	}
-	update := s.sess.toolCallFields(call.ID, call.Name, call.Arguments, status, nil)
+	var mcpSnap *mcpRunSnapshot
+	if s.permissions != nil {
+		mcpSnap = s.permissions.mcpSnap
+	}
+	update := s.sess.toolCallFieldsWithSnapshot(call.ID, call.Name, call.Arguments, status, nil, mcpSnap)
 	update["sessionUpdate"] = "tool_call_update"
 	s.server.notify("session/update", map[string]any{
 		"sessionId": s.sessionID,

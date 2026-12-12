@@ -31,8 +31,13 @@ func main() {
 }
 
 func run() error {
-	if len(os.Args) > 1 && os.Args[1] == "acp" {
-		return runACP(os.Args[2:])
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "acp":
+			return runACP(os.Args[2:])
+		case "mcp":
+			return runMCP(os.Args[2:])
+		}
 	}
 
 	cfg, err := config.Parse(os.Args[1:], os.Stderr)
@@ -57,10 +62,18 @@ func runTUI(cfg config.Config) error {
 	}
 
 	presetManager := presets.NewManager(cfg.PresetCachePath())
+	workspace := cfg.Workspace
+	if strings.TrimSpace(workspace) == "" {
+		if cwd, err := os.Getwd(); err == nil {
+			workspace = cwd
+		}
+	}
 	tuiErr := tui.Run(ctx, tui.Options{
-		Catalog: providerCatalog,
-		Presets: presetManager,
-		DataDir: cfg.DataDir,
+		Catalog:   providerCatalog,
+		Presets:   presetManager,
+		MCPStore:  store,
+		Workspace: workspace,
+		DataDir:   cfg.DataDir,
 	})
 	closeErr := store.Close()
 	return errors.Join(tuiErr, closeErr)
@@ -93,6 +106,7 @@ func newService(ctx context.Context, cfg config.Config) (*app.Service, *catalog.
 	service, err := app.New(app.Config{
 		Store:              store,
 		Checkpoints:        store,
+		MCPStore:           store,
 		Models:             providerCatalog,
 		Workspace:          cfg.Workspace,
 		DefaultProvider:    cfg.Provider,
@@ -100,6 +114,8 @@ func newService(ctx context.Context, cfg config.Config) (*app.Service, *catalog.
 		MaxSteps:           cfg.MaxSteps,
 		DisableAutoCompact: !cfg.AutoCompact,
 		ProjectDocMaxBytes: cfg.ProjectDocMaxBytes,
+		MCPDeferThreshold:  cfg.MCPDeferThreshold,
+		DisableMCPDefer:    cfg.MCPDeferThreshold == 0,
 	})
 	if err != nil {
 		return nil, nil, errors.Join(fmt.Errorf("create service: %w", err), store.Close())

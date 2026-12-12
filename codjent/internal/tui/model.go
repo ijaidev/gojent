@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/ijaidev/gojent/codjent/internal/mcpcfg"
 	"github.com/ijaidev/gojent/codjent/internal/provider"
 	"github.com/ijaidev/gojent/codjent/internal/provider/presets"
 )
@@ -21,6 +24,8 @@ const (
 	viewProviderForm
 	viewModelPicker
 	viewHeaders
+	viewMCPList
+	viewMCPForm
 )
 
 type noticeKind int
@@ -50,12 +55,15 @@ type discoverModelsMsg struct {
 
 // Model is the Bubble Tea state machine for Codjent's provider manager.
 type Model struct {
-	ctx      context.Context
-	catalog  Catalog
-	presets  PresetManager
-	discover DiscoverFunc
-	dataDir  string
-	styles   theme
+	ctx       context.Context
+	catalog   Catalog
+	presets   PresetManager
+	discover  DiscoverFunc
+	mcpStore  mcpcfg.Store
+	mcpLogin  MCPLoginFunc
+	workspace string
+	dataDir   string
+	styles    theme
 
 	width  int
 	height int
@@ -93,6 +101,15 @@ type Model struct {
 
 	// Custom headers editor state.
 	headers headerEditorState
+
+	// MCP servers management state.
+	mcpRows          []mcpRow
+	mcpCursor        int
+	mcpOffset        int
+	mcpConfirmDelete bool
+	mcpDeleteTarget  string
+	mcpLoggingIn     bool
+	mcpForm          mcpFormState
 }
 
 // NewModel initializes the TUI model from the persisted catalog and preset
@@ -107,6 +124,12 @@ func NewModel(ctx context.Context, opts Options) (*Model, error) {
 	discover := opts.Discover
 	if discover == nil {
 		discover = presets.DiscoverModels
+	}
+	mcpLogin := opts.MCPLogin
+	if mcpLogin == nil {
+		mcpLogin = func(loginCtx context.Context, store mcpcfg.Store, cfg mcpcfg.ServerConfig, present func(context.Context, string) error) error {
+			return mcpcfg.LoginServer(loginCtx, store, cfg, mcpcfg.DefaultOAuthTimeout, &http.Client{Timeout: 30 * time.Second}, present)
+		}
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -130,6 +153,9 @@ func NewModel(ctx context.Context, opts Options) (*Model, error) {
 		catalog:       opts.Catalog,
 		presets:       opts.Presets,
 		discover:      discover,
+		mcpStore:      opts.MCPStore,
+		mcpLogin:      mcpLogin,
+		workspace:     strings.TrimSpace(opts.Workspace),
 		dataDir:       strings.TrimSpace(opts.DataDir),
 		styles:        defaultTheme(),
 		width:         100,
@@ -159,11 +185,20 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.clampAllOffsets()
 		return m, nil
 	case spinner.TickMsg:
-		if m.refreshing || m.modelPicker.discovering {
+		if m.refreshing || m.modelPicker.discovering || m.mcpLoggingIn {
 			var cmd tea.Cmd
 			m.spinner, cmd = m.spinner.Update(typed)
 			return m, cmd
 		}
+		return m, nil
+	case mcpLoginDoneMsg:
+		m.mcpLoggingIn = false
+		if typed.err != nil {
+			m.setNotice(noticeErr, fmt.Sprintf("OAuth login failed for %q: %v", typed.serverName, typed.err))
+			return m, nil
+		}
+		m.reloadMCPServers()
+		m.setNotice(noticeOK, fmt.Sprintf("Authenticated MCP server %q.", typed.serverName))
 		return m, nil
 	case catalogRefreshMsg:
 		m.refreshing = false
@@ -207,6 +242,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateModelPicker(typed)
 		case viewHeaders:
 			return m.updateHeaders(typed)
+		case viewMCPList:
+			return m.updateMCPList(typed)
+		case viewMCPForm:
+			return m.updateMCPForm(typed)
 		}
 	default:
 		// Route non-key messages (such as Bubbles clipboard paste results and
@@ -232,6 +271,10 @@ func (m *Model) View() string {
 		body = m.viewModelPicker()
 	case viewHeaders:
 		body = m.viewHeaders()
+	case viewMCPList:
+		body = m.viewMCPList()
+	case viewMCPForm:
+		body = m.viewMCPForm()
 	}
 	return m.styles.app.Render(body)
 }
@@ -404,6 +447,29 @@ func (m *Model) forwardActiveInputMsg(msg tea.Msg) tea.Cmd {
 				if m.headers.valueInput.Focused() {
 					m.headers.valueInput, cmd = m.headers.valueInput.Update(msg)
 				}
+			}
+		}
+	case viewMCPForm:
+		switch m.mcpForm.focus {
+		case mcpFieldName:
+			if m.mcpForm.nameInput.Focused() {
+				m.mcpForm.nameInput, cmd = m.mcpForm.nameInput.Update(msg)
+			}
+		case mcpFieldTarget:
+			if m.mcpForm.targetInput.Focused() {
+				m.mcpForm.targetInput, cmd = m.mcpForm.targetInput.Update(msg)
+			}
+		case mcpFieldArgs:
+			if m.mcpForm.argsInput.Focused() {
+				m.mcpForm.argsInput, cmd = m.mcpForm.argsInput.Update(msg)
+			}
+		case mcpFieldSecret:
+			if m.mcpForm.secretInput.Focused() {
+				m.mcpForm.secretInput, cmd = m.mcpForm.secretInput.Update(msg)
+			}
+		case mcpFieldScopes:
+			if m.mcpForm.scopesInput.Focused() {
+				m.mcpForm.scopesInput, cmd = m.mcpForm.scopesInput.Update(msg)
 			}
 		}
 	}

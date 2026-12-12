@@ -174,8 +174,17 @@ func planEntryStatus(status task.Status) string {
 // external systems. Unlike toolNeedsPermission, unknown built-in tools are not
 // treated as mutating, so planning helpers stay available in plan mode.
 func (sess *session) toolMutates(name, rawArguments string) bool {
-	if _, ok := sess.mcpIdentity(name); ok {
-		return !sess.mcpToolReadOnly(name)
+	return sess.toolMutatesWithSnapshot(name, rawArguments, nil)
+}
+
+func (sess *session) toolMutatesWithSnapshot(name, rawArguments string, snap *mcpRunSnapshot) bool {
+	if name == mcpToolSearchName {
+		return false
+	}
+	if _, _, readOnly, known, isDeferred := sess.resolveMCPCall(name, rawArguments, snap); isDeferred {
+		return !known || !readOnly
+	} else if known {
+		return !readOnly
 	}
 	if name == "subagent_spawn" || name == "subagent_send" {
 		return app.SubagentToolMutates(sess.subagents, name, rawArguments)

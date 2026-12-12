@@ -67,13 +67,22 @@ func requestPermissionParams(sessionID string, toolCall map[string]any, fallback
 // The run goroutine records calls while the stream goroutine takes completions.
 type runPermissions struct {
 	planMode bool
+	mcpSnap  *mcpRunSnapshot
 
 	mu      sync.Mutex
 	records map[string]*toolCallRecord
 }
 
 func newRunPermissions(planMode bool) *runPermissions {
-	return &runPermissions{planMode: planMode, records: make(map[string]*toolCallRecord)}
+	return newRunPermissionsWithMCP(planMode, nil)
+}
+
+func newRunPermissionsWithMCP(planMode bool, mcpSnap *mcpRunSnapshot) *runPermissions {
+	return &runPermissions{
+		planMode: planMode,
+		mcpSnap:  mcpSnap,
+		records:  make(map[string]*toolCallRecord),
+	}
 }
 
 func (p *runPermissions) record(id string, record *toolCallRecord) {
@@ -103,7 +112,15 @@ func (p *runPermissions) take(id string) *toolCallRecord {
 // denial, never a failed turn.
 func (s *Server) approveTool(ctx context.Context, sess *session, permissions *runPermissions, req app.ToolApprovalRequest) (app.ToolApprovalDecision, error) {
 	snapshot := sess.snapshotFile(req.Name, req.Arguments)
-	identity, _ := sess.mcpIdentity(req.Name)
+	var mcpSnap *mcpRunSnapshot
+	if permissions != nil {
+		mcpSnap = permissions.mcpSnap
+	}
+	identity, mcpArgs, mcpReadOnly, mcpKnown, isDeferredCall := sess.resolveMCPCall(req.Name, req.Arguments, mcpSnap)
+	argsForRecord := toolArguments(req.Arguments)
+	if identity != nil {
+		argsForRecord = mcpArgs
+	}
 	record := &toolCallRecord{
 		title:     toolTitle(req.Name, req.Arguments),
 		kind:      toolKind(req.Name),
@@ -111,7 +128,7 @@ func (s *Server) approveTool(ctx context.Context, sess *session, permissions *ru
 		file:      snapshot,
 		newText:   snapshottedText(snapshot, req.Name, toolArguments(req.Arguments)),
 		mcp:       identity,
-		arguments: toolArguments(req.Arguments),
+		arguments: argsForRecord,
 	}
 	if identity != nil {
 		record.title = "Run MCP " + identity.server + "." + identity.tool
@@ -119,23 +136,37 @@ func (s *Server) approveTool(ctx context.Context, sess *session, permissions *ru
 	}
 	permissions.record(req.ToolCallID, record)
 
-	if permissions.planMode && sess.toolMutates(req.Name, req.Arguments) {
+	// Fail closed immediately on unknown or malformed deferred MCP targets so
+	// they can neither bypass Plan mode nor trigger misleading user prompts.
+	if isDeferredCall && !mcpKnown {
+		return app.ToolApprovalDecision{
+			Allow: false,
+			Note:  "unknown or invalid MCP tool target",
+		}, nil
+	}
+
+	if permissions.planMode && sess.toolMutatesWithSnapshot(req.Name, req.Arguments, mcpSnap) {
 		return app.ToolApprovalDecision{
 			Allow: false,
 			Note:  "Plan mode is active; mutating tools are blocked until the user switches to Default mode",
 		}, nil
 	}
-	if !sess.toolNeedsPermission(req.Name, req.Arguments) {
+	if isDeferredCall {
+		if mcpReadOnly {
+			return app.ToolApprovalDecision{Allow: true}, nil
+		}
+	} else if !sess.toolNeedsPermissionWithSnapshot(req.Name, req.Arguments, mcpSnap) {
 		return app.ToolApprovalDecision{Allow: true}, nil
 	}
-	switch sess.permissionFor(req.Name) {
+	permKey := mcpPermissionKey(req.Name, identity, isDeferredCall)
+	switch sess.permissionFor(permKey) {
 	case permissionMemoryAllow:
 		return app.ToolApprovalDecision{Allow: true}, nil
 	case permissionMemoryReject:
 		return app.ToolApprovalDecision{Allow: false, Note: "rejected for this session"}, nil
 	}
 
-	toolCall := sess.toolCallFields(req.ToolCallID, req.Name, req.Arguments, "pending", snapshot)
+	toolCall := sess.toolCallFieldsWithSnapshot(req.ToolCallID, req.Name, req.Arguments, "pending", snapshot, mcpSnap)
 	endAction := sess.beginAction(ctx, func() {
 		s.notifyState(sess.id, "requires_action")
 	})
@@ -156,17 +187,17 @@ func (s *Server) approveTool(ctx context.Context, sess *session, permissions *ru
 	case "selected":
 		switch response.Outcome.OptionID {
 		case permissionAllowOnce:
-			if sess.permissionFor(req.Name) == permissionMemoryReject {
+			if sess.permissionFor(permKey) == permissionMemoryReject {
 				return app.ToolApprovalDecision{Allow: false, Note: "rejected for this session"}, nil
 			}
 			return app.ToolApprovalDecision{Allow: true}, nil
 		case permissionAllowAlways:
-			if !sess.tryRememberAllow(req.Name) {
+			if !sess.tryRememberAllow(permKey) {
 				return app.ToolApprovalDecision{Allow: false, Note: "rejected for this session"}, nil
 			}
 			return app.ToolApprovalDecision{Allow: true}, nil
 		case permissionRejectAlways:
-			sess.rememberPermission(req.Name, permissionMemoryReject)
+			sess.rememberPermission(permKey, permissionMemoryReject)
 			return app.ToolApprovalDecision{Allow: false, Note: "rejected for this session"}, nil
 		case permissionRejectOnce:
 			return app.ToolApprovalDecision{Allow: false, Note: "rejected"}, nil
@@ -184,8 +215,17 @@ func (s *Server) approveTool(ctx context.Context, sess *session, permissions *ru
 // annotations for external tools. Missing or unrecognized MCP metadata is
 // treated as non-read-only, matching gojent/mcp's conservative default.
 func (sess *session) toolNeedsPermission(name, rawArguments string) bool {
-	if _, ok := sess.mcpIdentity(name); ok {
-		return !sess.mcpToolReadOnly(name)
+	return sess.toolNeedsPermissionWithSnapshot(name, rawArguments, nil)
+}
+
+func (sess *session) toolNeedsPermissionWithSnapshot(name, rawArguments string, snap *mcpRunSnapshot) bool {
+	if name == mcpToolSearchName {
+		return false
+	}
+	if _, _, readOnly, known, isDeferred := sess.resolveMCPCall(name, rawArguments, snap); isDeferred {
+		return !known || !readOnly
+	} else if known {
+		return !readOnly
 	}
 	return toolCallNeedsPermission(sess.subagents, name, rawArguments)
 }

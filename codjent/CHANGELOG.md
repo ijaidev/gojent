@@ -13,6 +13,15 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 - Open-standard `AGENTS.md` / `AGENTS.override.md` instruction discovery (`~/.agents/` global, git-root-to-`cwd` ancestor walk, and sorted additional workspace roots) with a configurable combined 32 KiB byte cap (`--project-doc-max-bytes` / `CODJENT_PROJECT_DOC_MAX_BYTES`), cache-safe lazy loading of deeper subdirectory instruction files on first file touch via tool-result attachment, and subagent inheritance for each subagent's effective workspace or git worktree.
 - Full `agentskills.io` progressive-disclosure skill support across workspace `.agents/skills` and user-global `~/.agents/skills` (workspace overriding user on name collision): strict frontmatter/directory validation, deterministic Tier-1 skill catalog in startup system instructions, read-only `load_skill` tool (supporting `SKILL.md` plus `references/` and `assets/` with strict per-skill symlink containment without widening workspace file sandboxing), and explicit `$<skill-name>` prompt expansion in ACP turns.
+- Project `.mcp.json` discovery (`mcpServers` map with `stdio`/`http`, `${VAR}` / `${VAR:-default}` interpolation, optional `oauth` hints), write-only SQLite persistence for user MCP servers, per-workspace canonical content-hash `.mcp.json` trust records, and OAuth 2.1 tokens/DCR credentials (via idempotent SQLite migrations preserving existing threads and providers), merged with strict `ACP > user SQLite > project .mcp.json` precedence while keeping `codjent acp` startup offline.
+- Per-workspace content-hash trust gating for `.mcp.json` servers via ACP `session/request_permission` or `codjent mcp trust` (re-prompting on edit and skipping declined/untrusted servers with warning notices).
+- User MCP server management and interactive OAuth 2.1 loopback login via both `codjent mcp` CLI (`list`, `add`, `edit`, `enable`, `disable`, `delete`, `trust`, `login`, `logout`) and Bubble Tea TUI (`M` view), plus in-session ACP `url` elicitation OAuth login with silent token reuse/refresh and fail-closed warning notice fallback.
+- Live MCP tool catalog refresh via `mcp.WithCatalogChangeHandler` for subsequent turns without mutating in-flight runs.
+- Threshold-gated deferred MCP tool search (`--mcp-defer-threshold` / `CODJENT_MCP_DEFER_THRESHOLD`, default `16`) exposing `mcp_tool_search` and `mcp_tool_call` with deterministically sorted `<deferred_mcp_tools>` startup summaries, cross-step prompt-cache prefix stability, fail-closed target resolution, per-target `ReadOnly` checks in Default and Plan modes, and native ACP MCP tool-call metadata.
+
+### Changed
+
+- Upgraded `github.com/ijaidev/gojent/mcp` from `v0.3.0` to `v0.4.0`.
 
 ## [0.7.0] - 2026-12-12
 

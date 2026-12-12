@@ -8,6 +8,7 @@ import (
 	"io"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/ijaidev/gojent/codjent/internal/mcpcfg"
 	"github.com/ijaidev/gojent/codjent/internal/provider"
 	"github.com/ijaidev/gojent/codjent/internal/provider/presets"
 )
@@ -41,12 +42,15 @@ type DiscoverFunc func(ctx context.Context, req presets.DiscoveryRequest) ([]pro
 
 // Options configures a TUI session.
 type Options struct {
-	Catalog  Catalog
-	Presets  PresetManager
-	Discover DiscoverFunc
-	DataDir  string
-	Input    io.Reader
-	Output   io.Writer
+	Catalog   Catalog
+	Presets   PresetManager
+	Discover  DiscoverFunc
+	MCPStore  mcpcfg.Store
+	MCPLogin  MCPLoginFunc
+	Workspace string
+	DataDir   string
+	Input     io.Reader
+	Output    io.Writer
 }
 
 // Run launches the interactive Bubble Tea provider manager and blocks until

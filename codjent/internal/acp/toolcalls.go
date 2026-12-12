@@ -58,7 +58,7 @@ func toolKind(name string) string {
 	switch name {
 	case "read_file", "list_files", "load_skill":
 		return "read"
-	case "glob_files", "grep_files":
+	case "glob_files", "grep_files", mcpToolSearchName:
 		return "search"
 	case "write_file", "edit_file":
 		return "edit"
@@ -78,6 +78,7 @@ func toolNeedsPermission(name string) bool {
 	case "write_file", "edit_file", "execute_command", "kill_process", "subagent_cleanup", "subagent_cancel":
 		return true
 	case "read_file", "list_files", "glob_files", "grep_files", "load_skill",
+		mcpToolSearchName,
 		"process_status", "read_process_output", "wait_process",
 		"task_create", "task_list", "task_update", "ask_user",
 		"subagent_spawn", "subagent_send", "subagent_wait",
@@ -133,6 +134,11 @@ func toolTitle(name, rawArguments string) string {
 			return "Search files for " + truncateTitle(query)
 		}
 		return "Search files"
+	case mcpToolSearchName:
+		if query := argumentString(arguments, "query"); query != "" {
+			return "Search MCP tools for " + truncateTitle(query)
+		}
+		return "Search MCP tools"
 	case "execute_command":
 		if command := strings.TrimSpace(argumentString(arguments, "command")); command != "" {
 			return "Run " + truncateTitle(command)
@@ -289,6 +295,10 @@ func (sess *session) toolLocations(name, rawArguments string, snapshot *fileSnap
 // toolCallFields builds the fields shared by tool_call, tool_call_update, and
 // permission requests.
 func (sess *session) toolCallFields(callID, name, rawArguments, status string, snapshot *fileSnapshot) map[string]any {
+	return sess.toolCallFieldsWithSnapshot(callID, name, rawArguments, status, snapshot, nil)
+}
+
+func (sess *session) toolCallFieldsWithSnapshot(callID, name, rawArguments, status string, snapshot *fileSnapshot, mcpSnap *mcpRunSnapshot) map[string]any {
 	fields := map[string]any{
 		"toolCallId": callID,
 		"title":      toolTitle(name, rawArguments),
@@ -299,13 +309,13 @@ func (sess *session) toolCallFields(callID, name, rawArguments, status string, s
 		fields["name"] = name
 	}
 	arguments := toolArguments(rawArguments)
-	if identity, ok := sess.mcpIdentity(name); ok {
+	if identity, mcpArgs, _, _, _ := sess.resolveMCPCall(name, rawArguments, mcpSnap); identity != nil {
 		// External tools carry their original identity so clients can render
 		// them natively and never mistake them for a built-in tool.
 		fields["title"] = "Run MCP " + identity.server + "." + identity.tool
 		fields["kind"] = "other"
 		fields["_meta"] = mcpToolMeta(identity)
-		fields["rawInput"] = mcpToolRawInput(identity, arguments)
+		fields["rawInput"] = mcpToolRawInput(identity, mcpArgs)
 	} else if arguments != nil {
 		fields["rawInput"] = arguments
 	}

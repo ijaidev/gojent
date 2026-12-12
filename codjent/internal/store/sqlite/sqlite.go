@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ijaidev/gojent/codjent/internal/app"
+	"github.com/ijaidev/gojent/codjent/internal/mcpcfg"
 	"github.com/ijaidev/gojent/compaction"
 	"github.com/ijaidev/gojent/core/llm"
 	"github.com/ijaidev/gojent/core/session"
@@ -96,6 +97,34 @@ CREATE TABLE IF NOT EXISTS provider_headers (
     PRIMARY KEY (provider_id, name)
 );
 
+CREATE TABLE IF NOT EXISTS mcp_servers (
+    name TEXT PRIMARY KEY,
+    transport TEXT NOT NULL,
+    command TEXT NOT NULL DEFAULT '',
+    args TEXT NOT NULL DEFAULT '[]',
+    env TEXT NOT NULL DEFAULT '{}',
+    url TEXT NOT NULL DEFAULT '',
+    headers TEXT NOT NULL DEFAULT '{}',
+    oauth TEXT NOT NULL DEFAULT '',
+    disabled INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mcp_project_trust (
+    workspace_root TEXT NOT NULL,
+    server_name TEXT NOT NULL,
+    config_hash TEXT NOT NULL,
+    approved_at TEXT NOT NULL,
+    PRIMARY KEY (workspace_root, server_name)
+);
+
+CREATE TABLE IF NOT EXISTS mcp_oauth_tokens (
+    oauth_key TEXT PRIMARY KEY,
+    state TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_threads_updated_at ON threads(updated_at);
 CREATE INDEX IF NOT EXISTS idx_messages_thread_seq ON messages(thread_id, seq);
 CREATE INDEX IF NOT EXISTS idx_threads_provider ON threads(provider);
@@ -111,6 +140,7 @@ type Store struct {
 var (
 	_ app.Store                  = (*Store)(nil)
 	_ compaction.CheckpointStore = (*Store)(nil)
+	_ mcpcfg.Store               = (*Store)(nil)
 )
 
 // New opens (or creates) a SQLite database and applies the schema.

@@ -110,16 +110,11 @@ func (s *Server) resumeSession(ctx context.Context, raw json.RawMessage) (any, *
 	// Prepare everything that can fail before tearing down the working
 	// session, so an invalid request never leaves the client with an unknown
 	// session.
-	configs, rpcErr := parseMCPServers(params.MCPServers)
+	acpServers, rpcErr := parseMCPServers(params.MCPServers)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
-	for index := range configs {
-		if configs[index].Command != "" {
-			configs[index].Dir = cwd
-		}
-	}
-	mcpSession, statuses, mcpErr := connectSessionMCP(ctx, configs, s.mcpElicitationHandler(thread.ID), s.mcpElicitationModes())
+	mcpSession, statuses, notices, mcpErr := s.setupSessionMCP(ctx, thread.ID, cwd, acpServers)
 	if mcpErr != nil {
 		_ = mcpSession.close()
 		s.logger.Printf("session/resume: mcp configuration: %v", mcpErr)
@@ -159,6 +154,7 @@ func (s *Server) resumeSession(ctx context.Context, raw json.RawMessage) (any, *
 		s.replayTranscript(ctx, sess, detail.Messages)
 	}
 	s.notifyIdleSnapshot(sess.id)
+	s.emitMCPSetupNotices(sess.id, notices)
 	s.emitMCPNotices(sess.id, statuses)
 	return map[string]any{
 		"configOptions":     s.configOptions(thread),
@@ -206,20 +202,15 @@ func (s *Server) forkSession(ctx context.Context, raw json.RawMessage) (any, *rp
 		dirs = validated
 	}
 
-	configs, rpcErr := parseMCPServers(params.MCPServers)
+	acpServers, rpcErr := parseMCPServers(params.MCPServers)
 	if rpcErr != nil {
 		return nil, rpcErr
-	}
-	for index := range configs {
-		if configs[index].Command != "" {
-			configs[index].Dir = cwd
-		}
 	}
 	clone, err := s.service.ForkThread(ctx, source.Thread.ID)
 	if err != nil {
 		return nil, mapAppError(err, params.SessionID)
 	}
-	mcpSession, statuses, mcpErr := connectSessionMCP(ctx, configs, s.mcpElicitationHandler(clone.ID), s.mcpElicitationModes())
+	mcpSession, statuses, notices, mcpErr := s.setupSessionMCP(ctx, clone.ID, cwd, acpServers)
 	if mcpErr != nil {
 		_ = mcpSession.close()
 		s.rollbackForkedThread(ctx, clone.ID)
@@ -259,9 +250,15 @@ func (s *Server) forkSession(ctx context.Context, raw json.RawMessage) (any, *rp
 		s.logger.Printf("session/fork: MCP tools unavailable: %v", mcpSession.toolsErr)
 	}
 
-	return map[string]any{
-		"sessionId":     updated.ID,
-		"configOptions": s.configOptions(updated),
+	return deferredResult{
+		value: map[string]any{
+			"sessionId":     updated.ID,
+			"configOptions": s.configOptions(updated),
+		},
+		after: func() {
+			s.emitMCPSetupNotices(sess.id, notices)
+			s.emitMCPNotices(sess.id, statuses)
+		},
 	}, nil
 }
 

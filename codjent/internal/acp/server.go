@@ -14,12 +14,14 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/ijaidev/gojent/codjent/internal/app"
 	codharness "github.com/ijaidev/gojent/codjent/internal/harness"
@@ -53,12 +55,18 @@ type Server struct {
 	requestMu     sync.Mutex
 	nextRequestID int64
 	requests      map[string]chan rpcResponse
+	inputClosed   bool
+
+	handlerWG sync.WaitGroup
 
 	// formElicitation and urlElicitation record the client's advertised
 	// elicitation modes from initialize. form gates ask_user and MCP form
 	// elicitations; url gates MCP URL elicitations.
-	formElicitation atomic.Bool
-	urlElicitation  atomic.Bool
+	formElicitation     atomic.Bool
+	urlElicitation      atomic.Bool
+	oauthElicitationSeq atomic.Int64
+	oauthTimeout        time.Duration
+	oauthHTTPClient     *http.Client
 }
 
 type session struct {
@@ -168,6 +176,26 @@ func WithLogger(logger *log.Logger) Option {
 	}
 }
 
+// WithOAuthTimeout bounds interactive OAuth 2.1 loopback callbacks during
+// session setup. Zero uses the default timeout.
+func WithOAuthTimeout(timeout time.Duration) Option {
+	return func(s *Server) {
+		if timeout > 0 {
+			s.oauthTimeout = timeout
+		}
+	}
+}
+
+// WithOAuthHTTPClient overrides the HTTP client used for MCP HTTP transport
+// and OAuth 2.1 exchanges (primarily for deterministic offline tests).
+func WithOAuthHTTPClient(client *http.Client) Option {
+	return func(s *Server) {
+		if client != nil {
+			s.oauthHTTPClient = client
+		}
+	}
+}
+
 // New creates a server for one stdio connection.
 func New(service *app.Service, in io.Reader, out io.Writer, options ...Option) (*Server, error) {
 	if service == nil {
@@ -208,6 +236,8 @@ func (s *Server) Serve(ctx context.Context) error {
 		}
 		s.handle(ctx, append([]byte(nil), line...))
 	}
+	s.closeInput()
+	s.handlerWG.Wait()
 	s.cancelAll()
 	s.closeSubagents()
 	s.closeMCPClients()
@@ -239,6 +269,30 @@ func (s *Server) handle(ctx context.Context, line []byte) {
 		return
 	}
 
+	if s.dispatchAsync(request.Method) {
+		s.handlerWG.Add(1)
+		go func(req rpcRequest) {
+			defer s.handlerWG.Done()
+			s.finishRequest(ctx, req)
+		}(request)
+		return
+	}
+	s.finishRequest(ctx, request)
+}
+
+func (s *Server) dispatchAsync(method string) bool {
+	// Session setup methods may issue bidirectional ACP requests (project
+	// .mcp.json trust prompts or OAuth 2.1 URL elicitations) before replying,
+	// so they must not block the stdin read loop.
+	switch method {
+	case "session/new", "session/resume", "session/fork":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) finishRequest(ctx context.Context, request rpcRequest) {
 	result, rpcErr := s.dispatch(ctx, request)
 	if !request.hasID() {
 		if rpcErr != nil {
@@ -353,15 +407,9 @@ func (s *Server) newSession(ctx context.Context, raw json.RawMessage) (any, *rpc
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
-	mcpConfigs, rpcErr := parseMCPServers(params.MCPServers)
+	acpServers, rpcErr := parseMCPServers(params.MCPServers)
 	if rpcErr != nil {
 		return nil, rpcErr
-	}
-	for index := range mcpConfigs {
-		if mcpConfigs[index].Command != "" {
-			// ACP asks agents to launch stdio servers with the session cwd.
-			mcpConfigs[index].Dir = cwd
-		}
 	}
 	if err := s.service.ReloadProviders(ctx); err != nil {
 		return nil, internalError(err)
@@ -376,7 +424,7 @@ func (s *Server) newSession(ctx context.Context, raw json.RawMessage) (any, *rpc
 		return nil, mapAppError(err, "")
 	}
 
-	mcpSession, statuses, mcpErr := connectSessionMCP(ctx, mcpConfigs, s.mcpElicitationHandler(thread.ID), s.mcpElicitationModes())
+	mcpSession, statuses, notices, mcpErr := s.setupSessionMCP(ctx, thread.ID, cwd, acpServers)
 	if mcpErr != nil {
 		_ = mcpSession.close()
 		s.discardNewSession(ctx, thread.ID)
@@ -412,6 +460,7 @@ func (s *Server) newSession(ctx context.Context, raw json.RawMessage) (any, *rpc
 				"sessionUpdate":     "available_commands_update",
 				"availableCommands": commands,
 			})
+			s.emitMCPSetupNotices(sess.id, notices)
 			s.emitMCPNotices(sess.id, statuses)
 		},
 	}, nil
@@ -425,6 +474,19 @@ func (s *Server) discardNewSession(ctx context.Context, threadID string) {
 	}
 }
 
+// emitMCPSetupNotices reports malformed or untrusted project .mcp.json entries
+// as ACP warning notices without exposing environment or header values.
+func (s *Server) emitMCPSetupNotices(sessionID string, notices []mcpNotice) {
+	for _, n := range notices {
+		s.notifySessionUpdate(sessionID, map[string]any{
+			"sessionUpdate": "notice",
+			"severity":      "warning",
+			"title":         n.title,
+			"description":   n.description,
+		})
+	}
+}
+
 // emitMCPNotices reports failed optional MCP servers as ACP session notices.
 // Notice text names the server and never includes endpoints, environment
 // values, or headers. ACP v2 notices require no client capability.
@@ -435,7 +497,7 @@ func (s *Server) emitMCPNotices(sessionID string, statuses []mcp.ServerStatus) {
 		}
 		description := "Codjent continued without this server's tools."
 		if status.Status == mcp.StatusAuthRequired {
-			description = "Authentication is required. Codjent continued without this server's tools."
+			description = fmt.Sprintf("Authentication is required. Run `codjent mcp login %s` or authorize when prompted. Codjent continued without this server's tools.", status.Name)
 		}
 		s.notifySessionUpdate(sessionID, map[string]any{
 			"sessionUpdate": "notice",
@@ -1026,6 +1088,10 @@ type rpcResponse struct {
 // wait while the loop keeps serving other methods.
 func (s *Server) request(ctx context.Context, method string, params any) (json.RawMessage, *rpcError) {
 	s.requestMu.Lock()
+	if s.inputClosed {
+		s.requestMu.Unlock()
+		return nil, &rpcError{Code: codeRequestCancelled, Message: "client input closed"}
+	}
 	s.nextRequestID++
 	id := s.nextRequestID
 	key := strconv.FormatInt(id, 10)
@@ -1090,6 +1156,23 @@ func (s *Server) dropRequest(key string) bool {
 	}
 	delete(s.requests, key)
 	return true
+}
+
+// closeInput marks the client input stream closed and unblocks any in-flight
+// server-to-client requests so Serve can shut down without hanging.
+func (s *Server) closeInput() {
+	s.requestMu.Lock()
+	s.inputClosed = true
+	pending := make([]chan rpcResponse, 0, len(s.requests))
+	for key, ch := range s.requests {
+		pending = append(pending, ch)
+		delete(s.requests, key)
+	}
+	s.requestMu.Unlock()
+	cancelErr := &rpcError{Code: codeRequestCancelled, Message: "client input closed"}
+	for _, ch := range pending {
+		ch <- rpcResponse{Error: cancelErr}
+	}
 }
 
 // sessionRoots is the session's root set in the form the client supplied so

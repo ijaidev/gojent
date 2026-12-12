@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ijaidev/gojent/codjent/internal/harness"
+	"github.com/ijaidev/gojent/codjent/internal/mcpcfg"
 	"github.com/ijaidev/gojent/codjent/internal/provider"
 	"github.com/ijaidev/gojent/compaction"
 	"github.com/ijaidev/gojent/core/llm"
@@ -30,6 +31,7 @@ Use the available file tools to inspect and edit code. Use execute_command to ru
 type Config struct {
 	Store              Store
 	Checkpoints        compaction.CheckpointStore
+	MCPStore           mcpcfg.Store
 	Models             provider.ModelSource
 	Workspace          string
 	Instructions       string
@@ -38,6 +40,8 @@ type Config struct {
 	MaxSteps           int
 	DisableAutoCompact bool
 	ProjectDocMaxBytes int
+	MCPDeferThreshold  int
+	DisableMCPDefer    bool
 	// UserHome optionally overrides the user home directory for ~/.agents
 	// discovery (primarily for deterministic tests).
 	UserHome string
@@ -54,6 +58,7 @@ type threadHarnessState struct {
 type Service struct {
 	store              Store
 	checkpoints        compaction.CheckpointStore
+	mcpStore           mcpcfg.Store
 	models             provider.ModelSource
 	workspace          string
 	instructions       string
@@ -64,6 +69,7 @@ type Service struct {
 	maxSteps           int
 	disableAutoCompact bool
 	projectDocMaxBytes int
+	mcpDeferThreshold  int
 	userHome           string
 
 	ctx    context.Context
@@ -184,15 +190,30 @@ func New(cfg Config) (*Service, error) {
 		}
 	}
 
+	mcpStore := cfg.MCPStore
+	if mcpStore == nil {
+		if storeMCP, ok := cfg.Store.(mcpcfg.Store); ok {
+			mcpStore = storeMCP
+		}
+	}
+
 	projectDocMaxBytes := cfg.ProjectDocMaxBytes
 	if projectDocMaxBytes <= 0 {
 		projectDocMaxBytes = harness.DefaultProjectDocMaxBytes
+	}
+
+	mcpDeferThreshold := mcpcfg.DefaultDeferThreshold
+	if cfg.DisableMCPDefer {
+		mcpDeferThreshold = 0
+	} else if cfg.MCPDeferThreshold > 0 {
+		mcpDeferThreshold = cfg.MCPDeferThreshold
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{
 		store:              cfg.Store,
 		checkpoints:        checkpoints,
+		mcpStore:           mcpStore,
 		models:             cfg.Models,
 		workspace:          workspace,
 		instructions:       instructions,
@@ -202,6 +223,7 @@ func New(cfg Config) (*Service, error) {
 		maxSteps:           maxSteps,
 		disableAutoCompact: cfg.DisableAutoCompact,
 		projectDocMaxBytes: projectDocMaxBytes,
+		mcpDeferThreshold:  mcpDeferThreshold,
 		userHome:           strings.TrimSpace(cfg.UserHome),
 		ctx:                ctx,
 		cancel:             cancel,
@@ -247,6 +269,17 @@ func (s *Service) Workspace() string {
 // instruction files.
 func (s *Service) ProjectDocMaxBytes() int {
 	return s.projectDocMaxBytes
+}
+
+// MCPStore returns the optional persistent MCP configuration/trust/OAuth store.
+func (s *Service) MCPStore() mcpcfg.Store {
+	return s.mcpStore
+}
+
+// MCPDeferThreshold returns the active MCP tool count above which deferred MCP
+// tool search is used (0 means disabled).
+func (s *Service) MCPDeferThreshold() int {
+	return s.mcpDeferThreshold
 }
 
 // UserHome returns the optional user-home override configured on the service

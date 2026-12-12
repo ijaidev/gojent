@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/ijaidev/gojent/codjent/internal/harness"
+	"github.com/ijaidev/gojent/codjent/internal/mcpcfg"
 	googleprovider "github.com/ijaidev/gojent/codjent/internal/provider/google"
 )
 
@@ -26,6 +27,10 @@ const DefaultAutoCompact = true
 // instruction files loaded in a session.
 const DefaultProjectDocMaxBytes = harness.DefaultProjectDocMaxBytes
 
+// DefaultMCPDeferThreshold is the default active MCP tool count above which
+// Codjent exposes deferred MCP tool search instead of eager schemas.
+const DefaultMCPDeferThreshold = mcpcfg.DefaultDeferThreshold
+
 // Config is the fully resolved runtime configuration.
 type Config struct {
 	DataDir            string
@@ -36,6 +41,7 @@ type Config struct {
 	MaxSteps           int
 	AutoCompact        bool
 	ProjectDocMaxBytes int
+	MCPDeferThreshold  int
 }
 
 // Load reads configuration from the environment and applies defaults.
@@ -54,6 +60,7 @@ func Load() (Config, error) {
 		MaxSteps:           DefaultMaxSteps,
 		AutoCompact:        DefaultAutoCompact,
 		ProjectDocMaxBytes: DefaultProjectDocMaxBytes,
+		MCPDeferThreshold:  DefaultMCPDeferThreshold,
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("CODJENT_MAX_STEPS")); raw != "" {
@@ -76,6 +83,13 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("config: CODJENT_PROJECT_DOC_MAX_BYTES: %w", err)
 		}
 		cfg.ProjectDocMaxBytes = n
+	}
+	if raw := strings.TrimSpace(os.Getenv("CODJENT_MCP_DEFER_THRESHOLD")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("config: CODJENT_MCP_DEFER_THRESHOLD: %w", err)
+		}
+		cfg.MCPDeferThreshold = n
 	}
 	if len(cfg.GoogleModels) == 0 {
 		cfg.GoogleModels = nil
@@ -102,6 +116,7 @@ func Parse(args []string, output io.Writer) (Config, error) {
 	fs.IntVar(&cfg.MaxSteps, "max-steps", cfg.MaxSteps, "maximum ReAct steps per run (0 = unlimited)")
 	fs.BoolVar(&cfg.AutoCompact, "auto-compact", cfg.AutoCompact, "automatically compact long conversation context during runs")
 	fs.IntVar(&cfg.ProjectDocMaxBytes, "project-doc-max-bytes", cfg.ProjectDocMaxBytes, "combined byte cap for loaded AGENTS.md instruction files")
+	fs.IntVar(&cfg.MCPDeferThreshold, "mcp-defer-threshold", cfg.MCPDeferThreshold, "active MCP tool count above which deferred tool search activates (0 = disabled)")
 
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
@@ -120,6 +135,9 @@ func (c Config) Validate() error {
 	}
 	if c.ProjectDocMaxBytes <= 0 {
 		return fmt.Errorf("config: project doc max bytes must be positive")
+	}
+	if c.MCPDeferThreshold < 0 {
+		return fmt.Errorf("config: mcp defer threshold must be zero (disabled) or positive")
 	}
 	return nil
 }

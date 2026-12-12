@@ -90,9 +90,19 @@ exposed via the ACP `model` config option and switched via
 `session/set_config_option`. Provider setup lives exclusively in the TUI; ACP
 does not expose `providers/*` methods.
 
-`session/new` connects client-supplied stdio and Streamable HTTP MCP servers,
-registers their tools, appends server instructions, and reports MCP identity
-metadata on tool calls. Failed optional MCP servers emit `notice` warnings.
+`session/new`, `session/resume`, and `session/fork` merge ACP `mcpServers`,
+enabled user SQLite MCP servers (`codjent mcp` / TUI `M`), and workspace-root
+`.mcp.json` (`${VAR}` / `${VAR:-default}` env interpolation) using strict
+`ACP > user SQLite > project .mcp.json` precedence. Untrusted or modified
+`.mcp.json` entries require per-workspace content-hash approval via ACP
+`session/request_permission` or `codjent mcp trust`. HTTP MCP servers support
+OAuth 2.1 with write-only SQLite token persistence, silent reuse/refresh, CLI/TUI
+`codjent mcp login`, and in-session ACP `url` elicitation via ephemeral loopback
+callback. Connected servers refresh tool catalogs live for subsequent turns, and
+sessions exceeding `--mcp-defer-threshold` (default `16`) switch to cache-stable
+deferred MCP tool search (`mcp_tool_search` and `mcp_tool_call`) preserving
+per-target read-only checks, Plan-mode blocks, and native ACP MCP metadata.
+Failed or declined optional MCP servers emit `notice` warnings.
 
 `session/new` and `session/resume` load open-standard `AGENTS.md` / `AGENTS.override.md` instructions (user `~/.agents/`, git-root-to-`cwd`, sorted additional roots, 32 KiB combined cap, plus cache-safe lazy nested subdirectory loading on file touch) and discover `agentskills.io` skills across workspace `<root>/.agents/skills/*/SKILL.md` and user `~/.agents/skills/*/SKILL.md` (advertising `$<name>` via `available_commands_update`, exposing a Tier-1 catalog in system instructions, providing read-only `load_skill`, and expanding explicit `$<name>` invocations in prompts). Every session registers `task_create`, `task_list`, and `task_update` (`plan_update`),
 supports `plan` collaboration mode, registers `ask_user` when the client
@@ -117,6 +127,7 @@ keeps full raw conversation history.
 | `CODJENT_MAX_STEPS` | `0` (unlimited) | ReAct step limit per run |
 | `CODJENT_AUTO_COMPACT` | `true` | Enable automatic mid-run context compaction (`--auto-compact`) |
 | `CODJENT_PROJECT_DOC_MAX_BYTES` | `32768` | Combined byte cap for loaded `AGENTS.md` / `AGENTS.override.md` files (`--project-doc-max-bytes`) |
+| `CODJENT_MCP_DEFER_THRESHOLD` | `16` | Active MCP tool count above which deferred MCP tool search activates (`0` disables; `--mcp-defer-threshold`) |
 
 The default data directory follows OS conventions:
 
@@ -138,6 +149,8 @@ mode. Pass `--data-dir .local/codjent` for a repository-local database.
   synchronization; `internal/provider/presets` owns the embedded/cached preset
   catalog and live `/models` discovery; `internal/provider/google` adapts
   gojent's Gemini provider.
+- `internal/mcpcfg` handles workspace `.mcp.json` parsing, trust hashing,
+  merge precedence, secret-free projections, and OAuth 2.1 loopback login.
 - `internal/acp` implements the stdlib-only ACP v2 stdio adapter over
   `app.Service`.
 - `internal/tui` implements the Bubble Tea provider and model management TUI.

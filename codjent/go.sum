@@ -130,8 +130,8 @@ github.com/hashicorp/golang-lru/v2 v2.0.7 h1:a+bsQ5rvGLjzHuww6tVxozPZFVghXaHOwFs
 github.com/hashicorp/golang-lru/v2 v2.0.7/go.mod h1:QeFd9opnmA6QUJc5vARoKUSoFhyfM2/ZepoAG6RGpeM=
 github.com/ijaidev/gojent v0.7.0 h1:lieqIvtQMeUDo0jPlo5d7AOEH3Ww1JSrlffxiwilN0E=
 github.com/ijaidev/gojent v0.7.0/go.mod h1:lN8VQuutu3+5xwb77ZUa4hJ0MyZjIJ6U8GQ2Qe1EVxE=
-github.com/ijaidev/gojent/mcp v0.3.0 h1:dZrYkI8dSBzRFcU2bYQ8zGZ7TB5kyl9I7iBOvneTFvQ=
-github.com/ijaidev/gojent/mcp v0.3.0/go.mod h1:A+3CUo9AqJhaCYn5a2jByTyQgjbHtPaCm5CwbVjoAZY=
+github.com/ijaidev/gojent/mcp v0.4.0 h1:orNVbaMgLNx322AxTTlJubH6Xh2hEBgq5/polguxnio=
+github.com/ijaidev/gojent/mcp v0.4.0/go.mod h1:MFAzzZ2uAzifsztgu6MADYjPteWjOCzJlDC1w/Ni65Q=
 github.com/ijaidev/gojent/providers/anthropic v0.2.0 h1:e6Pyfo9xfBUIshiFUkhLVdlxgBOG9hcLRmexu02kLQg=
 github.com/ijaidev/gojent/providers/anthropic v0.2.0/go.mod h1:fTd7OSOX0mb5142IMxw+X5Bn8Tft53CgyNGkBVYJgVY=
 github.com/ijaidev/gojent/providers/google v0.2.0 h1:dD8lEkPRHyhq0sx7pV46iMyEdxC/Py/uPIrfXUtDk1E=
