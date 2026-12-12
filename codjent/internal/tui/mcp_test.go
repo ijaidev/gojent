@@ -31,7 +31,7 @@ func TestTUIMCPManagementWriteOnlyAndOAuthLogin(t *testing.T) {
 	}
 
 	workspace := t.TempDir()
-	projFile := `{"mcpServers":{"repo-mcp":{"type":"stdio","command":"echo","args":["hi"],"env":{"REPO_SECRET":"repo-secret-xyz"}}}}`
+	projFile := `{"mcpServers":{"repo-mcp":{"type":"http","url":"https://repo.example.com/mcp","headers":{"Authorization":"Bearer repo-secret-xyz"}}}}`
 	if err := os.WriteFile(filepath.Join(workspace, ".mcp.json"), []byte(projFile), 0o600); err != nil {
 		t.Fatalf("write .mcp.json: %v", err)
 	}
@@ -69,6 +69,16 @@ func TestTUIMCPManagementWriteOnlyAndOAuthLogin(t *testing.T) {
 	}
 	if strings.Contains(view, "repo-secret-xyz") {
 		t.Fatalf("MCP list view leaked project secret:\n%s", view)
+	}
+
+	// Pressing 'l' on an untrusted project server MUST fail closed without calling MCPLogin (F1).
+	untrustedCmd := pressKey(model, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	runCmd(model, untrustedCmd)
+	if loginCalls != 0 {
+		t.Fatalf("untrusted project server triggered login: loginCalls = %d, want 0", loginCalls)
+	}
+	if !strings.Contains(model.notice.text, "not trusted") {
+		t.Fatalf("expected untrusted notice, got %q", model.notice.text)
 	}
 
 	// Toggle trust on project server with 't'.

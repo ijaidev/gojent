@@ -404,19 +404,19 @@ func runMCPUpsert(ctx context.Context, args []string, stdout, stderr io.Writer, 
 }
 
 func splitHeaderPair(raw string) (key, value string, ok bool) {
-	if k, v, ok := strings.Cut(raw, ":"); ok {
-		k = strings.TrimSpace(k)
-		if k != "" {
-			return k, strings.TrimSpace(v), true
-		}
+	idx := strings.IndexAny(raw, ":=")
+	if idx <= 0 {
+		return "", "", false
 	}
-	if k, v, ok := strings.Cut(raw, "="); ok {
-		k = strings.TrimSpace(k)
-		if k != "" {
-			return k, v, true
-		}
+	key = strings.TrimSpace(raw[:idx])
+	if key == "" || strings.ContainsAny(key, " \t\r\n") {
+		return "", "", false
 	}
-	return "", "", false
+	val := raw[idx+1:]
+	if raw[idx] == ':' {
+		val = strings.TrimSpace(val)
+	}
+	return key, val, true
 }
 
 func runMCPSetDisabled(ctx context.Context, args []string, stdout, stderr io.Writer, disabled bool) error {
@@ -601,12 +601,18 @@ func runMCPLogin(ctx context.Context, args []string, stdout, stderr io.Writer, o
 	}
 	defer func() { _ = store.Close() }()
 
-	srv, err := resolveMCPServerByName(ctx, store, workspace, name)
+	srv, resolvedWorkspace, err := resolveMCPServerByName(ctx, store, workspace, name)
 	if err != nil {
 		return err
 	}
 	if srv.Type != mcpcfg.TransportHTTP {
 		return fmt.Errorf("codjent mcp login: server %q uses %s transport; OAuth login requires http", srv.Name, srv.Type)
+	}
+	if srv.Source == mcpcfg.SourceProject {
+		trust, trustErr := store.GetMCPTrust(ctx, resolvedWorkspace, srv.Name)
+		if trustErr != nil || trust == nil || srv.ConfigHash == "" || trust.ConfigHash != srv.ConfigHash {
+			return fmt.Errorf("codjent mcp login: project MCP server %q is not trusted (run 'codjent mcp trust %s' first)", srv.Name, srv.Name)
+		}
 	}
 
 	openFn := opts.openBrowser
@@ -660,7 +666,7 @@ func runMCPLogout(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	}
 	defer func() { _ = store.Close() }()
 
-	srv, err := resolveMCPServerByName(ctx, store, workspace, name)
+	srv, _, err := resolveMCPServerByName(ctx, store, workspace, name)
 	if err != nil {
 		return err
 	}
@@ -674,11 +680,11 @@ func runMCPLogout(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	return nil
 }
 
-func resolveMCPServerByName(ctx context.Context, store mcpcfg.Store, workspace, name string) (mcpcfg.ServerConfig, error) {
+func resolveMCPServerByName(ctx context.Context, store mcpcfg.Store, workspace, name string) (mcpcfg.ServerConfig, string, error) {
 	if srv, err := store.GetMCPServer(ctx, name); err == nil {
-		return *srv, nil
+		return *srv, "", nil
 	} else if !errors.Is(err, mcpcfg.ErrNotFound) {
-		return mcpcfg.ServerConfig{}, err
+		return mcpcfg.ServerConfig{}, "", err
 	}
 
 	if strings.TrimSpace(workspace) == "" {
@@ -687,14 +693,17 @@ func resolveMCPServerByName(ctx context.Context, store mcpcfg.Store, workspace, 
 		}
 	}
 	if strings.TrimSpace(workspace) != "" {
-		projServers, _ := mcpcfg.LoadProjectFile(workspace, nil)
-		for i := range projServers {
-			if projServers[i].Name == name {
-				return projServers[i], nil
+		resolvedRoot, err := mcpcfg.ResolveWorkspaceRoot(workspace)
+		if err == nil {
+			projServers, _ := mcpcfg.LoadProjectFile(resolvedRoot, nil)
+			for i := range projServers {
+				if projServers[i].Name == name {
+					return projServers[i], resolvedRoot, nil
+				}
 			}
 		}
 	}
-	return mcpcfg.ServerConfig{}, fmt.Errorf("mcp server %q not found", name)
+	return mcpcfg.ServerConfig{}, "", fmt.Errorf("mcp server %q not found", name)
 }
 
 func openSystemBrowser(rawURL string) error {

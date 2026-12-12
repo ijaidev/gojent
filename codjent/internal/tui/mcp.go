@@ -188,6 +188,18 @@ func (m *Model) updateMCPList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.setNotice(noticeErr, fmt.Sprintf("Server %q uses stdio transport; OAuth login requires http.", row.server.Name))
 				return m, nil
 			}
+			if row.server.Source == mcpcfg.SourceProject {
+				resolvedRoot, err := mcpcfg.ResolveWorkspaceRoot(m.workspace)
+				if err != nil {
+					m.setNotice(noticeErr, fmt.Sprintf("Project MCP server %q is not trusted. Press t to trust it before logging in.", row.server.Name))
+					return m, nil
+				}
+				trust, trustErr := m.mcpStore.GetMCPTrust(m.ctx, resolvedRoot, row.server.Name)
+				if trustErr != nil || trust == nil || row.server.ConfigHash == "" || trust.ConfigHash != row.server.ConfigHash {
+					m.setNotice(noticeErr, fmt.Sprintf("Project MCP server %q is not trusted. Press t to trust it before logging in.", row.server.Name))
+					return m, nil
+				}
+			}
 			cmd := m.triggerMCPLogin(row.server)
 			return m, cmd
 		}
@@ -604,19 +616,19 @@ func (m *Model) saveMCPForm() {
 }
 
 func splitMCPHeader(raw string) (key, value string, ok bool) {
-	if k, v, ok := strings.Cut(raw, ":"); ok {
-		k = strings.TrimSpace(k)
-		if k != "" {
-			return k, strings.TrimSpace(v), true
-		}
+	idx := strings.IndexAny(raw, ":=")
+	if idx <= 0 {
+		return "", "", false
 	}
-	if k, v, ok := strings.Cut(raw, "="); ok {
-		k = strings.TrimSpace(k)
-		if k != "" {
-			return k, v, true
-		}
+	key = strings.TrimSpace(raw[:idx])
+	if key == "" || strings.ContainsAny(key, " \t\r\n") {
+		return "", "", false
 	}
-	return "", "", false
+	val := raw[idx+1:]
+	if raw[idx] == ':' {
+		val = strings.TrimSpace(val)
+	}
+	return key, val, true
 }
 
 func splitMCPScopes(raw string) []string {

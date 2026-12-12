@@ -2,50 +2,111 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
 
-	"github.com/ijaidev/gojent/codjent/internal/app"
 	"github.com/ijaidev/gojent/codjent/internal/mcpcfg"
 	"github.com/ijaidev/gojent/codjent/internal/provider"
+	"github.com/ijaidev/gojent/core/llm"
 	"github.com/ijaidev/gojent/mcp"
 )
 
 func TestMCPStoreCRUDTrustOAuthAndIdempotentMigration(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "codjent.db")
+	now := time.Now().UTC().Truncate(time.Second)
 
+	// Seed a genuinely older pre-MCP SQLite database (no mcp_servers,
+	// mcp_project_trust, or mcp_oauth_tokens tables) with existing thread and
+	// provider rows to verify forward migration + idempotency (S1).
+	rawDB, err := sql.Open("sqlite", dataSourceName(dbPath, false))
+	if err != nil {
+		t.Fatalf("sql.Open legacy db: %v", err)
+	}
+	legacySchema := fmt.Sprintf(`
+CREATE TABLE threads (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    access_mode TEXT NOT NULL DEFAULT 'ask',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE messages (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    format_version INTEGER NOT NULL DEFAULT %d,
+    message TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE providers (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    format TEXT NOT NULL,
+    base_url TEXT NOT NULL DEFAULT '',
+    default_model TEXT NOT NULL DEFAULT '',
+    api_key TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE provider_models (
+    provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    model_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY (provider_id, model_id)
+);
+CREATE TABLE provider_headers (
+    provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    value TEXT NOT NULL,
+    dynamic INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (provider_id, name)
+);
+`, llm.FormatVersion)
+	if _, err := rawDB.ExecContext(ctx, legacySchema); err != nil {
+		t.Fatalf("seed legacy schema: %v", err)
+	}
+	ts := formatTime(now)
+	if _, err := rawDB.ExecContext(ctx,
+		`INSERT INTO threads (id, title, provider, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
+		"th_existing", "Existing thread", "openai", "gpt-4.1", ts, ts,
+	); err != nil {
+		t.Fatalf("seed legacy thread: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx,
+		`INSERT INTO providers (id, name, format, default_model, api_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		"openai", "OpenAI", string(provider.FormatOpenAICompletion), "gpt-4.1", "sk-secret", ts, ts,
+	); err != nil {
+		t.Fatalf("seed legacy provider: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx,
+		`INSERT INTO provider_models (provider_id, position, model_id, name) VALUES (?, 0, ?, ?)`,
+		"openai", "gpt-4.1", "GPT-4.1",
+	); err != nil {
+		t.Fatalf("seed legacy provider model: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close legacy db: %v", err)
+	}
+
+	// Open migrated database (1st open) and verify existing rows survived.
 	store, err := New(ctx, dbPath)
 	if err != nil {
 		t.Fatalf("New (1): %v", err)
 	}
-
-	// Seed existing thread and provider rows to confirm migrations preserve them.
-	now := time.Now().UTC().Truncate(time.Second)
-	if err := store.CreateThread(ctx, &app.Thread{
-		ID:                "th_existing",
-		Title:             "Existing thread",
-		Provider:          "openai",
-		Model:             "gpt-4.1",
-		CollaborationMode: app.CollaborationDefault,
-		CreatedAt:         now,
-		UpdatedAt:         now,
-	}); err != nil {
-		t.Fatalf("CreateThread: %v", err)
+	if th, err := store.GetThread(ctx, "th_existing"); err != nil || th.Title != "Existing thread" {
+		t.Fatalf("legacy thread lost on first open: (%+v, %v)", th, err)
 	}
-	if err := store.CreateProviderConfig(ctx, &provider.Config{
-		ID:           "openai",
-		Name:         "OpenAI",
-		Format:       provider.FormatOpenAICompletion,
-		DefaultModel: "gpt-4.1",
-		APIKey:       "sk-secret",
-		Models:       []provider.ModelInfo{{ID: "gpt-4.1", Name: "GPT-4.1"}},
-		CreatedAt:    now,
-		UpdatedAt:    now,
-	}); err != nil {
-		t.Fatalf("CreateProviderConfig: %v", err)
+	if prov, err := store.GetProviderConfig(ctx, "openai"); err != nil || prov.APIKey != "sk-secret" {
+		t.Fatalf("legacy provider lost on first open: (%+v, %v)", prov, err)
 	}
 
 	// Upsert stdio and http MCP servers.
