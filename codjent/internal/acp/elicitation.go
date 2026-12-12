@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"strings"
 
 	"github.com/ijaidev/gojent/core/tool"
@@ -16,6 +17,7 @@ import (
 // Elicitation request and response actions from ACP v2.
 const (
 	elicitationModeForm = "form"
+	elicitationModeURL  = "url"
 	elicitationAccept   = "accept"
 	elicitationDecline  = "decline"
 	elicitationCancel   = "cancel"
@@ -205,27 +207,50 @@ func questionOptions(index int, options []string) ([]string, error) {
 }
 
 // mcpElicitationHandler bridges a session MCP client's input requests to ACP
-// form elicitation. URL requests and unsupported modes decline without
-// interrupting the turn.
+// form or URL elicitation according to the client's advertised capabilities.
+// Unsupported modes decline without interrupting the turn.
 func (s *Server) mcpElicitationHandler(sessionID string) mcp.ElicitationHandler {
 	return func(ctx context.Context, request mcp.Elicitation) (mcp.ElicitationResponse, error) {
-		if request.Mode != mcp.ElicitationForm || !s.formElicitation.Load() {
-			return mcp.ElicitationResponse{Action: mcp.ElicitationDecline}, nil
-		}
 		message := strings.TrimSpace(request.Message)
 		if message == "" {
 			message = "The MCP server requests input."
 		}
-		schema := request.RequestedSchema
-		if schema == nil {
-			schema = map[string]any{"type": "object", "properties": map[string]any{}}
+
+		var params map[string]any
+		switch request.Mode {
+		case mcp.ElicitationForm:
+			if !s.formElicitation.Load() {
+				return mcp.ElicitationResponse{Action: mcp.ElicitationDecline}, nil
+			}
+			schema := request.RequestedSchema
+			if schema == nil {
+				schema = map[string]any{"type": "object", "properties": map[string]any{}}
+			}
+			params = map[string]any{
+				"sessionId":       sessionID,
+				"mode":            elicitationModeForm,
+				"message":         message,
+				"requestedSchema": schema,
+			}
+		case mcp.ElicitationURL:
+			if !s.urlElicitation.Load() {
+				return mcp.ElicitationResponse{Action: mcp.ElicitationDecline}, nil
+			}
+			targetURL, elicitationID, ok := validURLElicitation(request.URL, request.ElicitationID)
+			if !ok {
+				return mcp.ElicitationResponse{Action: mcp.ElicitationDecline}, nil
+			}
+			params = map[string]any{
+				"sessionId":     sessionID,
+				"mode":          elicitationModeURL,
+				"message":       message,
+				"url":           targetURL,
+				"elicitationId": elicitationID,
+			}
+		default:
+			return mcp.ElicitationResponse{Action: mcp.ElicitationDecline}, nil
 		}
-		params := map[string]any{
-			"sessionId":       sessionID,
-			"mode":            elicitationModeForm,
-			"message":         message,
-			"requestedSchema": schema,
-		}
+
 		if callID := toolCallIDFromContext(ctx); callID != "" {
 			params["toolCallId"] = callID
 		}
@@ -253,16 +278,35 @@ func (s *Server) mcpElicitationHandler(sessionID string) mcp.ElicitationHandler 
 		}
 		switch response.Action {
 		case elicitationAccept:
-			return mcp.ElicitationResponse{
-				Action:  mcp.ElicitationAccept,
-				Content: response.Content,
-			}, nil
+			accepted := mcp.ElicitationResponse{Action: mcp.ElicitationAccept}
+			if request.Mode == mcp.ElicitationForm {
+				accepted.Content = response.Content
+			}
+			return accepted, nil
 		case elicitationDecline:
 			return mcp.ElicitationResponse{Action: mcp.ElicitationDecline}, nil
 		default:
-			// Decline and unknown actions both stop the MCP request cleanly.
+			// Cancel and unknown actions both stop the MCP request cleanly.
 			return mcp.ElicitationResponse{Action: mcp.ElicitationCancel}, nil
 		}
+	}
+}
+
+func validURLElicitation(rawURL, rawID string) (targetURL, elicitationID string, ok bool) {
+	targetURL = strings.TrimSpace(rawURL)
+	elicitationID = strings.TrimSpace(rawID)
+	if targetURL == "" || elicitationID == "" {
+		return "", "", false
+	}
+	parsed, err := url.Parse(targetURL)
+	if err != nil || parsed.Host == "" {
+		return "", "", false
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "http", "https":
+		return targetURL, elicitationID, true
+	default:
+		return "", "", false
 	}
 }
 
@@ -295,17 +339,21 @@ func (s *Server) setClientCapabilities(raw json.RawMessage) {
 	var capabilities struct {
 		Elicitation struct {
 			Form json.RawMessage `json:"form"`
+			URL  json.RawMessage `json:"url"`
 		} `json:"elicitation"`
 	}
 	if len(raw) == 0 || string(raw) == "null" {
 		s.formElicitation.Store(false)
+		s.urlElicitation.Store(false)
 		return
 	}
 	if err := json.Unmarshal(raw, &capabilities); err != nil {
 		s.formElicitation.Store(false)
+		s.urlElicitation.Store(false)
 		return
 	}
 	s.formElicitation.Store(capabilityObjectEnabled(capabilities.Elicitation.Form))
+	s.urlElicitation.Store(capabilityObjectEnabled(capabilities.Elicitation.URL))
 }
 
 // capabilityObjectEnabled accepts only an explicit capability object or true.

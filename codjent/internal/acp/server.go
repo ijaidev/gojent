@@ -50,9 +50,11 @@ type Server struct {
 	nextRequestID int64
 	requests      map[string]chan rpcResponse
 
-	// formElicitation records the client's advertised form elicitation mode
-	// from initialize. It gates ask_user and the MCP elicitation bridge.
+	// formElicitation and urlElicitation record the client's advertised
+	// elicitation modes from initialize. form gates ask_user and MCP form
+	// elicitations; url gates MCP URL elicitations.
 	formElicitation atomic.Bool
+	urlElicitation  atomic.Bool
 }
 
 type session struct {
