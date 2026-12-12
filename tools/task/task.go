@@ -24,6 +24,16 @@ const (
 	StatusCanceled Status = "canceled"
 )
 
+// Valid reports whether s is a recognized task status.
+func (s Status) Valid() bool {
+	switch s {
+	case StatusPending, StatusInProgress, StatusCompleted, StatusCanceled:
+		return true
+	default:
+		return false
+	}
+}
+
 // Task represents an individual task in a plan.
 type Task struct {
 	ID          string `json:"id"`
@@ -45,6 +55,21 @@ func NewTracker() *Tracker {
 	return &Tracker{
 		tasks: make(map[string]*Task),
 	}
+}
+
+// List returns a snapshot of all tracked tasks in creation order.
+func (t *Tracker) List() []Task {
+	if t == nil {
+		return nil
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+
+	tasks := make([]Task, 0, len(t.order))
+	for _, id := range t.order {
+		tasks = append(tasks, *t.tasks[id])
+	}
+	return tasks
 }
 
 // CreateTaskInput defines parameters for creating a new task.
@@ -74,8 +99,9 @@ type UpdateTaskInput struct {
 // NewCreateTaskTool returns a tool for adding a new task to the plan.
 func (t *Tracker) NewCreateTaskTool() (tool.Tool, error) {
 	return tool.New(tool.Config[CreateTaskInput, Task]{
-		ID:          "task_create",
-		Description: "Create a new task in the execution plan.",
+		ID:            "task_create",
+		Description:   "Create a new task in the execution plan.",
+		ExecutionMode: tool.ExecutionSequential,
 		Execute: func(_ context.Context, in CreateTaskInput) (Task, error) {
 			if in.Title == "" {
 				return Task{}, fmt.Errorf("task_create: title cannot be empty")
@@ -105,9 +131,14 @@ func (t *Tracker) NewCreateTaskTool() (tool.Tool, error) {
 // NewListTasksTool returns a tool for listing current tasks.
 func (t *Tracker) NewListTasksTool() (tool.Tool, error) {
 	return tool.New(tool.Config[ListTasksInput, ListTasksOutput]{
-		ID:          "task_list",
-		Description: "List all tasks in the current plan, optionally filtered by status.",
+		ID:            "task_list",
+		Description:   "List all tasks in the current plan, optionally filtered by status.",
+		Annotations:   tool.Annotations{ReadOnly: true},
+		ExecutionMode: tool.ExecutionSequential,
 		Execute: func(_ context.Context, in ListTasksInput) (ListTasksOutput, error) {
+			if in.Status != "" && !in.Status.Valid() {
+				return ListTasksOutput{}, fmt.Errorf("task_list: invalid status %q", in.Status)
+			}
 			t.mu.RLock()
 			defer t.mu.RUnlock()
 
@@ -131,11 +162,15 @@ func (t *Tracker) NewListTasksTool() (tool.Tool, error) {
 // NewUpdateTaskTool returns a tool for modifying a task's status or details.
 func (t *Tracker) NewUpdateTaskTool() (tool.Tool, error) {
 	return tool.New(tool.Config[UpdateTaskInput, Task]{
-		ID:          "task_update",
-		Description: "Update a task's status (pending, in_progress, completed, canceled) or title.",
+		ID:            "task_update",
+		Description:   "Update a task's status (pending, in_progress, completed, canceled) or title.",
+		ExecutionMode: tool.ExecutionSequential,
 		Execute: func(_ context.Context, in UpdateTaskInput) (Task, error) {
 			if in.ID == "" {
 				return Task{}, fmt.Errorf("task_update: task id is required")
+			}
+			if in.Status != "" && !in.Status.Valid() {
+				return Task{}, fmt.Errorf("task_update: invalid status %q", in.Status)
 			}
 
 			t.mu.Lock()
