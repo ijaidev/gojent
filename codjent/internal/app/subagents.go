@@ -242,6 +242,35 @@ func (h *SessionSubagents) ContextWindow(sessionID string) int {
 	return h.contextWindows[sessionID]
 }
 
+// CancelProcess accepts cancellation of one running process started by any
+// child subagent owned by this host.
+func (h *SessionSubagents) CancelProcess(processID string) error {
+	if h == nil {
+		return ErrProcessNotRunning
+	}
+	processID = strings.TrimSpace(processID)
+	if processID == "" {
+		return ErrProcessNotRunning
+	}
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return ErrClosed
+	}
+	sets := slices.Clone(h.execTools)
+	h.mu.Unlock()
+
+	for _, set := range sets {
+		if set == nil {
+			continue
+		}
+		if err := cancelManagedProcess(set.Manager(), processID); err == nil {
+			return nil
+		}
+	}
+	return ErrProcessNotRunning
+}
+
 // Close cancels all active subagents, waits for worker goroutines to exit, and
 // closes all per-child exec managers.
 func (h *SessionSubagents) Close(ctx context.Context) error {

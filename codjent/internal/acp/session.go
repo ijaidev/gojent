@@ -336,6 +336,7 @@ func (s *Server) stopSession(ctx context.Context, sess *session) {
 		s.logger.Printf("session %s: close MCP: %v", sess.id, err)
 	}
 	sess.closeSubagents(ctx, s)
+	s.unregisterSessionTerminals(sess.id)
 
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()

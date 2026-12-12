@@ -30,6 +30,9 @@ var (
 	// ErrCompactionCanceled is returned when explicit context compaction is
 	// interrupted before its replacement history is persisted.
 	ErrCompactionCanceled = errors.New("compaction canceled")
+	// ErrProcessNotRunning is returned when a managed process is unknown or has
+	// already exited.
+	ErrProcessNotRunning = errors.New("process is not running")
 )
 
 const defaultThreadTitle = "New thread"

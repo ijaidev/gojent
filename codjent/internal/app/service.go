@@ -674,6 +674,47 @@ func (s *Service) ReleaseWorkspace(ctx context.Context, workspace string, additi
 	return set.execTools.Close(ctx)
 }
 
+// CancelProcess accepts cancellation of one running managed process for the
+// given workspace root set. It validates that the process is still running and
+// triggers termination asynchronously; callers observe completion through the
+// process observer's exit event.
+func (s *Service) CancelProcess(workspace string, additionalDirs []string, processID string) error {
+	if s.isClosed() {
+		return ErrClosed
+	}
+	processID = strings.TrimSpace(processID)
+	if processID == "" {
+		return ErrProcessNotRunning
+	}
+	key := workspaceKey{
+		cwd:  filepath.Clean(workspace),
+		dirs: strings.Join(additionalDirs, "\x00"),
+	}
+	s.workspaceMu.Lock()
+	set := s.workspaces[key]
+	s.workspaceMu.Unlock()
+	if set == nil || set.execTools == nil {
+		return ErrProcessNotRunning
+	}
+	return cancelManagedProcess(set.execTools.Manager(), processID)
+}
+
+func cancelManagedProcess(manager *exec.Manager, processID string) error {
+	if manager == nil || processID == "" {
+		return ErrProcessNotRunning
+	}
+	snap, err := manager.Status(processID)
+	if err != nil || snap.Status != exec.ProcessRunning {
+		return ErrProcessNotRunning
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, _, _ = manager.Kill(ctx, processID, exec.SignalTerm, 0)
+	}()
+	return nil
+}
+
 // Close cancels active runs, waits for them to stop, and closes the store.
 func (s *Service) Close(ctx context.Context) error {
 	s.closeOnce.Do(func() {

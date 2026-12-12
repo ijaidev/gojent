@@ -103,6 +103,11 @@ type cancelParams struct {
 	SessionID string `json:"sessionId"`
 }
 
+type cancelTerminalParams struct {
+	SessionID  string `json:"sessionId"`
+	TerminalID string `json:"terminalId"`
+}
+
 type listSessionsParams struct {
 	Cwd    string `json:"cwd"`
 	Cursor string `json:"cursor"`

@@ -188,6 +188,7 @@ func emitTerminalEvent(server *Server, sessionID string, live *map[string]*termi
 		}
 		terminal = &terminalStream{id: event.ProcessID, started: true}
 		(*live)[callID] = terminal
+		server.registerLiveTerminal(sessionID, terminal.id)
 		server.notify("session/update", map[string]any{
 			"sessionId": sessionID,
 			"update": map[string]any{
@@ -195,6 +196,9 @@ func emitTerminalEvent(server *Server, sessionID string, live *map[string]*termi
 				"terminalId":    terminal.id,
 				"command":       snapshot.Command,
 				"cwd":           snapshot.WorkingDir,
+				"capabilities": map[string]any{
+					"cancel": map[string]any{},
+				},
 			},
 		})
 		// Link the terminal to its tool call after the initial tool_call_update
@@ -230,6 +234,7 @@ func emitTerminalEvent(server *Server, sessionID string, live *map[string]*termi
 			return
 		}
 		terminal.exited = true
+		server.unregisterLiveTerminal(terminal.id)
 		exitStatus := make(map[string]any)
 		if snapshot := event.Snapshot; snapshot != nil {
 			if snapshot.ExitCode != nil {
@@ -245,6 +250,7 @@ func emitTerminalEvent(server *Server, sessionID string, live *map[string]*termi
 				"sessionUpdate": "terminal_update",
 				"terminalId":    terminal.id,
 				"exitStatus":    exitStatus,
+				"capabilities":  map[string]any{},
 			},
 		})
 	}

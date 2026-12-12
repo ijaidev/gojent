@@ -46,6 +46,9 @@ type Server struct {
 	childMu       sync.Mutex
 	childSessions map[string]*acpSubagent
 
+	termMu        sync.Mutex
+	liveTerminals map[string]string // terminalId -> owning sessionId
+
 	requestMu     sync.Mutex
 	nextRequestID int64
 	requests      map[string]chan rpcResponse
@@ -173,6 +176,7 @@ func New(service *app.Service, in io.Reader, out io.Writer, options ...Option) (
 		maxMessageBytes: defaultMaxMessageBytes,
 		sessions:        make(map[string]*session),
 		childSessions:   make(map[string]*acpSubagent),
+		liveTerminals:   make(map[string]string),
 		requests:        make(map[string]chan rpcResponse),
 	}
 	for _, option := range options {
@@ -273,6 +277,8 @@ func (s *Server) dispatch(ctx context.Context, request rpcRequest) (any, *rpcErr
 		return s.prompt(ctx, request.Params)
 	case "session/cancel":
 		return s.cancelSession(request.Params)
+	case "terminal/cancel":
+		return s.cancelTerminal(request.Params)
 	default:
 		return nil, &rpcError{Code: codeMethodNotFound, Message: fmt.Sprintf("method %q not found", request.Method)}
 	}
@@ -574,6 +580,90 @@ func (s *Server) cancelSession(raw json.RawMessage) (any, *rpcError) {
 	// compaction may be the actual foreground work to cancel.
 	sess.cancelCompaction()
 	return map[string]any{}, nil
+}
+
+func (s *Server) cancelTerminal(raw json.RawMessage) (any, *rpcError) {
+	var params cancelTerminalParams
+	if err := decodeParams(raw, &params); err != nil {
+		return nil, err
+	}
+	sessionID := strings.TrimSpace(params.SessionID)
+	terminalID := strings.TrimSpace(params.TerminalID)
+	if sessionID == "" {
+		return nil, invalidParams("sessionId is required")
+	}
+	if terminalID == "" {
+		return nil, invalidParams("terminalId is required")
+	}
+
+	rootSess := s.lookupSession(sessionID)
+	child := s.lookupChildSession(sessionID)
+	if rootSess == nil && child == nil {
+		return nil, unknownSession(sessionID)
+	}
+	if !s.terminalOwnedBy(sessionID, terminalID) {
+		return nil, invalidParams("terminal %q is not running in session %q", terminalID, sessionID)
+	}
+
+	var err error
+	if rootSess != nil {
+		var dirs []string
+		if len(rootSess.roots) > 1 {
+			dirs = append(dirs, rootSess.roots[1:]...)
+		}
+		err = s.service.CancelProcess(rootSess.cwd, dirs, terminalID)
+	} else if child.bridge != nil && child.bridge.rootSess != nil && child.bridge.rootSess.subagents != nil {
+		err = child.bridge.rootSess.subagents.CancelProcess(terminalID)
+	} else {
+		err = app.ErrProcessNotRunning
+	}
+	if err != nil {
+		if errors.Is(err, app.ErrProcessNotRunning) {
+			return nil, invalidParams("terminal %q is not running in session %q", terminalID, sessionID)
+		}
+		return nil, mapAppError(err, sessionID)
+	}
+	return map[string]any{}, nil
+}
+
+func (s *Server) registerLiveTerminal(sessionID, terminalID string) {
+	if sessionID == "" || terminalID == "" {
+		return
+	}
+	s.termMu.Lock()
+	if s.liveTerminals == nil {
+		s.liveTerminals = make(map[string]string)
+	}
+	s.liveTerminals[terminalID] = sessionID
+	s.termMu.Unlock()
+}
+
+func (s *Server) unregisterLiveTerminal(terminalID string) {
+	if terminalID == "" {
+		return
+	}
+	s.termMu.Lock()
+	delete(s.liveTerminals, terminalID)
+	s.termMu.Unlock()
+}
+
+func (s *Server) unregisterSessionTerminals(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	s.termMu.Lock()
+	for id, owner := range s.liveTerminals {
+		if owner == sessionID {
+			delete(s.liveTerminals, id)
+		}
+	}
+	s.termMu.Unlock()
+}
+
+func (s *Server) terminalOwnedBy(sessionID, terminalID string) bool {
+	s.termMu.Lock()
+	defer s.termMu.Unlock()
+	return s.liveTerminals[terminalID] == sessionID
 }
 
 func (s *Server) session(id string) (*session, *rpcError) {

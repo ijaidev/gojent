@@ -52,11 +52,22 @@ func TestPromptStreamsTerminalLifecycleAndOutput(t *testing.T) {
 				sawStart = true
 				terminalCmd, _ = update["command"].(string)
 				terminalCwd, _ = update["cwd"].(string)
+				caps, ok := update["capabilities"].(map[string]any)
+				if !ok {
+					t.Fatalf("start terminal_update missing capabilities: %v", update)
+				}
+				if _, hasCancel := caps["cancel"].(map[string]any); !hasCancel {
+					t.Fatalf("start terminal_update capabilities = %v, want cancel", caps)
+				}
 			}
 			if exit, ok := update["exitStatus"].(map[string]any); ok {
 				sawExit = true
 				if exit["exitCode"] != float64(7) {
 					t.Fatalf("exitStatus = %v, want exitCode 7", exit)
+				}
+				caps, ok := update["capabilities"].(map[string]any)
+				if !ok || len(caps) != 0 {
+					t.Fatalf("exit terminal_update capabilities = %v, want empty object", update["capabilities"])
 				}
 			}
 		case "terminal_output_chunk":
@@ -243,5 +254,98 @@ func TestPromptBoundsTerminalChunks(t *testing.T) {
 	}
 	if total != 70000 {
 		t.Fatalf("streamed bytes = %d, want 70000", total)
+	}
+}
+
+func TestTerminalCancelStopsBackgroundTerminalAndRejectsInvalidCalls(t *testing.T) {
+	cwd := t.TempDir()
+	h := newHarness(t, scriptedModel(
+		toolCallStep(executeBackgroundCall("call_sleep", "sleep 30")),
+		textStep("started"),
+	))
+	initializeHarness(t, h)
+	sessionID := createSession(t, h, 2, cwd, nil)
+	otherSessionID := createSession(t, h, 3, cwd, nil)
+
+	response, _ := h.call(4, "session/prompt", map[string]any{
+		"sessionId": sessionID,
+		"prompt":    []any{map[string]any{"type": "text", "text": "sleep in background"}},
+	})
+	resultOf(t, response)
+
+	var terminalID string
+	sawIdle := false
+	for !sawIdle || terminalID == "" {
+		msg := h.next()
+		if msg["method"] == "session/request_permission" {
+			h.respondPermission(msg, permissionAllowOnce)
+			continue
+		}
+		params, _ := msg["params"].(map[string]any)
+		update, _ := params["update"].(map[string]any)
+		switch update["sessionUpdate"] {
+		case "terminal_update":
+			if id, _ := update["terminalId"].(string); id != "" && terminalID == "" {
+				terminalID = id
+			}
+		case "state_update":
+			if update["state"] == "idle" {
+				sawIdle = true
+			}
+		}
+	}
+
+	// Another session in the same workspace must not be able to cancel this terminal.
+	wrongOwnerResp, _ := h.call(5, "terminal/cancel", map[string]any{
+		"sessionId":  otherSessionID,
+		"terminalId": terminalID,
+	})
+	if errObj, _ := wrongOwnerResp["error"].(map[string]any); errObj == nil || errObj["code"] != float64(codeInvalidParams) {
+		t.Fatalf("cross-session terminal/cancel = %v, want -32602", wrongOwnerResp)
+	}
+
+	// Unknown session must return -32002.
+	unknownSessResp, _ := h.call(6, "terminal/cancel", map[string]any{
+		"sessionId":  "missing-session",
+		"terminalId": terminalID,
+	})
+	if errObj, _ := unknownSessResp["error"].(map[string]any); errObj == nil || errObj["code"] != float64(codeUnknownSession) {
+		t.Fatalf("unknown session terminal/cancel = %v, want -32002", unknownSessResp)
+	}
+
+	// Valid cancel from owning session succeeds and triggers an exit terminal_update.
+	cancelResp, buffered := h.call(7, "terminal/cancel", map[string]any{
+		"sessionId":  sessionID,
+		"terminalId": terminalID,
+	})
+	resultOf(t, cancelResp)
+
+	sawExit := false
+	checkExit := func(msg map[string]any) {
+		if msg["method"] != "session/update" {
+			return
+		}
+		params, _ := msg["params"].(map[string]any)
+		update, _ := params["update"].(map[string]any)
+		if update["sessionUpdate"] == "terminal_update" && update["terminalId"] == terminalID {
+			if _, ok := update["exitStatus"].(map[string]any); ok {
+				sawExit = true
+			}
+		}
+	}
+	for _, msg := range buffered {
+		checkExit(msg)
+	}
+	for !sawExit {
+		checkExit(h.next())
+	}
+
+	// Cancelling an already-exited terminal must return -32602.
+	afterExitResp, _ := h.call(8, "terminal/cancel", map[string]any{
+		"sessionId":  sessionID,
+		"terminalId": terminalID,
+	})
+	if errObj, _ := afterExitResp["error"].(map[string]any); errObj == nil || errObj["code"] != float64(codeInvalidParams) {
+		t.Fatalf("post-exit terminal/cancel = %v, want -32602", afterExitResp)
 	}
 }
