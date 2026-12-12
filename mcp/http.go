@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -78,10 +79,13 @@ func (e *AuthRequiredError) Unwrap() error { return ErrAuthRequired }
 
 func dialHTTP(ctx context.Context, config ServerConfig, notify notifications) (session, error) {
 	client := newSDKClient(notify)
+	hc, transport := httpClientWithAuth(config)
+	transport.dialing.Store(true)
 	sess, err := client.Connect(ctx, &sdk.StreamableClientTransport{
 		Endpoint:   config.URL,
-		HTTPClient: httpClient(config),
+		HTTPClient: hc,
 	}, nil)
+	transport.dialing.Store(false)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, fmt.Errorf("mcp: connect %q: %w", config.Name, ctxErr)
@@ -198,6 +202,11 @@ func redactURL(raw string) string {
 // cookie jar survive, then wraps only the transport. A nil transport uses the
 // default. The app remains responsible for any custom transport's policy.
 func httpClient(config ServerConfig) *http.Client {
+	client, _ := httpClientWithAuth(config)
+	return client
+}
+
+func httpClientWithAuth(config ServerConfig) (*http.Client, *authTransport) {
 	base := http.DefaultClient
 	if config.HTTPClient != nil {
 		base = config.HTTPClient
@@ -208,7 +217,7 @@ func httpClient(config ServerConfig) *http.Client {
 		transport = http.DefaultTransport
 	}
 	originScheme, originHost := endpointOrigin(config.URL)
-	client.Transport = &authTransport{
+	authRT := &authTransport{
 		server:       config.Name,
 		next:         transport,
 		headers:      cloneHeaders(config.Headers),
@@ -216,7 +225,8 @@ func httpClient(config ServerConfig) *http.Client {
 		originScheme: originScheme,
 		originHost:   originHost,
 	}
-	return &client
+	client.Transport = authRT
+	return &client, authRT
 }
 
 func cloneHeaders(headers map[string]string) map[string]string {
@@ -241,12 +251,14 @@ func endpointOrigin(raw string) (scheme, host string) {
 // authTransport applies static headers and a hook to every request to the
 // configured endpoint, and retries a 401 or 403 challenge at most once.
 type authTransport struct {
-	server       string
-	next         http.RoundTripper
-	headers      map[string]string
-	hook         AuthHook
-	originScheme string
-	originHost   string
+	server              string
+	next                http.RoundTripper
+	headers             map[string]string
+	hook                AuthHook
+	originScheme        string
+	originHost          string
+	dialing             atomic.Bool
+	dialChallengeFailed atomic.Bool
 }
 
 // RoundTrip implements http.RoundTripper.
@@ -300,12 +312,19 @@ func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	drainAndClose(resp.Body)
+	resp.Body = http.NoBody
 	if t.hook == nil {
 		return nil, t.authRequired(req.Context(), resp.StatusCode)
 	}
+	if t.dialing.Load() && t.dialChallengeFailed.Load() {
+		return nil, t.authRequired(req.Context(), resp.StatusCode)
+	}
 	// The hook sees the request headers but a consumed body, and a response
-	// with a closed body; it must not re-read either.
+	// with a drained empty body; it must not re-read either.
 	if err := t.hook.Challenge(req.Context(), outgoing, resp); err != nil {
+		if t.dialing.Load() {
+			t.dialChallengeFailed.Store(true)
+		}
 		if ctxErr := req.Context().Err(); ctxErr != nil {
 			return nil, ctxErr
 		}

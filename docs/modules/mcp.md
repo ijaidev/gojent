@@ -145,6 +145,58 @@ Security and transport guarantees on HTTP servers:
 - **HTTPS and redirect rules:** Plain `http://` is accepted only for loopback hosts. Scheme changes and non-loopback cross-origin redirects are refused before forwarding headers or bodies; loopback-to-loopback redirects remain allowed with credential headers stripped. A custom `HTTPClient` owns its own redirect and SSRF policy.
 - **`AuthHook` and credential redaction:** `AuthHook.Apply` runs on every request and `AuthHook.Challenge` handles HTTP `401`/`403` to refresh and retry once; unobtainable credentials report `mcp.StatusAuthRequired`. The adapter never logs or returns header values, and HTTP errors (including `*url.Error`) redact userinfo, query parameters, and fragments while preserving `errors.Is`/`errors.As` inspection.
 
+### OAuth 2.1 (`NewOAuthHook`)
+
+For OAuth 2.1-protected Streamable HTTP servers, `mcp.NewOAuthHook` provides an SDK-free `AuthHook` supporting RFC 9728 Protected Resource Metadata, RFC 8414 Authorization Server Metadata, mandatory PKCE (`S256`), RFC 8707 resource binding, Client ID Metadata Documents (CIMD), pre-registered clients, Dynamic Client Registration (RFC 7591), `ScopeFilter`, `RequestRefreshToken`, RFC 9207 `iss` validation, and optional `OAuthStateStore` persistence:
+
+```go
+package main
+
+import (
+	"context"
+	"errors"
+	"log"
+
+	"github.com/ijaidev/gojent/mcp"
+)
+
+func connectOAuthMCP(ctx context.Context) error {
+	hook, err := mcp.NewOAuthHook(mcp.OAuthConfig{
+		DynamicRegistration: &mcp.OAuthDynamicRegistration{
+			ClientName:   "my-agent",
+			RedirectURIs: []string{"http://127.0.0.1:8765/callback"},
+		},
+		RequestRefreshToken: true,
+		Authorize: func(_ context.Context, req mcp.OAuthAuthorizationRequest) (mcp.OAuthAuthorizationResponse, error) {
+			// Direct the user to req.URL and capture the code/state/iss callback.
+			_ = req.URL
+			return mcp.OAuthAuthorizationResponse{}, errors.New("interactive callback not wired")
+		},
+	})
+	if err != nil {
+		return err
+	}
+
+	client := mcp.New()
+	defer func() { _ = client.Close() }()
+
+	_, err = client.Connect(ctx, []mcp.ServerConfig{{
+		Name: "remote-oauth",
+		URL:  "https://mcp.example.com/mcp",
+		Auth: hook,
+	}})
+	return err
+}
+
+func main() {
+	if err := connectOAuthMCP(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+OAuth metadata discovery, registration, token exchange, and refresh requests enforce HTTPS on non-loopback hosts, refuse HTTPS-to-HTTP downgrades and cross-origin `POST` redirects, strip credentials on cross-origin `GET` redirects, apply bounded timeouts and a 1 MiB response-size cap, and never expose tokens, client secrets, authorization codes, or headers in errors.
+
 ## Timeouts, result caps, elicitation, and live refresh
 
 - **`Timeouts` and `MaxResultBytes`:** `ServerConfig.Timeouts` bounds `Connect` (default `30s`), `Catalog` (`30s`), and `Call` (`2m`); negative values disable individual deadlines, while the caller's `ctx` remains an upper bound. `MaxResultBytes` (default `mcp.DefaultMaxResultBytes`, 4 MiB) caps combined text, file data, file metadata, and structured payloads delivered to the model, truncating at UTF-8 boundaries and appending `mcp.TruncationMarker`. `isError` responses surface as tool errors.
