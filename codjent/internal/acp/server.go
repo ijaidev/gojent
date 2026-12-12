@@ -53,9 +53,6 @@ type Server struct {
 	// formElicitation records the client's advertised form elicitation mode
 	// from initialize. It gates ask_user and the MCP elicitation bridge.
 	formElicitation atomic.Bool
-	// sessionNotices records whether the client advertised session notices.
-	// Notices stay omitted for clients that do not advertise them.
-	sessionNotices atomic.Bool
 }
 
 type session struct {
@@ -403,13 +400,10 @@ func (s *Server) discardNewSession(ctx context.Context, threadID string) {
 	}
 }
 
-// emitMCPNotices reports failed optional MCP servers to clients that
-// advertised session notices. Notice text names the server and never includes
-// endpoints, environment values, or headers.
+// emitMCPNotices reports failed optional MCP servers as ACP session notices.
+// Notice text names the server and never includes endpoints, environment
+// values, or headers. ACP v2 notices require no client capability.
 func (s *Server) emitMCPNotices(sessionID string, statuses []mcp.ServerStatus) {
-	if !s.sessionNotices.Load() {
-		return
-	}
 	for _, status := range statuses {
 		if status.Status == mcp.StatusConnected {
 			continue
@@ -761,7 +755,7 @@ func mapAppError(err error, sessionID string) *rpcError {
 		errors.Is(err, provider.ErrUnknownModel):
 		return invalidParams("%v", err)
 	case errors.Is(err, app.ErrClosed):
-		return &rpcError{Code: codeAuthentication, Message: "codjent is shutting down"}
+		return &rpcError{Code: codeRequestCancelled, Message: "codjent is shutting down"}
 	default:
 		return internalError(err)
 	}

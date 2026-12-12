@@ -3,7 +3,7 @@ package app
 import "context"
 
 // Store is the transcript persistence seam. Implementations must be safe for
-// concurrent use by multiple runs and HTTP handlers.
+// concurrent use by multiple runs and ACP sessions.
 type Store interface {
 	CreateThread(ctx context.Context, thread *Thread) error
 	GetThread(ctx context.Context, id string) (*Thread, error)
@@ -14,9 +14,6 @@ type Store interface {
 	DeleteThread(ctx context.Context, id string) error
 
 	AppendMessages(ctx context.Context, messages ...*Message) error
-	// ReplaceMessages atomically replaces every message in a thread. On any
-	// error the prior transcript is left untouched.
-	ReplaceMessages(ctx context.Context, threadID string, messages ...*Message) error
 	ListMessages(ctx context.Context, threadID string) ([]*Message, error)
 
 	Close() error

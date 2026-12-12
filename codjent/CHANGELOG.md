@@ -9,6 +9,19 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 ## [Unreleased]
 
+### Changed
+
+- Align `codjent acp` with ACP v2 (`schema/v2`, `2.0.0-beta.7`):
+  - Emit `tool_call_update` exclusively (removing legacy v1 `tool_call` session updates across live runs, subagents, and replay).
+  - Send ACP v2 `session/request_permission` requests with top-level `title` and `subject: {type: "tool_call", toolCall: ...}` instead of legacy top-level `toolCall`.
+  - Emit ACP v2 `diff` tool call content blocks using structured `changes` (`operation`, `path`, `fileType`) and `patch` (`format: "git_patch"` with native absolute paths and no `a/`/`b/` prefixes) instead of legacy `path`/`oldText`/`newText`.
+  - Emit MCP `notice` session updates unconditionally without gating on removed `capabilities.session.notices`.
+  - Include `SessionNotFoundErrorData` (`{"sessionId": ...}`) on `-32002` unknown-session errors and map service shutdown (`app.ErrClosed`) to `-32800` instead of `-32000`.
+
+### Removed
+
+- **Breaking:** Removed non-ACP runtime leftovers: `--access-mode` / `CODJENT_ACCESS_MODE` (`app.AccessMode`), the legacy in-process approval channel (`PendingApproval`, `RunWaitingApproval`, `EventApprovalRequired`/`EventApprovalResolved`, `ResolveApproval`), unused web frontend JSON projections (`MessageView`, `PartView`, `ToolCallView`, `Message.MarshalJSON`, `ThreadDetail.MarshalJSON`), and unused `Store.ReplaceMessages`. Mutating tool calls now always fail closed when no transport approval hook is installed.
+
 ## [0.6.0] - 2026-12-11
 
 ### Added

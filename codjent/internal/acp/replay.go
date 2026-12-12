@@ -229,7 +229,7 @@ func (s *Server) replayToolCall(sess *session, call *llm.ToolCallPart, result ll
 	}
 
 	update := sess.toolCallFields(call.CallID, call.Name, string(call.Input), status, nil)
-	update["sessionUpdate"] = "tool_call"
+	update["sessionUpdate"] = "tool_call_update"
 
 	var content []map[string]any
 	if isSubagentSessionRefTool(call.Name) && len(announced) > 0 {

@@ -270,13 +270,12 @@ func runParentAndChildTurn(t *testing.T, providerID, modelID string, model llm.M
 	t.Helper()
 	store := newFakeStore()
 	svc, err := New(Config{
-		Store:             store,
-		Models:            &singleModelSource{providerID: providerID, modelID: modelID, model: model},
-		Workspace:         t.TempDir(),
-		DefaultProvider:   providerID,
-		DefaultModel:      modelID,
-		DefaultAccessMode: AccessFull,
-		MaxSteps:          8,
+		Store:           store,
+		Models:          &singleModelSource{providerID: providerID, modelID: modelID, model: model},
+		Workspace:       t.TempDir(),
+		DefaultProvider: providerID,
+		DefaultModel:    modelID,
+		MaxSteps:        8,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)

@@ -452,7 +452,7 @@ func (b *subagentBridge) handleAgentEvent(ev subagent.Event) {
 		child.permissions.record(typed.Call.ID, record)
 
 		pendingFields := child.acpSess.toolCallFields(typed.Call.ID, typed.Call.Name, args, "pending", snapshot)
-		pendingFields["sessionUpdate"] = "tool_call"
+		pendingFields["sessionUpdate"] = "tool_call_update"
 		inProgressFields := child.acpSess.toolCallFields(typed.Call.ID, typed.Call.Name, args, "in_progress", snapshot)
 		inProgressFields["sessionUpdate"] = "tool_call_update"
 		child.mu.Unlock()
@@ -871,11 +871,9 @@ func (s *Server) approveChildTool(ctx context.Context, rootSess *session, req ap
 		return app.ToolApprovalDecision{Allow: false, Note: "rejected for this session"}, nil
 	}
 
-	result, rpcErr := s.request(ctx, "session/request_permission", map[string]any{
-		"sessionId": childSess.id,
-		"toolCall":  childSess.toolCallFields(req.ToolCallID, req.Name, req.Arguments, "pending", snapshot),
-		"options":   permissionOptions(),
-	})
+	toolCall := childSess.toolCallFields(req.ToolCallID, req.Name, req.Arguments, "pending", snapshot)
+	result, rpcErr := s.request(ctx, "session/request_permission",
+		requestPermissionParams(childSess.id, toolCall, record.title))
 	if rpcErr != nil {
 		return app.ToolApprovalDecision{Allow: false, Note: "permission request did not complete"}, nil //nolint:nilerr // an unanswered request fails closed
 	}

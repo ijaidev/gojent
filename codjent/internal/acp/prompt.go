@@ -650,17 +650,6 @@ func (s *runStreamState) handle(event app.Event) bool {
 			return false
 		}
 		s.server.notifyCompaction(s.sessionID, comp.ID, comp.Status, comp.Summary, comp.Error)
-	case app.EventApprovalRequired:
-		approval, ok := event.Data.(app.ApprovalRequiredEvent)
-		if !ok {
-			return false
-		}
-		// ACP runs install an approval hook, so this is only reachable if that
-		// hook is missing. Deny rather than leave the run waiting forever.
-		_ = s.server.service.ResolveApproval(s.runID, approval.Approval.ID, app.ApprovalDecision{
-			Allow: false,
-			Note:  "ACP run has no permission handler",
-		})
 	case app.EventUsage:
 		usage, ok := event.Data.(app.UsageEvent)
 		if !ok {
@@ -719,11 +708,7 @@ func (s *runStreamState) toolCall(call app.ToolCallEvent, status string) {
 		return
 	}
 	update := s.sess.toolCallFields(call.ID, call.Name, call.Arguments, status, nil)
-	sessionUpdate := "tool_call_update"
-	if status == "pending" {
-		sessionUpdate = "tool_call"
-	}
-	update["sessionUpdate"] = sessionUpdate
+	update["sessionUpdate"] = "tool_call_update"
 	s.server.notify("session/update", map[string]any{
 		"sessionId": s.sessionID,
 		"update":    update,

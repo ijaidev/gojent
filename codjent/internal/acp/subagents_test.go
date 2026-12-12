@@ -329,8 +329,10 @@ func TestSubagentsACPStreamingLinksCancelRestrictedMethodsAndReplay(t *testing.T
 				sawThoughtChunk = true
 			case "agent_message_chunk":
 				sawTextChunk = true
-			case "tool_call":
-				sawChildToolCall = true
+			case "tool_call_update":
+				if f.update["status"] == "pending" {
+					sawChildToolCall = true
+				}
 			case "usage_update":
 				sawChildUsage = true
 			}
@@ -527,7 +529,7 @@ func TestSubagentsACPStreamingLinksCancelRestrictedMethodsAndReplay(t *testing.T
 					t.Fatalf("replayed subagent_update must omit live state: %v", upd)
 				}
 			}
-			if upd["sessionUpdate"] == "tool_call" && upd["toolCallId"] == "p_spawn" {
+			if upd["sessionUpdate"] == "tool_call_update" && upd["toolCallId"] == "p_spawn" {
 				if hasSessionContentItem(upd, childID) {
 					replayedSpawnLink = true
 				}

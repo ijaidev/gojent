@@ -874,13 +874,12 @@ func TestPromptDetectsEvictedEventGapOnSlowSubscriber(t *testing.T) {
 		t.Fatalf("provider.NewRegistry: %v", err)
 	}
 	service, err := app.New(app.Config{
-		Store:             store,
-		Models:            registry,
-		Workspace:         t.TempDir(),
-		DefaultProvider:   "mock",
-		DefaultModel:      "mock-1",
-		DefaultAccessMode: app.AccessFull,
-		MaxSteps:          10,
+		Store:           store,
+		Models:          registry,
+		Workspace:       t.TempDir(),
+		DefaultProvider: "mock",
+		DefaultModel:    "mock-1",
+		MaxSteps:        10,
 	})
 	if err != nil {
 		t.Fatalf("app.New: %v", err)

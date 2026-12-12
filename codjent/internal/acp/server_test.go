@@ -96,13 +96,12 @@ func newHarness(t *testing.T, newModel func() llm.Model) *harness {
 		t.Fatalf("provider.NewRegistry: %v", err)
 	}
 	service, err := app.New(app.Config{
-		Store:             store,
-		Models:            registry,
-		Workspace:         t.TempDir(),
-		DefaultProvider:   "mock",
-		DefaultModel:      "mock-1",
-		DefaultAccessMode: app.AccessFull,
-		MaxSteps:          10,
+		Store:           store,
+		Models:          registry,
+		Workspace:       t.TempDir(),
+		DefaultProvider: "mock",
+		DefaultModel:    "mock-1",
+		MaxSteps:        10,
 	})
 	if err != nil {
 		t.Fatalf("app.New: %v", err)
@@ -129,11 +128,10 @@ func newCatalogHarness(t *testing.T) (*harness, *catalog.Catalog, *sqlite.Store)
 		t.Fatalf("catalog.New: %v", err)
 	}
 	service, err := app.New(app.Config{
-		Store:             store,
-		Models:            cat,
-		Workspace:         t.TempDir(),
-		DefaultAccessMode: app.AccessFull,
-		MaxSteps:          10,
+		Store:     store,
+		Models:    cat,
+		Workspace: t.TempDir(),
+		MaxSteps:  10,
 	})
 	if err != nil {
 		t.Fatalf("app.New: %v", err)
@@ -698,19 +696,15 @@ func TestSessionRootsContainACPControlledTools(t *testing.T) {
 
 	toolStatus := make(map[string]string)
 	toolText := make(map[string]string)
-	sawToolCall := false
+	sawPendingToolCall := false
 	for {
 		update := h.nextUpdate("")
-		switch update["sessionUpdate"] {
-		case "tool_call":
-			sawToolCall = true
-			if update["status"] != "pending" {
-				t.Fatalf("initial tool_call status = %v, want pending", update["status"])
-			}
-			continue
-		case "tool_call_update":
+		if update["sessionUpdate"] == "tool_call_update" {
 			id, _ := update["toolCallId"].(string)
 			if status, ok := update["status"].(string); ok {
+				if status == "pending" {
+					sawPendingToolCall = true
+				}
 				toolStatus[id] = status
 			}
 			if content, ok := update["content"].([]any); ok && len(content) > 0 {
@@ -728,8 +722,8 @@ func TestSessionRootsContainACPControlledTools(t *testing.T) {
 		}
 		break
 	}
-	if !sawToolCall {
-		t.Fatal("no initial tool_call session update")
+	if !sawPendingToolCall {
+		t.Fatal("no initial pending tool_call_update session update")
 	}
 
 	if toolStatus["call_glob"] != "completed" {
@@ -914,11 +908,10 @@ func TestCrossProcessCatalogReloadObservedByACP(t *testing.T) {
 		t.Fatalf("catalog.New (acp): %v", err)
 	}
 	service, err := app.New(app.Config{
-		Store:             acpStore,
-		Models:            acpCatalog,
-		Workspace:         t.TempDir(),
-		DefaultAccessMode: app.AccessFull,
-		MaxSteps:          10,
+		Store:     acpStore,
+		Models:    acpCatalog,
+		Workspace: t.TempDir(),
+		MaxSteps:  10,
 	})
 	if err != nil {
 		t.Fatalf("app.New: %v", err)
@@ -1236,13 +1229,12 @@ func TestPromptSlowSubscriberReconnectsWithoutLoss(t *testing.T) {
 		t.Fatalf("provider.NewRegistry: %v", err)
 	}
 	service, err := app.New(app.Config{
-		Store:             store,
-		Models:            registry,
-		Workspace:         t.TempDir(),
-		DefaultProvider:   "mock",
-		DefaultModel:      "mock-1",
-		DefaultAccessMode: app.AccessFull,
-		MaxSteps:          10,
+		Store:           store,
+		Models:          registry,
+		Workspace:       t.TempDir(),
+		DefaultProvider: "mock",
+		DefaultModel:    "mock-1",
+		MaxSteps:        10,
 	})
 	if err != nil {
 		t.Fatalf("app.New: %v", err)

@@ -7,8 +7,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
-
-	"github.com/ijaidev/gojent/codjent/internal/app"
 )
 
 func clearConfigEnv(t *testing.T) {
@@ -20,7 +18,6 @@ func clearConfigEnv(t *testing.T) {
 		"CODJENT_MODEL",
 		"CODJENT_GOOGLE_MODELS",
 		"CODJENT_MAX_STEPS",
-		"CODJENT_ACCESS_MODE",
 		"CODJENT_AUTO_COMPACT",
 		"XDG_DATA_HOME",
 	} {
@@ -43,8 +40,8 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Provider != "" || cfg.Model != "" {
 		t.Fatalf("provider/model = %q/%q", cfg.Provider, cfg.Model)
 	}
-	if cfg.MaxSteps != DefaultMaxSteps || cfg.AccessMode != app.AccessAsk || !cfg.AutoCompact {
-		t.Fatalf("steps/access/autoCompact = %d/%q/%v", cfg.MaxSteps, cfg.AccessMode, cfg.AutoCompact)
+	if cfg.MaxSteps != DefaultMaxSteps || !cfg.AutoCompact {
+		t.Fatalf("steps/autoCompact = %d/%v", cfg.MaxSteps, cfg.AutoCompact)
 	}
 	if cfg.DatabasePath() != filepath.Join(dir, "codjent.db") {
 		t.Fatalf("database path = %q", cfg.DatabasePath())
@@ -62,7 +59,6 @@ func TestLoadEnvironment(t *testing.T) {
 	t.Setenv("CODJENT_MODEL", "gemini-test")
 	t.Setenv("CODJENT_GOOGLE_MODELS", "gemini-a, gemini-b, gemini-a")
 	t.Setenv("CODJENT_MAX_STEPS", "7")
-	t.Setenv("CODJENT_ACCESS_MODE", "full")
 	t.Setenv("CODJENT_AUTO_COMPACT", "false")
 
 	cfg, err := Load()
@@ -72,8 +68,8 @@ func TestLoadEnvironment(t *testing.T) {
 	if cfg.Workspace != "/tmp/workspace" || cfg.Model != "gemini-test" {
 		t.Fatalf("config = %+v", cfg)
 	}
-	if cfg.MaxSteps != 7 || cfg.AccessMode != app.AccessFull || cfg.AutoCompact {
-		t.Fatalf("steps/access/autoCompact = %d/%q/%v", cfg.MaxSteps, cfg.AccessMode, cfg.AutoCompact)
+	if cfg.MaxSteps != 7 || cfg.AutoCompact {
+		t.Fatalf("steps/autoCompact = %d/%v", cfg.MaxSteps, cfg.AutoCompact)
 	}
 	if len(cfg.GoogleModels) != 2 || cfg.GoogleModels[0] != "gemini-a" || cfg.GoogleModels[1] != "gemini-b" {
 		t.Fatalf("google models = %v", cfg.GoogleModels)
@@ -87,13 +83,11 @@ func TestParseFlagsOverrideEnvironment(t *testing.T) {
 	clearConfigEnv(t)
 	t.Setenv("CODJENT_DATA_DIR", t.TempDir())
 	t.Setenv("CODJENT_MAX_STEPS", "4")
-	t.Setenv("CODJENT_ACCESS_MODE", "ask")
 	t.Setenv("CODJENT_AUTO_COMPACT", "false")
 
 	cfg, err := Parse([]string{
 		"--data-dir", "/tmp/codjent-flags",
 		"--max-steps", "9",
-		"--access-mode", "full",
 		"--auto-compact=true",
 		"--google-models", "a,b",
 	}, io.Discard)
@@ -103,8 +97,8 @@ func TestParseFlagsOverrideEnvironment(t *testing.T) {
 	if cfg.DataDir != "/tmp/codjent-flags" {
 		t.Fatalf("config = %+v", cfg)
 	}
-	if cfg.MaxSteps != 9 || cfg.AccessMode != app.AccessFull || !cfg.AutoCompact {
-		t.Fatalf("steps/access/autoCompact = %d/%q/%v", cfg.MaxSteps, cfg.AccessMode, cfg.AutoCompact)
+	if cfg.MaxSteps != 9 || !cfg.AutoCompact {
+		t.Fatalf("steps/autoCompact = %d/%v", cfg.MaxSteps, cfg.AutoCompact)
 	}
 	if len(cfg.GoogleModels) != 2 {
 		t.Fatalf("google models = %v", cfg.GoogleModels)
@@ -145,6 +139,7 @@ func TestLegacyHTTPAndFrontendFlagsRejected(t *testing.T) {
 		{"--allowed-origins", "http://localhost:3000"},
 		{"--frontend-dir", "/tmp/frontend"},
 		{"--no-frontend"},
+		{"--access-mode", "full"},
 	} {
 		if _, err := Parse(args, io.Discard); err == nil {
 			t.Fatalf("Parse(%v) succeeded, want unknown flag error", args)
@@ -165,9 +160,6 @@ func TestValidation(t *testing.T) {
 	}
 	if _, err := Parse([]string{"--max-steps", "-1"}, io.Discard); err == nil {
 		t.Fatal("expected negative max steps error")
-	}
-	if _, err := Parse([]string{"--access-mode", "root"}, io.Discard); err == nil {
-		t.Fatal("expected invalid access mode error")
 	}
 }
 

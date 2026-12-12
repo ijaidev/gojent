@@ -53,13 +53,12 @@ func TestSeedGoogleProvider(t *testing.T) {
 
 		now := time.Now().UTC()
 		thread := &app.Thread{
-			ID:         "th_legacy",
-			Title:      "Legacy",
-			Provider:   googleprovider.ID,
-			Model:      googleprovider.DefaultModel,
-			AccessMode: app.AccessAsk,
-			CreatedAt:  now,
-			UpdatedAt:  now,
+			ID:        "th_legacy",
+			Title:     "Legacy",
+			Provider:  googleprovider.ID,
+			Model:     googleprovider.DefaultModel,
+			CreatedAt: now,
+			UpdatedAt: now,
 		}
 		if err := store.CreateThread(context.Background(), thread); err != nil {
 			t.Fatalf("CreateThread: %v", err)

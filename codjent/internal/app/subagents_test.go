@@ -104,7 +104,7 @@ func (f *callbackModelSource) NewModel(_ context.Context, providerID, modelID st
 	return f.model, nil
 }
 
-func newCallbackService(t *testing.T, mode AccessMode, workspace string, handle func(context.Context, *llm.Request, int) (llm.Message, llm.FinishReason, error)) (*Service, *fakeStore, *callbackModel) {
+func newCallbackService(t *testing.T, workspace string, handle func(context.Context, *llm.Request, int) (llm.Message, llm.FinishReason, error)) (*Service, *fakeStore, *callbackModel) {
 	t.Helper()
 	store := newFakeStore()
 	model := &callbackModel{handle: handle}
@@ -118,13 +118,12 @@ func newCallbackService(t *testing.T, mode AccessMode, workspace string, handle 
 		model: model,
 	}
 	svc, err := New(Config{
-		Store:             store,
-		Models:            models,
-		Workspace:         workspace,
-		DefaultProvider:   "google",
-		DefaultModel:      "test-model",
-		DefaultAccessMode: mode,
-		MaxSteps:          10,
+		Store:           store,
+		Models:          models,
+		Workspace:       workspace,
+		DefaultProvider: "google",
+		DefaultModel:    "test-model",
+		MaxSteps:        10,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -185,7 +184,7 @@ func TestSubagentsIgnoresUntrustedWorkspaceFilesAndEnforcesDynamicAllowlist(t *t
 	var explorerTools []string
 	var customTools []string
 
-	svc, _, _ := newCallbackService(t, AccessFull, workspace, func(_ context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
+	svc, _, _ := newCallbackService(t, workspace, func(_ context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
 		sys := ""
 		if len(req.Messages) > 0 && req.Messages[0].Role == llm.RoleSystem {
 			sys = req.Messages[0].Text()
@@ -251,13 +250,16 @@ func TestSubagentsIgnoresUntrustedWorkspaceFilesAndEnforcesDynamicAllowlist(t *t
 	})
 
 	ctx := context.Background()
-	thread, err := svc.CreateThread(ctx, CreateThreadInput{AccessMode: AccessFull})
+	thread, err := svc.CreateThread(ctx, CreateThreadInput{})
 	if err != nil {
 		t.Fatalf("CreateThread: %v", err)
 	}
-	run, err := svc.StartMessage(ctx, thread.ID, "go")
+	run, err := svc.StartMessageWith(ctx, thread.ID, StartMessageInput{
+		Content:  "go",
+		Approval: allowAllTools,
+	})
 	if err != nil {
-		t.Fatalf("StartMessage: %v", err)
+		t.Fatalf("StartMessageWith: %v", err)
 	}
 	reader := subscribe(t, svc, run.ID)
 	defer reader.cancel()
@@ -306,7 +308,7 @@ func TestSubagentsPersistChildLineageMultiTurnSendAndFork(t *testing.T) {
 	workspace := t.TempDir()
 	var childSeenHistory []string
 
-	svc, store, _ := newCallbackService(t, AccessFull, workspace, func(_ context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
+	svc, store, _ := newCallbackService(t, workspace, func(_ context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
 		lastUser := ""
 		for i := len(req.Messages) - 1; i >= 0; i-- {
 			if req.Messages[i].Role == llm.RoleUser {
@@ -365,7 +367,6 @@ func TestSubagentsPersistChildLineageMultiTurnSendAndFork(t *testing.T) {
 	ctx := context.Background()
 	parent, err := svc.CreateThread(ctx, CreateThreadInput{
 		Title:          "Parent",
-		AccessMode:     AccessFull,
 		ReasoningLevel: llm.ReasoningLevelMedium,
 	})
 	if err != nil {
@@ -448,7 +449,7 @@ func TestSubagentsWorktreeIsolationAndSymlinkContainment(t *testing.T) {
 	var childWorktreePath string
 	var escapeErr string
 
-	svc, _, _ := newCallbackService(t, AccessFull, repoDir, func(_ context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
+	svc, _, _ := newCallbackService(t, repoDir, func(_ context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
 		lastUser := ""
 		for i := len(req.Messages) - 1; i >= 0; i-- {
 			if req.Messages[i].Role == llm.RoleUser {
@@ -498,12 +499,25 @@ func TestSubagentsWorktreeIsolationAndSymlinkContainment(t *testing.T) {
 	parent, err := svc.CreateThread(ctx, CreateThreadInput{
 		Cwd:            repoDir,
 		AdditionalDirs: []string{t.TempDir()},
-		AccessMode:     AccessFull,
 	})
 	if err != nil {
 		t.Fatalf("CreateThread: %v", err)
 	}
-	run, err := svc.StartMessage(ctx, parent.ID, "work in worktree")
+	subs, err := svc.NewSessionSubagents(SessionSubagentConfig{
+		ParentThreadID: parent.ID,
+		Cwd:            parent.Cwd,
+		AdditionalDirs: parent.AdditionalDirs,
+		Approval:       allowAllChildTools,
+	})
+	if err != nil {
+		t.Fatalf("NewSessionSubagents: %v", err)
+	}
+	t.Cleanup(func() { _ = subs.Close(context.Background()) })
+	run, err := svc.StartMessageWith(ctx, parent.ID, StartMessageInput{
+		Content:   "work in worktree",
+		Approval:  allowAllTools,
+		Subagents: subs,
+	})
 	if err != nil {
 		t.Fatalf("StartMessage: %v", err)
 	}
@@ -545,7 +559,7 @@ func TestSubagentsAskModeFailsClosedWithoutApprover(t *testing.T) {
 	var writeDenied bool
 	var readSucceeded bool
 
-	svc, _, _ := newCallbackService(t, AccessAsk, workspace, func(_ context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
+	svc, _, _ := newCallbackService(t, workspace, func(_ context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
 		lastUser := ""
 		for i := len(req.Messages) - 1; i >= 0; i-- {
 			if req.Messages[i].Role == llm.RoleUser {
@@ -589,7 +603,7 @@ func TestSubagentsAskModeFailsClosedWithoutApprover(t *testing.T) {
 	})
 
 	ctx := context.Background()
-	parent, err := svc.CreateThread(ctx, CreateThreadInput{AccessMode: AccessAsk})
+	parent, err := svc.CreateThread(ctx, CreateThreadInput{})
 	if err != nil {
 		t.Fatalf("CreateThread: %v", err)
 	}
@@ -645,7 +659,7 @@ func TestSubagentsWorktreeGrandchildDoesNotRegainRootAdditionalDirs(t *testing.T
 	var grandchildReadErr string
 	readCallJSON, _ := json.Marshal(map[string]string{"path": extraSecret})
 
-	svc, _, _ := newCallbackService(t, AccessFull, repoDir, func(_ context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
+	svc, _, _ := newCallbackService(t, repoDir, func(_ context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
 		lastUser := ""
 		for i := len(req.Messages) - 1; i >= 0; i-- {
 			if req.Messages[i].Role == llm.RoleUser {
@@ -688,12 +702,25 @@ func TestSubagentsWorktreeGrandchildDoesNotRegainRootAdditionalDirs(t *testing.T
 	parent, err := svc.CreateThread(ctx, CreateThreadInput{
 		Cwd:            repoDir,
 		AdditionalDirs: []string{extraDir},
-		AccessMode:     AccessFull,
 	})
 	if err != nil {
 		t.Fatalf("CreateThread: %v", err)
 	}
-	run, err := svc.StartMessage(ctx, parent.ID, "start worktree")
+	subs, err := svc.NewSessionSubagents(SessionSubagentConfig{
+		ParentThreadID: parent.ID,
+		Cwd:            parent.Cwd,
+		AdditionalDirs: parent.AdditionalDirs,
+		Approval:       allowAllChildTools,
+	})
+	if err != nil {
+		t.Fatalf("NewSessionSubagents: %v", err)
+	}
+	t.Cleanup(func() { _ = subs.Close(context.Background()) })
+	run, err := svc.StartMessageWith(ctx, parent.ID, StartMessageInput{
+		Content:   "start worktree",
+		Approval:  allowAllTools,
+		Subagents: subs,
+	})
 	if err != nil {
 		t.Fatalf("StartMessage: %v", err)
 	}
@@ -718,7 +745,7 @@ func TestSubagentsUpdateThreadInvalidatesCachedHost(t *testing.T) {
 
 	var readBOut string
 	var readAInBErr string
-	svc, _, _ := newCallbackService(t, AccessFull, dirA, func(_ context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
+	svc, _, _ := newCallbackService(t, dirA, func(_ context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
 		lastUser := ""
 		for i := len(req.Messages) - 1; i >= 0; i-- {
 			if req.Messages[i].Role == llm.RoleUser {
@@ -770,7 +797,7 @@ func TestSubagentsUpdateThreadInvalidatesCachedHost(t *testing.T) {
 	})
 
 	ctx := context.Background()
-	thread, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: dirA, AccessMode: AccessFull})
+	thread, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: dirA})
 	if err != nil {
 		t.Fatalf("CreateThread: %v", err)
 	}
@@ -809,7 +836,7 @@ func TestDeleteThreadPreservesThreadWhenSubagentCloseFails(t *testing.T) {
 	childRelease := make(chan struct{})
 	var releaseOnce sync.Once
 
-	svc, _, _ := newCallbackService(t, AccessFull, workspace, func(_ context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
+	svc, _, _ := newCallbackService(t, workspace, func(_ context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
 		lastUser := lastNonEmptyUserText(req)
 		switch lastUser {
 		case "spawn bg":
@@ -835,7 +862,7 @@ func TestDeleteThreadPreservesThreadWhenSubagentCloseFails(t *testing.T) {
 	svc.subagentCloseTimeout = 25 * time.Millisecond
 
 	ctx := context.Background()
-	thread, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: workspace, AccessMode: AccessFull})
+	thread, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: workspace})
 	if err != nil {
 		t.Fatalf("CreateThread: %v", err)
 	}
@@ -876,7 +903,7 @@ func TestUpdateThreadAbortsWorkspaceUpdateWhenSubagentCloseTimesOut(t *testing.T
 	childRelease := make(chan struct{})
 	var releaseOnce sync.Once
 
-	svc, _, _ := newCallbackService(t, AccessFull, dirA, func(_ context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
+	svc, _, _ := newCallbackService(t, dirA, func(_ context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
 		lastUser := lastNonEmptyUserText(req)
 		switch lastUser {
 		case "spawn bg":
@@ -902,7 +929,7 @@ func TestUpdateThreadAbortsWorkspaceUpdateWhenSubagentCloseTimesOut(t *testing.T
 	svc.subagentCloseTimeout = 25 * time.Millisecond
 
 	ctx := context.Background()
-	thread, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: dirA, AccessMode: AccessFull})
+	thread, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: dirA})
 	if err != nil {
 		t.Fatalf("CreateThread: %v", err)
 	}
@@ -946,7 +973,7 @@ func TestDeleteThreadBlocksConcurrentRunDuringClose(t *testing.T) {
 	childRelease := make(chan struct{})
 	var releaseOnce sync.Once
 
-	svc, _, _ := newCallbackService(t, AccessFull, workspace, func(ctx context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
+	svc, _, _ := newCallbackService(t, workspace, func(ctx context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
 		lastUser := lastNonEmptyUserText(req)
 		switch lastUser {
 		case "spawn bg":
@@ -974,7 +1001,7 @@ func TestDeleteThreadBlocksConcurrentRunDuringClose(t *testing.T) {
 	svc.subagentCloseTimeout = 500 * time.Millisecond
 
 	ctx := context.Background()
-	thread, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: workspace, AccessMode: AccessFull})
+	thread, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: workspace})
 	if err != nil {
 		t.Fatalf("CreateThread: %v", err)
 	}
@@ -1020,7 +1047,7 @@ func TestDeleteThreadBlocksConcurrentRunDuringClose(t *testing.T) {
 
 func TestStartMessageWithHonorsCallerSuppliedSubagents(t *testing.T) {
 	workspace := t.TempDir()
-	svc, _, _ := newCallbackService(t, AccessFull, workspace, func(_ context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
+	svc, _, _ := newCallbackService(t, workspace, func(_ context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
 		lastUser := lastNonEmptyUserText(req)
 		results := allCallbackToolResults(req)
 		switch lastUser {
@@ -1041,7 +1068,7 @@ func TestStartMessageWithHonorsCallerSuppliedSubagents(t *testing.T) {
 	})
 
 	ctx := context.Background()
-	thread, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: workspace, AccessMode: AccessFull})
+	thread, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: workspace})
 	if err != nil {
 		t.Fatalf("CreateThread: %v", err)
 	}
@@ -1090,7 +1117,7 @@ func TestDeleteThreadRetryKeepsGuardAfterCloseTimeout(t *testing.T) {
 	var childStarted atomic.Bool
 	var releaseOnce sync.Once
 
-	svc, _, _ := newCallbackService(t, AccessFull, workspace, func(ctx context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
+	svc, _, _ := newCallbackService(t, workspace, func(ctx context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
 		lastUser := lastNonEmptyUserText(req)
 		switch lastUser {
 		case "spawn bg":
@@ -1126,7 +1153,7 @@ func TestDeleteThreadRetryKeepsGuardAfterCloseTimeout(t *testing.T) {
 	svc.subagentCloseTimeout = 30 * time.Millisecond
 
 	ctx := context.Background()
-	thread, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: workspace, AccessMode: AccessFull})
+	thread, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: workspace})
 	if err != nil {
 		t.Fatalf("CreateThread: %v", err)
 	}
@@ -1246,13 +1273,12 @@ func TestServiceCloseCoordinatesWithInFlightUpdateThreadSubagentClose(t *testing
 		model: model,
 	}
 	svc, err := New(Config{
-		Store:             store,
-		Models:            models,
-		Workspace:         dirA,
-		DefaultProvider:   "google",
-		DefaultModel:      "test-model",
-		DefaultAccessMode: AccessFull,
-		MaxSteps:          10,
+		Store:           store,
+		Models:          models,
+		Workspace:       dirA,
+		DefaultProvider: "google",
+		DefaultModel:    "test-model",
+		MaxSteps:        10,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -1260,7 +1286,7 @@ func TestServiceCloseCoordinatesWithInFlightUpdateThreadSubagentClose(t *testing
 	svc.subagentCloseTimeout = 150 * time.Millisecond
 
 	ctx := context.Background()
-	thread, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: dirA, AccessMode: AccessFull})
+	thread, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: dirA})
 	if err != nil {
 		t.Fatalf("CreateThread: %v", err)
 	}
@@ -1342,7 +1368,7 @@ func TestSessionSubagentsCloseCoordinatesConcurrentCalls(t *testing.T) {
 	var childStarted atomic.Bool
 	var releaseOnce sync.Once
 
-	svc, _, _ := newCallbackService(t, AccessFull, workspace, func(ctx context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
+	svc, _, _ := newCallbackService(t, workspace, func(ctx context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
 		lastUser := lastNonEmptyUserText(req)
 		switch lastUser {
 		case "spawn bg":
@@ -1377,7 +1403,7 @@ func TestSessionSubagentsCloseCoordinatesConcurrentCalls(t *testing.T) {
 	})
 
 	ctx := context.Background()
-	thread, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: workspace, AccessMode: AccessFull})
+	thread, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: workspace})
 	if err != nil {
 		t.Fatalf("CreateThread: %v", err)
 	}
@@ -1435,7 +1461,7 @@ func TestUpdateThreadCloseTimeoutDrainsAndRecoversFreshHost(t *testing.T) {
 	var childStarted atomic.Bool
 	var releaseOnce sync.Once
 
-	svc, _, _ := newCallbackService(t, AccessFull, dirA, func(ctx context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
+	svc, _, _ := newCallbackService(t, dirA, func(ctx context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
 		lastUser := lastNonEmptyUserText(req)
 		results := allCallbackToolResults(req)
 		switch lastUser {
@@ -1489,7 +1515,7 @@ func TestUpdateThreadCloseTimeoutDrainsAndRecoversFreshHost(t *testing.T) {
 	})
 
 	ctx := context.Background()
-	thread, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: dirA, AccessMode: AccessFull})
+	thread, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: dirA})
 	if err != nil {
 		t.Fatalf("CreateThread: %v", err)
 	}
@@ -1564,7 +1590,7 @@ func TestStartMessageWithRejectsCallerSubagentsWhileDefaultHostDraining(t *testi
 	var childStarted atomic.Bool
 	var releaseOnce sync.Once
 
-	svc, _, _ := newCallbackService(t, AccessFull, dirA, func(ctx context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
+	svc, _, _ := newCallbackService(t, dirA, func(ctx context.Context, req *llm.Request, _ int) (llm.Message, llm.FinishReason, error) {
 		lastUser := lastNonEmptyUserText(req)
 		results := allCallbackToolResults(req)
 		switch lastUser {
@@ -1618,7 +1644,7 @@ func TestStartMessageWithRejectsCallerSubagentsWhileDefaultHostDraining(t *testi
 	})
 
 	ctx := context.Background()
-	thread, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: dirA, AccessMode: AccessFull})
+	thread, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: dirA})
 	if err != nil {
 		t.Fatalf("CreateThread: %v", err)
 	}
@@ -1735,13 +1761,12 @@ func TestSubagentReasoningConfigAndIncludeThoughts(t *testing.T) {
 			model: model,
 		}
 		svc, err := New(Config{
-			Store:             newFakeStore(),
-			Models:            source,
-			Workspace:         t.TempDir(),
-			DefaultProvider:   "prov",
-			DefaultModel:      modelID,
-			DefaultAccessMode: AccessFull,
-			MaxSteps:          10,
+			Store:           newFakeStore(),
+			Models:          source,
+			Workspace:       t.TempDir(),
+			DefaultProvider: "prov",
+			DefaultModel:    modelID,
+			MaxSteps:        10,
 		})
 		if err != nil {
 			t.Fatalf("New: %v", err)

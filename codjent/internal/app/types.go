@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -20,8 +19,6 @@ var (
 	ErrThreadNotFound = errors.New("thread not found")
 	// ErrRunNotFound is returned when a run does not exist.
 	ErrRunNotFound = errors.New("run not found")
-	// ErrApprovalNotFound is returned when a run has no matching pending approval.
-	ErrApprovalNotFound = errors.New("approval not found")
 	// ErrThreadBusy is returned when a thread already has an active run.
 	ErrThreadBusy = errors.New("thread already has an active run")
 	// ErrRunFinished is returned when an operation needs an active run.
@@ -36,23 +33,6 @@ var (
 )
 
 const defaultThreadTitle = "New thread"
-
-// AccessMode controls whether mutating tools require explicit approval.
-type AccessMode string
-
-const (
-	// AccessAsk asks before running commands.
-	AccessAsk AccessMode = "ask"
-	// AccessFull runs tools without approval prompts.
-	AccessFull AccessMode = "full"
-	// DefaultAccessMode is the safe default.
-	DefaultAccessMode = AccessAsk
-)
-
-// Valid reports whether the mode is recognized.
-func (m AccessMode) Valid() bool {
-	return m == AccessAsk || m == AccessFull
-}
 
 // CollaborationMode controls how a thread collaborates: execute normally or
 // plan before touching the workspace.
@@ -96,7 +76,6 @@ type Thread struct {
 	Title               string             `json:"title"`
 	Provider            string             `json:"provider"`
 	Model               string             `json:"model"`
-	AccessMode          AccessMode         `json:"access_mode"`
 	Cwd                 string             `json:"cwd"`
 	AdditionalDirs      []string           `json:"additional_dirs,omitempty"`
 	ReasoningLevel      llm.ReasoningLevel `json:"reasoning_level,omitempty"`
@@ -137,9 +116,6 @@ type ThreadPage struct {
 
 // Message is one persisted conversation message: the canonical provider-neutral
 // payload plus the app envelope (identity, thread, timestamp).
-//
-// There is no stored Thinking, ToolCalls, or ToolCallID. Those are read-only
-// views derived from canonical parts by MessageView.
 type Message struct {
 	ID        string      `json:"id"`
 	ThreadID  string      `json:"thread_id"`
@@ -217,195 +193,6 @@ func withoutReasoningParts(parts []llm.Part) []llm.Part {
 	return filtered
 }
 
-// MarshalJSON encodes the message as one display view. A message that expands
-// into multiple views (grouped tool results) must be serialized through
-// ThreadDetail or MessageViews.
-func (m Message) MarshalJSON() ([]byte, error) {
-	views := m.Views()
-	if len(views) != 1 {
-		return nil, fmt.Errorf("app: message %q expands to %d views; use MessageViews", m.ID, len(views))
-	}
-	return json.Marshal(views[0])
-}
-
-// PartView is the frontend-facing projection of a displayable canonical part.
-// Provider replay metadata is never exposed.
-type PartView struct {
-	Type     llm.PartType `json:"type"`
-	Text     string       `json:"text,omitempty"`
-	MIMEType string       `json:"mime_type,omitempty"`
-	Data     []byte       `json:"data,omitempty"`
-	URL      string       `json:"url,omitempty"`
-	Filename string       `json:"filename,omitempty"`
-}
-
-// ToolCallView is the frontend-facing projection of a canonical tool call.
-type ToolCallView struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Arguments string `json:"arguments"`
-}
-
-// MessageView is the stable JSON contract served to the frontend. Thinking and
-// tool calls are derived from canonical parts; tool results are expanded into
-// one "tool" view per canonical result so the existing pairing logic works.
-type MessageView struct {
-	ID         string         `json:"id"`
-	ThreadID   string         `json:"thread_id"`
-	Role       string         `json:"role"`
-	Content    []PartView     `json:"content"`
-	Thinking   string         `json:"thinking,omitempty"`
-	Status     string         `json:"status,omitempty"`
-	Name       string         `json:"name,omitempty"`
-	ToolCalls  []ToolCallView `json:"tool_calls,omitempty"`
-	ToolCallID string         `json:"tool_call_id,omitempty"`
-	CreatedAt  time.Time      `json:"created_at"`
-}
-
-// Views projects a canonical message onto the frontend contract. Tool results
-// become one "tool" message each, in content order.
-func (m *Message) Views() []MessageView {
-	if m == nil {
-		return nil
-	}
-	switch m.Payload.Role {
-	case llm.RoleAssistant:
-		return []MessageView{{
-			ID:        m.ID,
-			ThreadID:  m.ThreadID,
-			Role:      string(llm.RoleAssistant),
-			Content:   partViews(m.Payload.Content),
-			Thinking:  reasoningText(m.Payload.Content),
-			Status:    string(m.Payload.Status),
-			Name:      m.Payload.Name,
-			ToolCalls: toolCallViews(m.Payload.Content),
-			CreatedAt: m.CreatedAt,
-		}}
-	case llm.RoleSystem, llm.RoleDeveloper:
-		return []MessageView{{
-			ID:        m.ID,
-			ThreadID:  m.ThreadID,
-			Role:      string(llm.RoleSystem),
-			Content:   partViews(m.Payload.Content),
-			Name:      m.Payload.Name,
-			CreatedAt: m.CreatedAt,
-		}}
-	case llm.RoleUser:
-		return m.userViews()
-	default:
-		return nil
-	}
-}
-
-func (m *Message) userViews() []MessageView {
-	var views []MessageView
-	var pending []llm.Part
-	textSegments := 0
-	flush := func() {
-		if len(pending) == 0 {
-			return
-		}
-		id := m.ID
-		if textSegments > 0 {
-			// A user message can interleave text and tool results. Keep the
-			// canonical ID for the first text view and derive unique IDs for
-			// any later segment.
-			id = fmt.Sprintf("%s:text:%d", m.ID, textSegments)
-		}
-		textSegments++
-		views = append(views, MessageView{
-			ID:        id,
-			ThreadID:  m.ThreadID,
-			Role:      string(llm.RoleUser),
-			Content:   partViews(pending),
-			Name:      m.Payload.Name,
-			CreatedAt: m.CreatedAt,
-		})
-		pending = nil
-	}
-
-	for _, part := range m.Payload.Content {
-		if result, ok := part.(*llm.ToolResultPart); ok {
-			flush()
-			views = append(views, MessageView{
-				ID:         fmt.Sprintf("%s:result:%d", m.ID, len(views)),
-				ThreadID:   m.ThreadID,
-				Role:       "tool",
-				Content:    partViews(result.Content),
-				Status:     string(result.Status),
-				Name:       result.Name,
-				ToolCallID: result.CallID,
-				CreatedAt:  m.CreatedAt,
-			})
-			continue
-		}
-		if displayable(part) {
-			pending = append(pending, part)
-		}
-	}
-	flush()
-	return views
-}
-
-// MessageViews projects every message in transcript order.
-func MessageViews(messages []*Message) []MessageView {
-	views := make([]MessageView, 0, len(messages))
-	for _, message := range messages {
-		views = append(views, message.Views()...)
-	}
-	return views
-}
-
-func partViews(parts []llm.Part) []PartView {
-	views := make([]PartView, 0, len(parts))
-	for _, part := range parts {
-		switch p := part.(type) {
-		case *llm.TextPart:
-			views = append(views, PartView{Type: llm.PartTypeText, Text: p.Text})
-		case *llm.RefusalPart:
-			views = append(views, PartView{Type: llm.PartTypeRefusal, Text: p.Text})
-		case *llm.FilePart:
-			views = append(views, PartView{
-				Type:     llm.PartTypeFile,
-				MIMEType: p.MIMEType,
-				Data:     p.Data,
-				URL:      p.URL,
-				Filename: p.Filename,
-			})
-		}
-	}
-	return views
-}
-
-func displayable(part llm.Part) bool {
-	switch part.(type) {
-	case *llm.TextPart, *llm.RefusalPart, *llm.FilePart:
-		return true
-	default:
-		return false
-	}
-}
-
-func toolCallViews(parts []llm.Part) []ToolCallView {
-	var views []ToolCallView
-	for _, part := range parts {
-		call, ok := part.(*llm.ToolCallPart)
-		if !ok || call.EffectiveKind() == llm.ToolKindServer {
-			continue
-		}
-		arguments := string(call.Input)
-		if arguments == "" {
-			arguments = "{}"
-		}
-		views = append(views, ToolCallView{
-			ID:        call.CallID,
-			Name:      call.Name,
-			Arguments: arguments,
-		})
-	}
-	return views
-}
-
 func reasoningText(parts []llm.Part) string {
 	var segments []string
 	for _, part := range parts {
@@ -430,7 +217,6 @@ type CreateThreadInput struct {
 	Title               string             `json:"title"`
 	Provider            string             `json:"provider"`
 	Model               string             `json:"model"`
-	AccessMode          AccessMode         `json:"access_mode"`
 	Cwd                 string             `json:"cwd,omitempty"`
 	AdditionalDirs      []string           `json:"additional_dirs,omitempty"`
 	ReasoningLevel      llm.ReasoningLevel `json:"reasoning_level,omitempty"`
@@ -440,8 +226,7 @@ type CreateThreadInput struct {
 	SubagentDescription string             `json:"subagent_description,omitempty"`
 	SubagentBranch      string             `json:"subagent_branch,omitempty"`
 	// AllowUnconfiguredProvider lets an ACP client open a session before any
-	// LLM provider is configured (for example during a startup probe so the
-	// client can expose provider setup UI). HTTP callers leave this false.
+	// LLM provider is configured, deferring model selection until a turn runs.
 	AllowUnconfiguredProvider bool `json:"-"`
 }
 
@@ -458,9 +243,8 @@ type ToolApprovalDecision struct {
 	Note  string `json:"note,omitempty"`
 }
 
-// ToolApprovalFunc gates tool calls for one run. A non-nil function replaces
-// the thread access mode for that run, so a transport can enforce its own
-// approval policy without changing Web UI ask mode.
+// ToolApprovalFunc gates tool calls for one run. When nil, mutating tool calls
+// fail closed.
 type ToolApprovalFunc func(ctx context.Context, req ToolApprovalRequest) (ToolApprovalDecision, error)
 
 // StartMessageInput is the request body for starting a user message. Content
@@ -468,7 +252,7 @@ type ToolApprovalFunc func(ctx context.Context, req ToolApprovalRequest) (ToolAp
 type StartMessageInput struct {
 	Content     string            `json:"content"`
 	Attachments []AttachmentInput `json:"attachments,omitempty"`
-	// Approval overrides access-mode gating for this run when set.
+	// Approval gates tool calls for this run.
 	Approval ToolApprovalFunc `json:"-"`
 	// Observer receives live process events for this run's execute_command
 	// calls when set.
@@ -489,7 +273,6 @@ type UpdateThreadInput struct {
 	Title             *string             `json:"title,omitempty"`
 	Provider          *string             `json:"provider,omitempty"`
 	Model             *string             `json:"model,omitempty"`
-	AccessMode        *AccessMode         `json:"access_mode,omitempty"`
 	Cwd               *string             `json:"cwd,omitempty"`
 	AdditionalDirs    *[]string           `json:"additional_dirs,omitempty"`
 	ReasoningLevel    *llm.ReasoningLevel `json:"reasoning_level,omitempty"`
@@ -501,20 +284,6 @@ type ThreadDetail struct {
 	Thread    *Thread    `json:"thread"`
 	Messages  []*Message `json:"messages"`
 	ActiveRun *RunInfo   `json:"active_run,omitempty"`
-}
-
-// MarshalJSON serves the stable frontend contract: canonical messages are
-// projected into display views with derived thinking and tool calls.
-func (d ThreadDetail) MarshalJSON() ([]byte, error) {
-	return json.Marshal(struct {
-		Thread    *Thread       `json:"thread"`
-		Messages  []MessageView `json:"messages"`
-		ActiveRun *RunInfo      `json:"active_run,omitempty"`
-	}{
-		Thread:    d.Thread,
-		Messages:  MessageViews(d.Messages),
-		ActiveRun: d.ActiveRun,
-	})
 }
 
 func messageFromLLM(threadID string, m *llm.Message, now time.Time) *Message {

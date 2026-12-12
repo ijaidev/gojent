@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/ijaidev/gojent/codjent/internal/app"
 	googleprovider "github.com/ijaidev/gojent/codjent/internal/provider/google"
 )
 
@@ -30,7 +29,6 @@ type Config struct {
 	Model        string
 	GoogleModels []string
 	MaxSteps     int
-	AccessMode   app.AccessMode
 	AutoCompact  bool
 }
 
@@ -48,7 +46,6 @@ func Load() (Config, error) {
 		Model:        strings.TrimSpace(os.Getenv("CODJENT_MODEL")),
 		GoogleModels: splitCSV(os.Getenv("CODJENT_GOOGLE_MODELS")),
 		MaxSteps:     DefaultMaxSteps,
-		AccessMode:   app.AccessMode(envOr("CODJENT_ACCESS_MODE", string(app.DefaultAccessMode))),
 		AutoCompact:  DefaultAutoCompact,
 	}
 
@@ -80,7 +77,6 @@ func Parse(args []string, output io.Writer) (Config, error) {
 	}
 
 	models := strings.Join(cfg.GoogleModels, ",")
-	accessMode := string(cfg.AccessMode)
 
 	fs := flag.NewFlagSet("codjent", flag.ContinueOnError)
 	fs.SetOutput(output)
@@ -90,14 +86,12 @@ func Parse(args []string, output io.Writer) (Config, error) {
 	fs.StringVar(&cfg.Model, "model", cfg.Model, "default model ID")
 	fs.StringVar(&models, "google-models", models, "comma-separated Google model IDs")
 	fs.IntVar(&cfg.MaxSteps, "max-steps", cfg.MaxSteps, "maximum ReAct steps per run (0 = unlimited)")
-	fs.StringVar(&accessMode, "access-mode", accessMode, "default access mode: ask or full")
 	fs.BoolVar(&cfg.AutoCompact, "auto-compact", cfg.AutoCompact, "automatically compact long conversation context during runs")
 
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
 	}
 	cfg.GoogleModels = splitCSV(models)
-	cfg.AccessMode = app.AccessMode(strings.TrimSpace(accessMode))
 	return cfg, cfg.Validate()
 }
 
@@ -108,9 +102,6 @@ func (c Config) Validate() error {
 	}
 	if c.MaxSteps < 0 {
 		return fmt.Errorf("config: max steps must be zero (unlimited) or positive")
-	}
-	if !c.AccessMode.Valid() {
-		return fmt.Errorf("config: access mode %q is invalid (want ask or full)", c.AccessMode)
 	}
 	return nil
 }
@@ -159,13 +150,6 @@ func DataDir() (string, error) {
 		}
 		return filepath.Join(home, ".local", "share", "codjent"), nil
 	}
-}
-
-func envOr(key, fallback string) string {
-	if value := strings.TrimSpace(os.Getenv(key)); value != "" {
-		return value
-	}
-	return fallback
 }
 
 func splitCSV(raw string) []string {

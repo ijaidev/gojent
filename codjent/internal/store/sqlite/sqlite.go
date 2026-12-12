@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS threads (
     title TEXT NOT NULL,
     provider TEXT NOT NULL,
     model TEXT NOT NULL,
-    access_mode TEXT NOT NULL,
+    access_mode TEXT NOT NULL DEFAULT 'ask',
     cwd TEXT NOT NULL DEFAULT '',
     additional_dirs TEXT NOT NULL DEFAULT '',
     reasoning_level TEXT NOT NULL DEFAULT '',
@@ -326,7 +326,7 @@ func dataSourceName(path string, inMemory bool) string {
 	return u.String()
 }
 
-const threadSelectColumns = `id, title, provider, model, access_mode, cwd, additional_dirs, reasoning_level, collaboration_mode, parent_thread_id, subagent_profile, subagent_description, subagent_branch, created_at, updated_at`
+const threadSelectColumns = `id, title, provider, model, cwd, additional_dirs, reasoning_level, collaboration_mode, parent_thread_id, subagent_profile, subagent_description, subagent_branch, created_at, updated_at`
 
 // CreateThread implements app.Store.
 func (s *Store) CreateThread(ctx context.Context, thread *app.Thread) error {
@@ -385,8 +385,8 @@ type sqlExecutor interface {
 func insertThread(ctx context.Context, exec sqlExecutor, thread *app.Thread) error {
 	_, err := exec.ExecContext(ctx, `
 		INSERT INTO threads (id, title, provider, model, access_mode, cwd, additional_dirs, reasoning_level, collaboration_mode, parent_thread_id, subagent_profile, subagent_description, subagent_branch, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		thread.ID, thread.Title, thread.Provider, thread.Model, string(thread.AccessMode),
+		VALUES (?, ?, ?, ?, 'ask', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		thread.ID, thread.Title, thread.Provider, thread.Model,
 		thread.Cwd, encodeStringList(thread.AdditionalDirs), string(thread.ReasoningLevel), string(thread.CollaborationMode),
 		thread.ParentThreadID, thread.SubagentProfile, thread.SubagentDescription, thread.SubagentBranch,
 		formatTime(thread.CreatedAt), formatTime(thread.UpdatedAt),
@@ -505,9 +505,9 @@ func (s *Store) UpdateThread(ctx context.Context, thread *app.Thread) error {
 	}
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE threads
-		SET title = ?, provider = ?, model = ?, access_mode = ?, cwd = ?, additional_dirs = ?, reasoning_level = ?, collaboration_mode = ?, parent_thread_id = ?, subagent_profile = ?, subagent_description = ?, subagent_branch = ?, updated_at = ?
+		SET title = ?, provider = ?, model = ?, cwd = ?, additional_dirs = ?, reasoning_level = ?, collaboration_mode = ?, parent_thread_id = ?, subagent_profile = ?, subagent_description = ?, subagent_branch = ?, updated_at = ?
 		WHERE id = ?`,
-		thread.Title, thread.Provider, thread.Model, string(thread.AccessMode),
+		thread.Title, thread.Provider, thread.Model,
 		thread.Cwd, encodeStringList(thread.AdditionalDirs), string(thread.ReasoningLevel), string(thread.CollaborationMode),
 		thread.ParentThreadID, thread.SubagentProfile, thread.SubagentDescription, thread.SubagentBranch,
 		formatTime(thread.UpdatedAt), thread.ID,
@@ -550,8 +550,8 @@ func (s *Store) CloneThread(ctx context.Context, sourceID string, clone *app.Thr
 
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO threads (id, title, provider, model, access_mode, cwd, additional_dirs, reasoning_level, collaboration_mode, parent_thread_id, subagent_profile, subagent_description, subagent_branch, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		clone.ID, clone.Title, clone.Provider, clone.Model, string(clone.AccessMode),
+		VALUES (?, ?, ?, ?, 'ask', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		clone.ID, clone.Title, clone.Provider, clone.Model,
 		clone.Cwd, encodeStringList(clone.AdditionalDirs), string(clone.ReasoningLevel), string(clone.CollaborationMode),
 		clone.ParentThreadID, clone.SubagentProfile, clone.SubagentDescription, clone.SubagentBranch,
 		formatTime(clone.CreatedAt), formatTime(clone.UpdatedAt),
@@ -662,59 +662,6 @@ func (s *Store) AppendMessages(ctx context.Context, messages ...*app.Message) er
 
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("sqlite: commit append: %w", err)
-	}
-	return nil
-}
-
-// ReplaceMessages implements app.Store. Deleting and inserting in one
-// transaction means a crash or validation error never leaves a half-compacted
-// transcript.
-func (s *Store) ReplaceMessages(ctx context.Context, threadID string, messages ...*app.Message) error {
-	if threadID == "" {
-		return fmt.Errorf("%w: thread ID is required", app.ErrInvalidInput)
-	}
-	if len(messages) == 0 {
-		return fmt.Errorf("%w: replacement messages are required", app.ErrInvalidInput)
-	}
-
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("sqlite: begin replace: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	var exists int
-	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM threads WHERE id = ?`, threadID).Scan(&exists); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return app.ErrThreadNotFound
-		}
-		return fmt.Errorf("sqlite: find thread: %w", err)
-	}
-
-	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE thread_id = ?`, threadID); err != nil {
-		return fmt.Errorf("sqlite: clear messages: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM compaction_checkpoints WHERE thread_id = ?`, threadID); err != nil {
-		return fmt.Errorf("sqlite: clear compaction checkpoint: %w", err)
-	}
-	if err := insertMessages(ctx, tx, threadID, messages); err != nil {
-		return err
-	}
-
-	result, err := tx.ExecContext(ctx, `UPDATE threads SET updated_at = ? WHERE id = ?`, formatTime(time.Now().UTC()), threadID)
-	if err != nil {
-		return fmt.Errorf("sqlite: touch thread: %w", err)
-	}
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("sqlite: touch thread: %w", err)
-	}
-	if affected == 0 {
-		return app.ErrThreadNotFound
-	}
-
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("sqlite: commit replace: %w", err)
 	}
 	return nil
 }
@@ -959,7 +906,6 @@ type scanner interface {
 func scanThread(row scanner) (*app.Thread, error) {
 	var (
 		thread            app.Thread
-		accessMode        string
 		additionalDirs    string
 		reasoningLevel    string
 		collaborationMode string
@@ -967,7 +913,7 @@ func scanThread(row scanner) (*app.Thread, error) {
 		updatedAt         string
 	)
 	if err := row.Scan(
-		&thread.ID, &thread.Title, &thread.Provider, &thread.Model, &accessMode,
+		&thread.ID, &thread.Title, &thread.Provider, &thread.Model,
 		&thread.Cwd, &additionalDirs, &reasoningLevel, &collaborationMode,
 		&thread.ParentThreadID, &thread.SubagentProfile, &thread.SubagentDescription, &thread.SubagentBranch,
 		&createdAt, &updatedAt,
@@ -979,7 +925,6 @@ func scanThread(row scanner) (*app.Thread, error) {
 		return nil, err
 	}
 	thread.AdditionalDirs = dirs
-	thread.AccessMode = app.AccessMode(accessMode)
 	thread.ReasoningLevel = llm.ReasoningLevel(reasoningLevel)
 	thread.CollaborationMode = app.CollaborationMode(collaborationMode)
 	thread.CreatedAt = parseTime(createdAt)

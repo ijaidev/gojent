@@ -490,7 +490,6 @@ func (s *Service) createSubagentSession(ctx context.Context, fallbackParentID st
 		Title:               title,
 		Provider:            parentThread.Provider,
 		Model:               parentThread.Model,
-		AccessMode:          parentThread.AccessMode,
 		Cwd:                 cwd,
 		AdditionalDirs:      additionalDirs,
 		ReasoningLevel:      parentThread.ReasoningLevel,
@@ -613,7 +612,7 @@ func (s *Service) subagentRunHooks(
 					}
 					return agent.Allow, nil
 				}
-				if childThread.AccessMode == AccessAsk && (isMutatingTool(host, req.Call.Name, args) || req.Call.Name == "subagent_cancel") {
+				if isMutatingTool(host, req.Call.Name, args) || req.Call.Name == "subagent_cancel" {
 					return agent.Deny, nil
 				}
 				return agent.Allow, nil

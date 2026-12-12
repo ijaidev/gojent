@@ -243,22 +243,16 @@ func (s *Server) setClientCapabilities(raw json.RawMessage) {
 		Elicitation struct {
 			Form json.RawMessage `json:"form"`
 		} `json:"elicitation"`
-		Session struct {
-			Notices json.RawMessage `json:"notices"`
-		} `json:"session"`
 	}
 	if len(raw) == 0 || string(raw) == "null" {
 		s.formElicitation.Store(false)
-		s.sessionNotices.Store(false)
 		return
 	}
 	if err := json.Unmarshal(raw, &capabilities); err != nil {
 		s.formElicitation.Store(false)
-		s.sessionNotices.Store(false)
 		return
 	}
 	s.formElicitation.Store(capabilityObjectEnabled(capabilities.Elicitation.Form))
-	s.sessionNotices.Store(capabilityObjectEnabled(capabilities.Session.Notices))
 }
 
 // capabilityObjectEnabled accepts only an explicit capability object or true.

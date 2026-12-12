@@ -40,11 +40,11 @@ Every root session in `codjent acp` wires a session-scoped `tools/subagent` host
 
 - **Persisted thread lineage:** An additive, idempotent SQLite migration adds `parent_thread_id`, `subagent_profile`, `subagent_description`, and `subagent_branch` (indexed by `idx_threads_parent`) to `threads`. Child threads are omitted by default from top-level listings (`session/list`, `ListThreads`), and `session/delete` (`DeleteThread`) recursively deletes all descendant threads and messages in SQLite.
 - **Built-in profiles and dynamic definition:** Codjent defines two built-in Go profiles—`explorer` (read-only `read_file`, `list_files`, `glob_files`, `grep_files`, `AllowNested: false`) and `worker` (filesystem, search, and managed `exec` tools, `AllowNested: true`)—plus capability-attenuated runtime `subagent_define` capped at `worker` tools and 16 dynamic profiles per session. Workspace or home-directory agent files are **not** loaded.
-- **Git worktree isolation:** Subagents using `workspace: "worktree"` run inside isolated git worktrees and temporary branches via `subagent.GitWorktreeProvider` (keeping `additionalDirectories` isolated), with per-worktree `exec` managers closed on session shutdown and `subagent_cleanup` gated in `ask` mode.
+- **Git worktree isolation:** Subagents using `workspace: "worktree"` run inside isolated git worktrees and temporary branches via `subagent.GitWorktreeProvider` (keeping `additionalDirectories` isolated), with per-worktree `exec` managers closed on session shutdown and `subagent_cleanup` gated via `session/request_permission`.
 - **Native ACP v2 subagent sessions:**
   - Child sessions are announced to their immediate parent via `subagent_update` before child updates or tool links, receive prompts via `session_message`, and are linked from `subagent_spawn`/`subagent_send`/`subagent_wait`/`subagent_status`/`subagent_cancel` tool results via `type: "session"` content items (both live and during `session/resume` `replayFrom: "start"`).
   - Clients can cancel an active child session directly with `session/cancel`, while client-initiated `session/prompt`, `session/resume`, `session/fork`, `session/delete`, `session/close`, and `session/set_config_option` targeting a child session are rejected with JSON-RPC `-32602`.
-  - Under `ask` mode, mutating tool calls inside child and nested grandchild runs trigger `session/request_permission` on the child's `sessionId` while inheriting parent/ancestor `plan` mode blocks and session-memory rejections.
+  - Mutating tool calls inside child and nested grandchild runs trigger `session/request_permission` on the child's `sessionId` while inheriting parent/ancestor `plan` mode blocks and session-memory rejections.
 
 ## Internal layout and configuration
 
@@ -56,4 +56,4 @@ Codjent follows the same one-way dependency rules as the rest of Gojent:
 - `codjent/internal/acp`: Stdlib-only ACP v2 stdio server calling `app`, never imported by `app` or `tui`.
 - `codjent/internal/tui`: Bubble Tea UI, never imported by `app` or `acp`.
 
-Environment variables such as `CODJENT_DATA_DIR`, `CODJENT_WORKSPACE`, `CODJENT_PROVIDER`, `CODJENT_MODEL`, `CODJENT_ACCESS_MODE`, `CODJENT_MAX_STEPS`, and `CODJENT_AUTO_COMPACT` configure defaults; see [`codjent/README.md`](https://github.com/ijaidev/gojent/blob/main/codjent/README.md) for the full variable table and ACP command flags.
+Environment variables such as `CODJENT_DATA_DIR`, `CODJENT_WORKSPACE`, `CODJENT_PROVIDER`, `CODJENT_MODEL`, `CODJENT_MAX_STEPS`, and `CODJENT_AUTO_COMPACT` configure defaults; see [`codjent/README.md`](https://github.com/ijaidev/gojent/blob/main/codjent/README.md) for the full variable table and ACP command flags.
