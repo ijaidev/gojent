@@ -21,6 +21,30 @@ const (
 	elicitationCancel   = "cancel"
 )
 
+type toolCallIDContextKey struct{}
+
+func withToolCallID(ctx context.Context, callID string) context.Context {
+	if callID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, toolCallIDContextKey{}, callID)
+}
+
+func toolCallIDFromContext(ctx context.Context) string {
+	id, _ := ctx.Value(toolCallIDContextKey{}).(string)
+	return id
+}
+
+// toolCallContextTool attaches the active tool call ID onto ctx so downstream
+// ACP elicitation requests can populate ElicitationSessionScope.toolCallId.
+type toolCallContextTool struct {
+	tool.Tool
+}
+
+func (t *toolCallContextTool) Execute(ctx context.Context, call tool.Call) (tool.Result, error) {
+	return t.Tool.Execute(withToolCallID(ctx, call.ID), call)
+}
+
 // askUserInput is the model-facing shape of the ask_user tool.
 type askUserInput struct {
 	Message   string            `json:"message" description:"What you need from the user and why"`
@@ -48,7 +72,7 @@ type askUserResult struct {
 
 // newAskUserTool exposes form elicitation to the model.
 func newAskUserTool(s *Server, sess *session) (tool.Tool, error) {
-	return tool.New(tool.Config[askUserInput, askUserResult]{
+	base, err := tool.New(tool.Config[askUserInput, askUserResult]{
 		ID:          "ask_user",
 		Description: "Ask the user one or more structured questions when a decision, preference, or missing detail blocks progress. Returns the submitted answers, or a declined/cancelled action.", //nolint:misspell // ACP defines the British spelling.
 		Execute: func(ctx context.Context, input askUserInput) (askUserResult, error) {
@@ -56,11 +80,21 @@ func newAskUserTool(s *Server, sess *session) (tool.Tool, error) {
 			if err != nil {
 				return askUserResult{}, err
 			}
-			result, rpcErr := s.request(ctx, "elicitation/create", map[string]any{
+			params := map[string]any{
 				"sessionId":       sess.id,
 				"mode":            elicitationModeForm,
 				"message":         strings.TrimSpace(input.Message),
 				"requestedSchema": schema,
+			}
+			if callID := toolCallIDFromContext(ctx); callID != "" {
+				params["toolCallId"] = callID
+			}
+			endAction := sess.beginAction(ctx, func() {
+				s.notifyState(sess.id, "requires_action")
+			})
+			result, rpcErr := s.request(ctx, "elicitation/create", params)
+			endAction(ctx.Err() == nil, func() {
+				s.notifyState(sess.id, "running")
 			})
 			if rpcErr != nil {
 				if ctxErr := ctx.Err(); ctxErr != nil {
@@ -84,6 +118,10 @@ func newAskUserTool(s *Server, sess *session) (tool.Tool, error) {
 			}
 		},
 	})
+	if err != nil {
+		return nil, err
+	}
+	return &toolCallContextTool{Tool: base}, nil
 }
 
 // askUserSchema builds the restricted flat form schema ACP clients accept.
@@ -182,12 +220,27 @@ func (s *Server) mcpElicitationHandler(sessionID string) mcp.ElicitationHandler 
 		if schema == nil {
 			schema = map[string]any{"type": "object", "properties": map[string]any{}}
 		}
-		result, rpcErr := s.request(ctx, "elicitation/create", map[string]any{
+		params := map[string]any{
 			"sessionId":       sessionID,
 			"mode":            elicitationModeForm,
 			"message":         message,
 			"requestedSchema": schema,
-		})
+		}
+		if callID := toolCallIDFromContext(ctx); callID != "" {
+			params["toolCallId"] = callID
+		}
+		var endAction func(bool, func())
+		if sess := s.lookupSession(sessionID); sess != nil {
+			endAction = sess.beginAction(ctx, func() {
+				s.notifyState(sessionID, "requires_action")
+			})
+		}
+		result, rpcErr := s.request(ctx, "elicitation/create", params)
+		if endAction != nil {
+			endAction(ctx.Err() == nil, func() {
+				s.notifyState(sessionID, "running")
+			})
+		}
 		if rpcErr != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return mcp.ElicitationResponse{}, ctxErr

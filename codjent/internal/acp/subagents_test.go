@@ -1653,3 +1653,70 @@ func TestSubagentsBridgeCancelBetweenOutcomeAndEventTurnCompletedPreservesEndTur
 		t.Fatalf("parent subagent_update stopReason = %q, want %q", parentStopReason, "end_turn")
 	}
 }
+
+func TestSubagentPermissionEmitsRequiresActionStateUpdates(t *testing.T) {
+	workspace := t.TempDir()
+	h := newHarness(t, customStreamModel(func(ctx context.Context, req *llm.Request) (llm.Stream, error) {
+		prompt := lastUserText(req)
+		results := allToolResults(req)
+		switch prompt {
+		case "spawn worker":
+			if _, ok := results["root_spawn"]; !ok {
+				return sliceStream(ctx, toolCallStep(llm.ToolCall{
+					CallID: "root_spawn",
+					Name:   "subagent_spawn",
+					Input:  json.RawMessage(`{"profile":"worker","prompt":"write child.txt","wait":true}`),
+				})...), nil
+			}
+			return sliceStream(ctx, textStep("root done")...), nil
+		case "write child.txt":
+			if _, ok := results["child_write"]; !ok {
+				return sliceStream(ctx, toolCallStep(llm.ToolCall{
+					CallID: "child_write",
+					Name:   "write_file",
+					Input:  json.RawMessage(`{"path":"child.txt","content":"ok"}`),
+				})...), nil
+			}
+			return sliceStream(ctx, textStep("child done")...), nil
+		default:
+			return sliceStream(ctx, textStep("unexpected")...), nil
+		}
+	}))
+	initializeHarness(t, h)
+	rootID := createSession(t, h, 2, workspace, nil)
+	promptText(h, 3, rootID, "spawn worker")
+
+	frames := collectUntilRootIdle(h, rootID, func(map[string]any) string {
+		return permissionAllowOnce
+	}, nil)
+
+	var childID string
+	var childStates []string
+	var parentMirroredStates []string
+	for _, f := range frames {
+		if f.update == nil {
+			continue
+		}
+		if f.sessionID == rootID && f.update["sessionUpdate"] == "subagent_update" {
+			if sid, ok := f.update["sessionId"].(string); ok && sid != "" {
+				childID = sid
+			}
+			if st, ok := f.update["state"].(map[string]any); ok {
+				if state, ok := st["state"].(string); ok {
+					parentMirroredStates = append(parentMirroredStates, state)
+				}
+			}
+		}
+		if childID != "" && f.sessionID == childID && f.update["sessionUpdate"] == "state_update" {
+			if state, ok := f.update["state"].(string); ok {
+				childStates = append(childStates, state)
+			}
+		}
+	}
+	if childID == "" {
+		t.Fatal("expected child subagent sessionId")
+	}
+	want := []string{"running", "requires_action", "running", "idle"}
+	assertStateSequence(t, childStates, want)
+	assertStateSequence(t, parentMirroredStates, want)
+}

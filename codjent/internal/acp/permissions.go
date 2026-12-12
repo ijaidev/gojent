@@ -136,8 +136,14 @@ func (s *Server) approveTool(ctx context.Context, sess *session, permissions *ru
 	}
 
 	toolCall := sess.toolCallFields(req.ToolCallID, req.Name, req.Arguments, "pending", snapshot)
+	endAction := sess.beginAction(ctx, func() {
+		s.notifyState(sess.id, "requires_action")
+	})
 	result, rpcErr := s.request(ctx, "session/request_permission",
 		requestPermissionParams(sess.id, toolCall, record.title))
+	endAction(ctx.Err() == nil, func() {
+		s.notifyState(sess.id, "running")
+	})
 	if rpcErr != nil {
 		return app.ToolApprovalDecision{Allow: false, Note: "permission request did not complete"}, nil //nolint:nilerr // an unanswered request fails closed
 	}

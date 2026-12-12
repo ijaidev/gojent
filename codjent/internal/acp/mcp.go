@@ -205,14 +205,16 @@ func connectSessionMCP(ctx context.Context, configs []mcp.ServerConfig, elicitat
 		slices.SortFunc(tools, func(a, b tool.Tool) int {
 			return cmp.Compare(a.Spec().Name, b.Spec().Name)
 		})
-		session.tools = tools
-		for _, candidate := range tools {
+		wrapped := make([]tool.Tool, len(tools))
+		for index, candidate := range tools {
 			spec := candidate.Spec()
 			session.readOnly[spec.Name] = spec.Annotations.ReadOnly
 			if serverName, rawName, ok := client.ToolOrigin(spec.Name); ok {
 				session.origins[spec.Name] = mcpIdentity{server: serverName, tool: rawName}
 			}
+			wrapped[index] = &toolCallContextTool{Tool: candidate}
 		}
+		session.tools = wrapped
 	}
 	serverInstructions := client.Instructions()
 	slices.SortFunc(serverInstructions, func(a, b mcp.ServerInstructions) int {

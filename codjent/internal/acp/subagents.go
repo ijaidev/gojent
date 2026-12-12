@@ -106,6 +106,7 @@ type acpSubagent struct {
 	turn            int
 	idleSentForTurn int
 	running         bool
+	waitingAction   int
 	text            streamTextReducer
 	thinking        streamTextReducer
 	permissions     *runPermissions
@@ -265,6 +266,7 @@ func (b *subagentBridge) handleTurnStarted(ev subagent.Event) {
 
 	child.turn = ev.Turn
 	child.running = true
+	child.waitingAction = 0
 	child.text = streamTextReducer{}
 	child.thinking = streamTextReducer{}
 	child.lastUsage = llm.Usage{}
@@ -331,6 +333,7 @@ func (b *subagentBridge) handleIdle(ev subagent.Event) {
 		child.idleSentForTurn = turn
 	}
 	child.running = false
+	child.waitingAction = 0
 
 	reason, errMessage := resolveChildStopReason(ev)
 	usage := ev.Usage
@@ -368,10 +371,10 @@ func (b *subagentBridge) handleIdle(ev subagent.Event) {
 	parentUpdate["sessionUpdate"] = "subagent_update"
 	parentUpdate["sessionId"] = child.sessionID
 	parentUpdate["state"] = stateSnapshot
+	b.server.notifySessionUpdate(child.parentSessionID, parentUpdate)
 	child.mu.Unlock()
 
 	b.clearSessionCallRefs(child.sessionID)
-	b.server.notifySessionUpdate(child.parentSessionID, parentUpdate)
 }
 
 func (b *subagentBridge) handleAgentEvent(ev subagent.Event) {
@@ -616,6 +619,48 @@ func (b *subagentBridge) allChildSessionIDs() []string {
 		ids = append(ids, id)
 	}
 	return ids
+}
+
+func (c *acpSubagent) beginAction() func(resuming bool) {
+	if c == nil || c.bridge == nil {
+		return func(bool) {}
+	}
+	c.mu.Lock()
+	if !c.running {
+		c.mu.Unlock()
+		return func(bool) {}
+	}
+	turn := c.turn
+	c.waitingAction++
+	if c.waitingAction == 1 {
+		c.bridge.server.notifyState(c.sessionID, "requires_action")
+		c.bridge.server.notifySessionUpdate(c.parentSessionID, map[string]any{
+			"sessionUpdate": "subagent_update",
+			"sessionId":     c.sessionID,
+			"state":         map[string]any{"state": "requires_action"},
+		})
+	}
+	c.mu.Unlock()
+
+	return func(resuming bool) {
+		c.mu.Lock()
+		if !c.running || c.turn != turn {
+			c.mu.Unlock()
+			return
+		}
+		if c.waitingAction > 0 {
+			c.waitingAction--
+		}
+		if c.waitingAction == 0 && resuming {
+			c.bridge.server.notifyState(c.sessionID, "running")
+			c.bridge.server.notifySessionUpdate(c.parentSessionID, map[string]any{
+				"sessionUpdate": "subagent_update",
+				"sessionId":     c.sessionID,
+				"state":         map[string]any{"state": "running"},
+			})
+		}
+		c.mu.Unlock()
+	}
 }
 
 func (c *acpSubagent) copyAdditionalDirs() []string {
@@ -872,8 +917,10 @@ func (s *Server) approveChildTool(ctx context.Context, rootSess *session, req ap
 	}
 
 	toolCall := childSess.toolCallFields(req.ToolCallID, req.Name, req.Arguments, "pending", snapshot)
+	endAction := child.beginAction()
 	result, rpcErr := s.request(ctx, "session/request_permission",
 		requestPermissionParams(childSess.id, toolCall, record.title))
+	endAction(ctx.Err() == nil)
 	if rpcErr != nil {
 		return app.ToolApprovalDecision{Allow: false, Note: "permission request did not complete"}, nil //nolint:nilerr // an unanswered request fails closed
 	}

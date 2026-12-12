@@ -74,6 +74,14 @@ type session struct {
 	permissions      map[string]string
 	compactionCancel context.CancelFunc
 	compactionDone   chan struct{}
+
+	// stateMu serializes foreground state_update transitions (running,
+	// requires_action, idle) independently of mu so session/cancel never
+	// blocks on stdout writes.
+	stateMu       sync.Mutex
+	stateRunID    string
+	waitingAction int
+	startReady    chan struct{}
 }
 
 // newSession builds the runtime state for one persisted thread. idle starts
@@ -646,6 +654,89 @@ func (sess *session) clearActive(runID string) {
 	}
 }
 
+func (sess *session) prepareRunStart() chan struct{} {
+	sess.stateMu.Lock()
+	defer sess.stateMu.Unlock()
+	ready := make(chan struct{})
+	sess.startReady = ready
+	return ready
+}
+
+func (sess *session) abortRunStart(ready chan struct{}) {
+	sess.stateMu.Lock()
+	if sess.startReady == ready {
+		sess.startReady = nil
+		close(ready)
+	}
+	sess.stateMu.Unlock()
+}
+
+func (sess *session) emitRunStarted(runID string, ready chan struct{}, emit func()) {
+	sess.stateMu.Lock()
+	sess.stateRunID = runID
+	sess.waitingAction = 0
+	emit()
+	if sess.startReady == ready {
+		sess.startReady = nil
+		close(ready)
+	}
+	sess.stateMu.Unlock()
+}
+
+func (sess *session) emitRunIdle(runID string, emit func()) {
+	sess.stateMu.Lock()
+	if runID == "" || sess.stateRunID == runID {
+		sess.stateRunID = ""
+		sess.waitingAction = 0
+	}
+	emit()
+	sess.stateMu.Unlock()
+}
+
+// beginAction transitions an active foreground run to requires_action while
+// blocked on a user permission or elicitation request. The returned callback
+// transitions back to running once all blocking requests finish and the run
+// has not been canceled or gone idle.
+func (sess *session) beginAction(ctx context.Context, emitRequiresAction func()) func(resuming bool, emitRunning func()) {
+	sess.stateMu.Lock()
+	ready := sess.startReady
+	sess.stateMu.Unlock()
+	if ready != nil {
+		select {
+		case <-ready:
+		case <-ctx.Done():
+			return func(bool, func()) {}
+		}
+	}
+
+	sess.stateMu.Lock()
+	runID := sess.stateRunID
+	if runID == "" {
+		sess.stateMu.Unlock()
+		return func(bool, func()) {}
+	}
+	sess.waitingAction++
+	if sess.waitingAction == 1 {
+		emitRequiresAction()
+	}
+	sess.stateMu.Unlock()
+
+	return func(resuming bool, emitRunning func()) {
+		sess.stateMu.Lock()
+		if sess.stateRunID != runID {
+			sess.stateMu.Unlock()
+			return
+		}
+		if sess.waitingAction > 0 {
+			sess.waitingAction--
+		}
+		if sess.waitingAction == 0 && resuming {
+			emitRunning()
+		}
+		sess.stateMu.Unlock()
+	}
+}
+
 func (sess *session) beginCompaction(cancel context.CancelFunc, done chan struct{}) {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
@@ -774,6 +865,13 @@ func (s *Server) notifySessionUpdate(sessionID string, update map[string]any) {
 	s.notify("session/update", map[string]any{
 		"sessionId": sessionID,
 		"update":    update,
+	})
+}
+
+func (s *Server) notifyState(sessionID, state string) {
+	s.notifySessionUpdate(sessionID, map[string]any{
+		"sessionUpdate": "state_update",
+		"state":         state,
 	})
 }
 

@@ -103,6 +103,9 @@ func TestAskUserFormElicitationRoundTripAndSchema(t *testing.T) {
 		if params["sessionId"] != sessionID {
 			t.Fatalf("elicitation sessionId = %v, want %q", params["sessionId"], sessionID)
 		}
+		if params["toolCallId"] != "call_ask" {
+			t.Fatalf("elicitation toolCallId = %v, want call_ask", params["toolCallId"])
+		}
 		if params["mode"] != "form" {
 			t.Fatalf("elicitation mode = %v, want form", params["mode"])
 		}
@@ -152,6 +155,7 @@ func TestAskUserFormElicitationRoundTripAndSchema(t *testing.T) {
 	if len(trace.elicitations) != 1 {
 		t.Fatalf("elicitation requests = %d, want 1", len(trace.elicitations))
 	}
+	assertStateSequence(t, trace.states(), []string{"running", "requires_action", "running", "idle"})
 	completed := trace.lastUpdate("call_ask")
 	if completed == nil || completed["status"] != "completed" {
 		t.Fatalf("ask_user completion = %v", completed)
@@ -282,6 +286,9 @@ func TestMCPElicitationBridgedToACPForm(t *testing.T) {
 		if params["sessionId"] != sessionID || params["mode"] != "form" {
 			t.Fatalf("elicitation params = %v", params)
 		}
+		if params["toolCallId"] != "call_consent" {
+			t.Fatalf("MCP elicitation toolCallId = %v, want call_consent", params["toolCallId"])
+		}
 		if message, _ := params["message"].(string); !strings.Contains(message, "Allow this tool") {
 			t.Fatalf("elicitation message = %q", params["message"])
 		}
@@ -298,6 +305,7 @@ func TestMCPElicitationBridgedToACPForm(t *testing.T) {
 	if len(trace.elicitations) != 1 {
 		t.Fatalf("elicitation requests = %d, want 1", len(trace.elicitations))
 	}
+	assertStateSequence(t, trace.states(), []string{"running", "requires_action", "running", "idle"})
 	completed := trace.lastUpdate("call_consent")
 	if completed == nil || completed["status"] != "completed" {
 		t.Fatalf("MCP elicitation completion = %v", completed)

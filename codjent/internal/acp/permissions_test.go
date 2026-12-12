@@ -130,6 +130,30 @@ func (h *harness) drainInteractive(respond func(permission map[string]any) strin
 	}
 }
 
+func (p *promptTrace) states() []string {
+	var out []string
+	for _, update := range p.updates {
+		if update["sessionUpdate"] == "state_update" {
+			if state, ok := update["state"].(string); ok {
+				out = append(out, state)
+			}
+		}
+	}
+	return out
+}
+
+func assertStateSequence(t *testing.T, got, want []string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("state_update sequence = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("state_update sequence = %v, want %v", got, want)
+		}
+	}
+}
+
 func (h *harness) respondPermission(permission map[string]any, optionID string) {
 	h.t.Helper()
 	outcome := map[string]any{}
@@ -905,4 +929,70 @@ func TestUnknownSessionErrorIncludesSessionIDData(t *testing.T) {
 	if !ok || data["sessionId"] != "missing-session" {
 		t.Fatalf("error data = %v, want sessionId=missing-session", errObj["data"])
 	}
+}
+
+func TestPermissionRequestEmitsRequiresActionStateUpdates(t *testing.T) {
+	writeToolCall := llm.ToolCall{
+		CallID: "call_write",
+		Name:   "write_file",
+		Input:  json.RawMessage(`{"path":"note.txt","content":"hello"}`),
+	}
+	t.Run("resumes running after user responds", func(t *testing.T) {
+		workspace := t.TempDir()
+		h := newHarness(t, scriptedModel(
+			toolCallStep(writeToolCall),
+			textStep("written"),
+		))
+		initializeHarness(t, h)
+		sessionID := createSession(t, h, 2, workspace, nil)
+		promptText(h, 3, sessionID, "write note")
+
+		trace := h.drain(func(map[string]any) string {
+			return permissionAllowOnce
+		})
+		if len(trace.permissions) != 1 {
+			t.Fatalf("permission requests = %d, want 1", len(trace.permissions))
+		}
+		assertStateSequence(t, trace.states(), []string{"running", "requires_action", "running", "idle"})
+	})
+
+	t.Run("goes directly to idle on cancel without spurious running", func(t *testing.T) {
+		workspace := t.TempDir()
+		h := newHarness(t, scriptedModel(
+			toolCallStep(writeToolCall),
+			textStep("should not run"),
+		))
+		initializeHarness(t, h)
+		sessionID := createSession(t, h, 2, workspace, nil)
+		promptText(h, 3, sessionID, "write note")
+
+		var states []string
+		canceled := false
+		for {
+			msg := h.next()
+			if msg["method"] == "session/request_permission" && !canceled {
+				canceled = true
+				h.write(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      4,
+					"method":  "session/cancel",
+					"params":  map[string]any{"sessionId": sessionID},
+				})
+				continue
+			}
+			if msg["method"] != "session/update" {
+				continue
+			}
+			params, _ := msg["params"].(map[string]any)
+			update, _ := params["update"].(map[string]any)
+			if update["sessionUpdate"] == "state_update" {
+				state, _ := update["state"].(string)
+				states = append(states, state)
+				if state == "idle" {
+					break
+				}
+			}
+		}
+		assertStateSequence(t, states, []string{"running", "requires_action", "idle"})
+	})
 }
