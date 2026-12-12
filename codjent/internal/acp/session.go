@@ -142,6 +142,7 @@ func (s *Server) resumeSession(ctx context.Context, raw json.RawMessage) (any, *
 		_ = mcpSession.close()
 		return nil, internalError(err)
 	}
+	sess.tasks.rehydrate(detail.Messages)
 
 	if existing != nil {
 		s.detachSession(params.SessionID)
@@ -244,6 +245,7 @@ func (s *Server) forkSession(ctx context.Context, raw json.RawMessage) (any, *rp
 		s.rollbackForkedThread(ctx, updated.ID)
 		return nil, internalError(err)
 	}
+	sess.tasks.rehydrate(source.Messages)
 	s.registerSession(sess)
 	s.logMCPStatuses("session/fork", statuses)
 	if mcpSession != nil && mcpSession.toolsErr != nil {

@@ -15,6 +15,7 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 - Bridge MCP URL-mode elicitations (`mode: "url"`) to ACP `elicitation/create` when the client advertises `capabilities.elicitation.url` (validating HTTP/HTTPS URIs and declining cleanly when unsupported).
 - Stream live ACP `terminal_update` and `terminal_output_chunk` frames (plus `type: "terminal"` tool-call anchors) for `execute_command` calls executed inside child subagents via `app.SessionSubagentConfig.ProcessObserver`.
 - Support client-initiated `terminal/cancel` over ACP for live root and child subagent terminals, advertising `capabilities.cancel` on running `terminal_update` frames, clearing it on exit, and enforcing per-session ownership (`-32602` for unknown, cross-session, or exited terminals).
+- Rehydrate `tools/task` state from persisted thread history on `session/resume` and `session/fork` (preserving sequential task IDs and statuses across restarts and compaction) and emit the current `plan_update` during `session/resume` replay.
 
 ### Changed
 

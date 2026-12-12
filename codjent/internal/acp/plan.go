@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/ijaidev/gojent/codjent/internal/app"
+	"github.com/ijaidev/gojent/core/llm"
 	"github.com/ijaidev/gojent/core/tool"
 	"github.com/ijaidev/gojent/tools/task"
 )
@@ -74,8 +75,10 @@ func validateTaskUpdateStatus(call tool.Call) error {
 
 // sessionTasks owns one session's Gojent task tracker and its tools.
 type sessionTasks struct {
-	tools []tool.Tool
-	list  tool.Tool
+	tools  []tool.Tool
+	create tool.Tool
+	list   tool.Tool
+	update tool.Tool
 }
 
 // newSessionTasks builds the task tools and wraps mutations so every create or
@@ -92,21 +95,86 @@ func newSessionTasks(s *Server, sess *session) (*sessionTasks, error) {
 		case "task_list":
 			tasks.list = candidate
 			tools[index] = &planNotifyingTool{Tool: candidate}
-		case "task_create", "task_update":
-			wrapped := &planNotifyingTool{
+		case "task_create":
+			tasks.create = candidate
+			tools[index] = &planNotifyingTool{
 				Tool: candidate,
 				notify: func() {
 					s.notifyPlanUpdate(sess)
 				},
 			}
-			if candidate.Spec().Name == "task_update" {
-				wrapped.validate = validateTaskUpdateStatus
+		case "task_update":
+			tasks.update = candidate
+			tools[index] = &planNotifyingTool{
+				Tool:     candidate,
+				validate: validateTaskUpdateStatus,
+				notify: func() {
+					s.notifyPlanUpdate(sess)
+				},
 			}
-			tools[index] = wrapped
 		}
 	}
 	tasks.tools = tools
 	return tasks, nil
+}
+
+// rehydrate replays previously completed task_create and task_update tool calls
+// from a persisted thread transcript so resumed and forked sessions keep the
+// exact task IDs and statuses recorded in history without emitting live
+// plan_update notifications during reconstruction.
+func (t *sessionTasks) rehydrate(messages []*app.Message) {
+	if t == nil || len(messages) == 0 {
+		return
+	}
+	results := toolResultsByCall(messages)
+	ctx := context.Background()
+	for _, message := range messages {
+		if message == nil || message.Payload.Role != llm.RoleAssistant {
+			continue
+		}
+		for _, part := range message.Payload.Content {
+			call, ok := part.(*llm.ToolCallPart)
+			if !ok || call.EffectiveKind() == llm.ToolKindServer {
+				continue
+			}
+			result, hasResult := results[call.CallID]
+			if !hasResult || result.CallID == "" ||
+				(result.Status != "" && result.Status != llm.ToolStatusCompleted) {
+				continue
+			}
+			toolCall := tool.Call{
+				ID:        call.CallID,
+				Name:      call.Name,
+				Arguments: call.Input,
+			}
+			switch call.Name {
+			case "task_create":
+				if t.create != nil {
+					_, _ = t.create.Execute(ctx, toolCall)
+				}
+			case "task_update":
+				if t.update != nil && validateTaskUpdateStatus(toolCall) == nil {
+					_, _ = t.update.Execute(ctx, toolCall)
+				}
+			}
+		}
+	}
+}
+
+// hasTasks reports whether the tracker currently holds at least one task.
+func (t *sessionTasks) hasTasks() bool {
+	if t == nil || t.list == nil {
+		return false
+	}
+	result, err := t.list.Execute(context.Background(), tool.Call{Name: "task_list"})
+	if err != nil {
+		return false
+	}
+	var listed task.ListTasksOutput
+	if err := json.Unmarshal([]byte(result.Text()), &listed); err != nil {
+		return false
+	}
+	return len(listed.Tasks) > 0
 }
 
 // notifyPlanUpdate publishes the tracker's complete current checklist. ACP

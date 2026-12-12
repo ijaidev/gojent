@@ -54,6 +54,9 @@ func (s *Server) replaySessionMessages(sess *session, parentSessionID string, me
 			s.replayAssistantMessage(sess, message, results, announced)
 		}
 	}
+	if parentSessionID == "" && sess.tasks != nil && sess.tasks.hasTasks() {
+		s.notifyPlanUpdate(sess)
+	}
 	s.notify("session/update", map[string]any{
 		"sessionId": sess.id,
 		"update": map[string]any{
