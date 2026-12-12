@@ -340,7 +340,7 @@ func TestTerminalCancelStopsBackgroundTerminalAndRejectsInvalidCalls(t *testing.
 		checkExit(h.next())
 	}
 
-	// Cancelling an already-exited terminal must return -32602.
+	// Canceling an already-exited terminal must return -32602.
 	afterExitResp, _ := h.call(8, "terminal/cancel", map[string]any{
 		"sessionId":  sessionID,
 		"terminalId": terminalID,

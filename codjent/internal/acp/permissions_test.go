@@ -130,9 +130,9 @@ func (h *harness) drainInteractive(respond func(permission map[string]any) strin
 	}
 }
 
-func (p *promptTrace) states() []string {
+func (t *promptTrace) states() []string {
 	var out []string
-	for _, update := range p.updates {
+	for _, update := range t.updates {
 		if update["sessionUpdate"] == "state_update" {
 			if state, ok := update["state"].(string); ok {
 				out = append(out, state)

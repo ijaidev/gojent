@@ -696,8 +696,15 @@ func (c *acpSubagent) flushAnnouncedTerminals() {
 	}
 	c.termMu.Lock()
 	defer c.termMu.Unlock()
-	for _, ev := range c.terminals.takeAnnounced() {
-		emitTerminalEvent(c.bridge.server, c.sessionID, &c.liveTerminals, ev)
+	events := c.terminals.takeAnnounced()
+	if len(events) == 0 {
+		return
+	}
+	if c.liveTerminals == nil {
+		c.liveTerminals = make(map[string]*terminalStream)
+	}
+	for _, ev := range events {
+		emitTerminalEvent(c.bridge.server, c.sessionID, c.liveTerminals, ev)
 	}
 }
 
@@ -707,8 +714,15 @@ func (c *acpSubagent) flushAllTerminals() {
 	}
 	c.termMu.Lock()
 	defer c.termMu.Unlock()
-	for _, ev := range c.terminals.takeAll() {
-		emitTerminalEvent(c.bridge.server, c.sessionID, &c.liveTerminals, ev)
+	events := c.terminals.takeAll()
+	if len(events) == 0 {
+		return
+	}
+	if c.liveTerminals == nil {
+		c.liveTerminals = make(map[string]*terminalStream)
+	}
+	for _, ev := range events {
+		emitTerminalEvent(c.bridge.server, c.sessionID, c.liveTerminals, ev)
 	}
 }
 

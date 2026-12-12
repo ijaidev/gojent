@@ -606,15 +606,16 @@ func (s *Server) cancelTerminal(raw json.RawMessage) (any, *rpcError) {
 	}
 
 	var err error
-	if rootSess != nil {
+	switch {
+	case rootSess != nil:
 		var dirs []string
 		if len(rootSess.roots) > 1 {
 			dirs = append(dirs, rootSess.roots[1:]...)
 		}
 		err = s.service.CancelProcess(rootSess.cwd, dirs, terminalID)
-	} else if child.bridge != nil && child.bridge.rootSess != nil && child.bridge.rootSess.subagents != nil {
+	case child.bridge != nil && child.bridge.rootSess != nil && child.bridge.rootSess.subagents != nil:
 		err = child.bridge.rootSess.subagents.CancelProcess(terminalID)
-	} else {
+	default:
 		err = app.ErrProcessNotRunning
 	}
 	if err != nil {

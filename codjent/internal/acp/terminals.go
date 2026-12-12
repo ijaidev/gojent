@@ -162,20 +162,23 @@ type terminalStream struct {
 
 // emitTerminals forwards buffered process events as ACP session updates.
 func (s *runStreamState) emitTerminals(events []app.ProcessEvent) {
+	if len(events) == 0 {
+		return
+	}
+	if s.liveTerminals == nil {
+		s.liveTerminals = make(map[string]*terminalStream)
+	}
 	for _, event := range events {
-		emitTerminalEvent(s.server, s.sessionID, &s.liveTerminals, event)
+		emitTerminalEvent(s.server, s.sessionID, s.liveTerminals, event)
 	}
 }
 
-func emitTerminalEvent(server *Server, sessionID string, live *map[string]*terminalStream, event app.ProcessEvent) {
+func emitTerminalEvent(server *Server, sessionID string, live map[string]*terminalStream, event app.ProcessEvent) {
 	callID := event.ToolCallID
 	if callID == "" {
 		return
 	}
-	if *live == nil {
-		*live = make(map[string]*terminalStream)
-	}
-	terminal := (*live)[callID]
+	terminal := live[callID]
 
 	switch event.Kind {
 	case exec.ProcessEventStart:
@@ -187,7 +190,7 @@ func emitTerminalEvent(server *Server, sessionID string, live *map[string]*termi
 			return
 		}
 		terminal = &terminalStream{id: event.ProcessID, started: true}
-		(*live)[callID] = terminal
+		live[callID] = terminal
 		server.registerLiveTerminal(sessionID, terminal.id)
 		server.notify("session/update", map[string]any{
 			"sessionId": sessionID,
