@@ -34,7 +34,6 @@ type Config struct {
 	Instructions       string
 	DefaultProvider    string
 	DefaultModel       string
-	DefaultAccessMode  AccessMode
 	MaxSteps           int
 	DisableAutoCompact bool
 }
@@ -50,7 +49,6 @@ type Service struct {
 
 	defaultProvider    string
 	defaultModel       string
-	defaultAccessMode  AccessMode
 	maxSteps           int
 	disableAutoCompact bool
 
@@ -145,14 +143,6 @@ func New(cfg Config) (*Service, error) {
 		}
 	}
 
-	accessMode := cfg.DefaultAccessMode
-	if accessMode == "" {
-		accessMode = DefaultAccessMode
-	}
-	if !accessMode.Valid() {
-		return nil, fmt.Errorf("%w: access mode %q", ErrInvalidInput, accessMode)
-	}
-
 	maxSteps := cfg.MaxSteps
 	if maxSteps <= 0 {
 		// The core treats zero as its own small default, so pass an
@@ -189,7 +179,6 @@ func New(cfg Config) (*Service, error) {
 		customInstructions: customInstructions,
 		defaultProvider:    defaultProvider,
 		defaultModel:       defaultModel,
-		defaultAccessMode:  accessMode,
 		maxSteps:           maxSteps,
 		disableAutoCompact: cfg.DisableAutoCompact,
 		ctx:                ctx,
@@ -253,14 +242,6 @@ func (s *Service) CreateThread(ctx context.Context, input CreateThreadInput) (*T
 			return nil, err
 		}
 	}
-	accessMode := input.AccessMode
-	if accessMode == "" {
-		accessMode = s.defaultAccessMode
-	}
-	if !accessMode.Valid() {
-		return nil, fmt.Errorf("%w: access mode %q", ErrInvalidInput, accessMode)
-	}
-
 	cwd, err := s.resolveCwd(input.Cwd)
 	if err != nil {
 		return nil, err
@@ -296,7 +277,6 @@ func (s *Service) CreateThread(ctx context.Context, input CreateThreadInput) (*T
 		Title:               title,
 		Provider:            providerID,
 		Model:               modelID,
-		AccessMode:          accessMode,
 		Cwd:                 cwd,
 		AdditionalDirs:      additionalDirs,
 		ReasoningLevel:      input.ReasoningLevel,
@@ -474,9 +454,6 @@ func (s *Service) prepareThreadUpdateLocked(ctx context.Context, id string, inpu
 	if input.Model != nil {
 		thread.Model = strings.TrimSpace(*input.Model)
 	}
-	if input.AccessMode != nil {
-		thread.AccessMode = *input.AccessMode
-	}
 	if input.Cwd != nil {
 		cwd, err := s.resolveCwd(*input.Cwd)
 		if err != nil {
@@ -510,9 +487,6 @@ func (s *Service) prepareThreadUpdateLocked(ctx context.Context, id string, inpu
 	}
 	if thread.Model == "" {
 		thread.Model = s.defaultModel
-	}
-	if !thread.AccessMode.Valid() {
-		return nil, false, fmt.Errorf("%w: access mode %q", ErrInvalidInput, thread.AccessMode)
 	}
 	if input.Provider == nil && input.Model == nil && thread.Provider == "" && thread.Model == "" && len(s.models.List()) == 0 {
 		// Keep an unconfigured ACP session editable while no providers exist.
@@ -698,6 +672,47 @@ func (s *Service) ReleaseWorkspace(ctx context.Context, workspace string, additi
 		return nil
 	}
 	return set.execTools.Close(ctx)
+}
+
+// CancelProcess accepts cancellation of one running managed process for the
+// given workspace root set. It validates that the process is still running and
+// triggers termination asynchronously; callers observe completion through the
+// process observer's exit event.
+func (s *Service) CancelProcess(workspace string, additionalDirs []string, processID string) error {
+	if s.isClosed() {
+		return ErrClosed
+	}
+	processID = strings.TrimSpace(processID)
+	if processID == "" {
+		return ErrProcessNotRunning
+	}
+	key := workspaceKey{
+		cwd:  filepath.Clean(workspace),
+		dirs: strings.Join(additionalDirs, "\x00"),
+	}
+	s.workspaceMu.Lock()
+	set := s.workspaces[key]
+	s.workspaceMu.Unlock()
+	if set == nil || set.execTools == nil {
+		return ErrProcessNotRunning
+	}
+	return cancelManagedProcess(set.execTools.Manager(), processID)
+}
+
+func cancelManagedProcess(manager *exec.Manager, processID string) error {
+	if manager == nil || processID == "" {
+		return ErrProcessNotRunning
+	}
+	snap, err := manager.Status(processID)
+	if err != nil || snap.Status != exec.ProcessRunning {
+		return ErrProcessNotRunning
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, _, _ = manager.Kill(ctx, processID, exec.SignalTerm, 0)
+	}()
+	return nil
 }
 
 // Close cancels active runs, waits for them to stop, and closes the store.

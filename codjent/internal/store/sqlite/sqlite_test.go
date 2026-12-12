@@ -40,13 +40,12 @@ func newTestStore(t *testing.T) (store *Store, path string) {
 func testThread() *app.Thread {
 	now := time.Date(2026, 10, 21, 12, 0, 0, 123, time.UTC)
 	return &app.Thread{
-		ID:         "th_test",
-		Title:      "Test thread",
-		Provider:   "google",
-		Model:      "gemini-3.8-flash",
-		AccessMode: app.AccessAsk,
-		CreatedAt:  now,
-		UpdatedAt:  now,
+		ID:        "th_test",
+		Title:     "Test thread",
+		Provider:  "google",
+		Model:     "gemini-3.8-flash",
+		CreatedAt: now,
+		UpdatedAt: now,
 	}
 }
 
@@ -66,9 +65,6 @@ func TestThreadLifecycle(t *testing.T) {
 	if got.ID != thread.ID || got.Title != thread.Title || got.Provider != thread.Provider || got.Model != thread.Model {
 		t.Fatalf("GetThread = %+v, want %+v", got, thread)
 	}
-	if got.AccessMode != app.AccessAsk {
-		t.Fatalf("AccessMode = %q, want %q", got.AccessMode, app.AccessAsk)
-	}
 	if !got.CreatedAt.Equal(thread.CreatedAt) {
 		t.Fatalf("CreatedAt = %v, want %v", got.CreatedAt, thread.CreatedAt)
 	}
@@ -83,7 +79,6 @@ func TestThreadLifecycle(t *testing.T) {
 
 	updated := time.Now().UTC()
 	thread.Title = "Renamed"
-	thread.AccessMode = app.AccessFull
 	thread.AdditionalDirs = []string{"/workspace/extra"}
 	thread.UpdatedAt = updated
 	if err := store.UpdateThread(ctx, thread); err != nil {
@@ -93,7 +88,7 @@ func TestThreadLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetThread after update: %v", err)
 	}
-	if got.Title != "Renamed" || got.AccessMode != app.AccessFull {
+	if got.Title != "Renamed" {
 		t.Fatalf("updated thread = %+v", got)
 	}
 	if len(got.AdditionalDirs) != 1 || got.AdditionalDirs[0] != "/workspace/extra" {
@@ -189,73 +184,6 @@ func TestMessageLifecycle(t *testing.T) {
 	}
 	if len(messages) != 0 {
 		t.Fatalf("messages after cascade delete = %+v", messages)
-	}
-}
-
-func TestReplaceMessagesAtomic(t *testing.T) {
-	store, _ := newTestStore(t)
-	ctx := context.Background()
-	thread := testThread()
-	if err := store.CreateThread(ctx, thread); err != nil {
-		t.Fatalf("CreateThread: %v", err)
-	}
-
-	old := &app.Message{
-		ID:        "msg_old",
-		ThreadID:  thread.ID,
-		Payload:   llm.UserMessage("old context"),
-		CreatedAt: time.Now().UTC(),
-	}
-	if err := store.AppendMessages(ctx, old); err != nil {
-		t.Fatalf("AppendMessages: %v", err)
-	}
-
-	summary := &app.Message{
-		ID:        "msg_summary",
-		ThreadID:  thread.ID,
-		Payload:   llm.UserMessage("compacted summary"),
-		CreatedAt: time.Now().UTC().Add(time.Second),
-	}
-	if err := store.ReplaceMessages(ctx, thread.ID, summary); err != nil {
-		t.Fatalf("ReplaceMessages: %v", err)
-	}
-	messages, err := store.ListMessages(ctx, thread.ID)
-	if err != nil {
-		t.Fatalf("ListMessages: %v", err)
-	}
-	if len(messages) != 1 || messages[0].ID != summary.ID || messages[0].Text() != "compacted summary" {
-		t.Fatalf("messages after replace = %+v", messages)
-	}
-
-	// An invalid replacement rolls back the delete, leaving the summary.
-	invalid := &app.Message{
-		ID:       "msg_invalid",
-		ThreadID: thread.ID,
-		Payload:  llm.Message{Role: llm.RoleUser},
-	}
-	if err := store.ReplaceMessages(ctx, thread.ID, invalid); !errors.Is(err, app.ErrInvalidInput) {
-		t.Fatalf("invalid ReplaceMessages error = %v", err)
-	}
-	messages, err = store.ListMessages(ctx, thread.ID)
-	if err != nil {
-		t.Fatalf("ListMessages after rollback: %v", err)
-	}
-	if len(messages) != 1 || messages[0].ID != summary.ID {
-		t.Fatalf("messages after rolled-back replace = %+v", messages)
-	}
-
-	if err := store.ReplaceMessages(ctx, thread.ID); !errors.Is(err, app.ErrInvalidInput) {
-		t.Fatalf("empty ReplaceMessages error = %v", err)
-	}
-	if err := store.ReplaceMessages(ctx, "missing", summary); !errors.Is(err, app.ErrThreadNotFound) {
-		t.Fatalf("missing ReplaceMessages error = %v", err)
-	}
-	updated, err := store.GetThread(ctx, thread.ID)
-	if err != nil {
-		t.Fatalf("GetThread: %v", err)
-	}
-	if !updated.UpdatedAt.After(thread.UpdatedAt) {
-		t.Fatalf("UpdatedAt = %v, want after %v", updated.UpdatedAt, thread.UpdatedAt)
 	}
 }
 
@@ -615,8 +543,7 @@ CREATE TABLE providers (
 	if err != nil {
 		t.Fatalf("GetThread: %v", err)
 	}
-	if thread.Title != "Legacy thread" || thread.Provider != "google" || thread.Model != "gemini-3.8-flash" ||
-		thread.AccessMode != app.AccessAsk {
+	if thread.Title != "Legacy thread" || thread.Provider != "google" || thread.Model != "gemini-3.8-flash" {
 		t.Fatalf("legacy thread = %+v", thread)
 	}
 	if thread.Cwd != "" || thread.ReasoningLevel != "" || thread.CollaborationMode != app.CollaborationDefault {
@@ -1004,7 +931,6 @@ CREATE TABLE messages (
 		Title:               "Child Worker",
 		Provider:            "mock",
 		Model:               "mock-1",
-		AccessMode:          app.AccessAsk,
 		Cwd:                 "/work/root",
 		CollaborationMode:   app.CollaborationDefault,
 		ParentThreadID:      "th_root",
@@ -1023,7 +949,6 @@ CREATE TABLE messages (
 		Title:               "Grandchild Explorer",
 		Provider:            "mock",
 		Model:               "mock-1",
-		AccessMode:          app.AccessAsk,
 		Cwd:                 "/work/root",
 		CollaborationMode:   app.CollaborationDefault,
 		ParentThreadID:      "th_child",
@@ -1130,7 +1055,6 @@ func TestCreateThreadFailsClosedWhenParentMissing(t *testing.T) {
 		Title:          "Orphan child",
 		Provider:       "google",
 		Model:          "gemini-3.8-flash",
-		AccessMode:     app.AccessAsk,
 		ParentThreadID: "th_deleted_parent",
 		CreatedAt:      now,
 		UpdatedAt:      now,
@@ -1268,18 +1192,5 @@ func TestCompactionCheckpointsLifecycleAndMigration(t *testing.T) {
 	}
 	if _, ok, err := store.LoadCheckpoint(ctx, session.Session{ID: clone.ID}); err != nil || !ok {
 		t.Fatalf("clone checkpoint after parent delete = (_, %v, %v), want ok=true", ok, err)
-	}
-
-	// ReplaceMessages clears any stale checkpoint in the same transaction.
-	if err := store.ReplaceMessages(ctx, clone.ID, &app.Message{
-		ID:        "msg_replaced",
-		ThreadID:  clone.ID,
-		Payload:   llm.UserMessage("replaced"),
-		CreatedAt: time.Now().UTC(),
-	}); err != nil {
-		t.Fatalf("ReplaceMessages: %v", err)
-	}
-	if _, ok, err := store.LoadCheckpoint(ctx, session.Session{ID: clone.ID}); err != nil || ok {
-		t.Fatalf("LoadCheckpoint after ReplaceMessages = (_, %v, %v), want (_, false, nil)", ok, err)
 	}
 }

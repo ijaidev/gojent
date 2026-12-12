@@ -97,7 +97,6 @@ func newService(ctx context.Context, cfg config.Config) (*app.Service, *catalog.
 		Workspace:          cfg.Workspace,
 		DefaultProvider:    cfg.Provider,
 		DefaultModel:       cfg.Model,
-		DefaultAccessMode:  cfg.AccessMode,
 		MaxSteps:           cfg.MaxSteps,
 		DisableAutoCompact: !cfg.AutoCompact,
 	})

@@ -2,8 +2,10 @@ package acp
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -323,20 +325,316 @@ func (sess *session) completedDiff(record *toolCallRecord) []map[string]any {
 	return diffContent(record.file, record.newText)
 }
 
-// diffContent renders one ACP diff block for a captured file change.
+// diffContent renders one ACP v2 diff block for a captured file change.
 func diffContent(snapshot *fileSnapshot, newText *string) []map[string]any {
 	if snapshot == nil || snapshot.path == "" || newText == nil {
 		return nil
 	}
-	block := map[string]any{
-		"type":    "diff",
-		"path":    snapshot.path,
-		"newText": *newText,
-	}
+	operation := "add"
 	if snapshot.oldText != nil {
-		block["oldText"] = *snapshot.oldText
+		operation = "modify"
+	}
+	block := map[string]any{
+		"type": "diff",
+		"changes": []map[string]any{{
+			"operation": operation,
+			"path":      snapshot.path,
+			"fileType":  "text",
+		}},
+	}
+	if patch := formatGitPatch(snapshot.path, snapshot.oldText, *newText); patch != "" {
+		block["patch"] = map[string]any{
+			"format": "git_patch",
+			"text":   patch,
+		}
 	}
 	return []map[string]any{block}
+}
+
+const (
+	diffContextLines = 3
+	maxLCSCells      = 250_000
+)
+
+type diffOp uint8
+
+const (
+	diffEqual diffOp = iota
+	diffDelete
+	diffInsert
+)
+
+type diffLine struct {
+	op       diffOp
+	text     string
+	oldIndex int
+	newIndex int
+}
+
+// formatGitPatch builds an ACP v2 git_patch section using native absolute paths
+// without Git's a/ or b/ prefixes.
+func formatGitPatch(path string, oldText *string, newText string) string {
+	quotedPath := quoteGitPatchPath(path)
+	if oldText == nil {
+		newLines, newTrailing := splitDiffLines(newText)
+		var out strings.Builder
+		fmt.Fprintf(&out, "diff --git %s %s\n", quotedPath, quotedPath)
+		out.WriteString("new file mode 100644\n")
+		out.WriteString("--- /dev/null\n")
+		fmt.Fprintf(&out, "+++ %s\n", quotedPath)
+		if len(newLines) > 0 {
+			fmt.Fprintf(&out, "@@ -0,0 +%s @@\n", formatHunkRange(1, len(newLines)))
+			for _, line := range newLines {
+				out.WriteByte('+')
+				out.WriteString(line)
+				out.WriteByte('\n')
+			}
+			if !newTrailing {
+				out.WriteString("\\ No newline at end of file\n")
+			}
+		}
+		return out.String()
+	}
+	if *oldText == newText {
+		return ""
+	}
+
+	oldLines, oldTrailing := splitDiffLines(*oldText)
+	newLines, newTrailing := splitDiffLines(newText)
+	edits := computeDiffEdits(oldLines, newLines)
+
+	var out strings.Builder
+	fmt.Fprintf(&out, "diff --git %s %s\n", quotedPath, quotedPath)
+	fmt.Fprintf(&out, "--- %s\n", quotedPath)
+	fmt.Fprintf(&out, "+++ %s\n", quotedPath)
+	writeUnifiedHunks(&out, edits, len(oldLines), oldTrailing, len(newLines), newTrailing)
+	return out.String()
+}
+
+func splitDiffLines(text string) (lines []string, trailingNewline bool) {
+	if text == "" {
+		return nil, false
+	}
+	trailingNewline = strings.HasSuffix(text, "\n")
+	if trailingNewline {
+		text = text[:len(text)-1]
+	}
+	return strings.Split(text, "\n"), trailingNewline
+}
+
+func computeDiffEdits(oldLines, newLines []string) []diffLine {
+	prefix := 0
+	for prefix < len(oldLines) && prefix < len(newLines) && oldLines[prefix] == newLines[prefix] {
+		prefix++
+	}
+	oldEnd := len(oldLines)
+	newEnd := len(newLines)
+	for oldEnd > prefix && newEnd > prefix && oldLines[oldEnd-1] == newLines[newEnd-1] {
+		oldEnd--
+		newEnd--
+	}
+
+	edits := make([]diffLine, 0, len(oldLines)+len(newLines))
+	for i := 0; i < prefix; i++ {
+		edits = append(edits, diffLine{op: diffEqual, text: oldLines[i], oldIndex: i, newIndex: i})
+	}
+
+	midOld := oldLines[prefix:oldEnd]
+	midNew := newLines[prefix:newEnd]
+	if len(midOld)*len(midNew) <= maxLCSCells {
+		edits = append(edits, lcsDiffEdits(midOld, midNew, prefix, prefix)...)
+	} else {
+		for i, line := range midOld {
+			edits = append(edits, diffLine{op: diffDelete, text: line, oldIndex: prefix + i, newIndex: -1})
+		}
+		for i, line := range midNew {
+			edits = append(edits, diffLine{op: diffInsert, text: line, oldIndex: -1, newIndex: prefix + i})
+		}
+	}
+
+	for i := 0; i < len(oldLines)-oldEnd; i++ {
+		edits = append(edits, diffLine{
+			op:       diffEqual,
+			text:     oldLines[oldEnd+i],
+			oldIndex: oldEnd + i,
+			newIndex: newEnd + i,
+		})
+	}
+	return edits
+}
+
+func lcsDiffEdits(oldLines, newLines []string, oldOffset, newOffset int) []diffLine {
+	m, n := len(oldLines), len(newLines)
+	if m == 0 && n == 0 {
+		return nil
+	}
+	dp := make([]int, (m+1)*(n+1))
+	stride := n + 1
+	for i := m - 1; i >= 0; i-- {
+		for j := n - 1; j >= 0; j-- {
+			switch {
+			case oldLines[i] == newLines[j]:
+				dp[i*stride+j] = dp[(i+1)*stride+(j+1)] + 1
+			case dp[(i+1)*stride+j] >= dp[i*stride+(j+1)]:
+				dp[i*stride+j] = dp[(i+1)*stride+j]
+			default:
+				dp[i*stride+j] = dp[i*stride+(j+1)]
+			}
+		}
+	}
+
+	edits := make([]diffLine, 0, m+n)
+	i, j := 0, 0
+	for i < m || j < n {
+		switch {
+		case i < m && j < n && oldLines[i] == newLines[j]:
+			edits = append(edits, diffLine{op: diffEqual, text: oldLines[i], oldIndex: oldOffset + i, newIndex: newOffset + j})
+			i++
+			j++
+		case i < m && (j == n || dp[(i+1)*stride+j] >= dp[i*stride+(j+1)]):
+			edits = append(edits, diffLine{op: diffDelete, text: oldLines[i], oldIndex: oldOffset + i, newIndex: -1})
+			i++
+		default:
+			edits = append(edits, diffLine{op: diffInsert, text: newLines[j], oldIndex: -1, newIndex: newOffset + j})
+			j++
+		}
+	}
+	return edits
+}
+
+func writeUnifiedHunks(out *strings.Builder, edits []diffLine, oldTotal int, oldTrailing bool, newTotal int, newTrailing bool) {
+	equalEOFChanged := func(item diffLine) (oldHasNewline, newHasNewline, changed bool) {
+		oldHasNewline = item.oldIndex != oldTotal-1 || oldTrailing
+		newHasNewline = item.newIndex != newTotal-1 || newTrailing
+		return oldHasNewline, newHasNewline, oldHasNewline != newHasNewline
+	}
+
+	type span struct{ start, end int }
+	var hunks []span
+	for idx, edit := range edits {
+		changed := edit.op != diffEqual
+		if !changed {
+			_, _, changed = equalEOFChanged(edit)
+		}
+		if !changed {
+			continue
+		}
+		start := max(0, idx-diffContextLines)
+		end := min(len(edits), idx+diffContextLines+1)
+		if len(hunks) > 0 && start <= hunks[len(hunks)-1].end {
+			hunks[len(hunks)-1].end = max(hunks[len(hunks)-1].end, end)
+		} else {
+			hunks = append(hunks, span{start: start, end: end})
+		}
+	}
+
+	for _, hunk := range hunks {
+		slice := edits[hunk.start:hunk.end]
+		oldStart, oldCount := 0, 0
+		newStart, newCount := 0, 0
+		for _, item := range slice {
+			if item.op != diffInsert {
+				if oldCount == 0 {
+					oldStart = item.oldIndex + 1
+				}
+				oldCount++
+			}
+			if item.op != diffDelete {
+				if newCount == 0 {
+					newStart = item.newIndex + 1
+				}
+				newCount++
+			}
+		}
+		fmt.Fprintf(out, "@@ -%s +%s @@\n", formatHunkRange(oldStart, oldCount), formatHunkRange(newStart, newCount))
+		for _, item := range slice {
+			switch item.op {
+			case diffEqual:
+				oldHasNewline, newHasNewline, eofChanged := equalEOFChanged(item)
+				if eofChanged {
+					out.WriteByte('-')
+					out.WriteString(item.text)
+					out.WriteByte('\n')
+					if !oldHasNewline {
+						out.WriteString("\\ No newline at end of file\n")
+					}
+					out.WriteByte('+')
+					out.WriteString(item.text)
+					out.WriteByte('\n')
+					if !newHasNewline {
+						out.WriteString("\\ No newline at end of file\n")
+					}
+					continue
+				}
+				out.WriteByte(' ')
+				out.WriteString(item.text)
+				out.WriteByte('\n')
+				if !oldHasNewline {
+					out.WriteString("\\ No newline at end of file\n")
+				}
+			case diffDelete:
+				out.WriteByte('-')
+				out.WriteString(item.text)
+				out.WriteByte('\n')
+				if item.oldIndex == oldTotal-1 && !oldTrailing {
+					out.WriteString("\\ No newline at end of file\n")
+				}
+			case diffInsert:
+				out.WriteByte('+')
+				out.WriteString(item.text)
+				out.WriteByte('\n')
+				if item.newIndex == newTotal-1 && !newTrailing {
+					out.WriteString("\\ No newline at end of file\n")
+				}
+			}
+		}
+	}
+}
+
+func formatHunkRange(start, count int) string {
+	if count == 1 {
+		return strconv.Itoa(start)
+	}
+	return fmt.Sprintf("%d,%d", start, count)
+}
+
+func quoteGitPatchPath(path string) string {
+	needsQuote := false
+	for i := 0; i < len(path); i++ {
+		c := path[i]
+		if c <= 0x20 || c == 0x7f || c == '"' || c == '\\' {
+			needsQuote = true
+			break
+		}
+	}
+	if !needsQuote {
+		return path
+	}
+	var out strings.Builder
+	out.WriteByte('"')
+	for i := 0; i < len(path); i++ {
+		c := path[i]
+		switch c {
+		case '\\':
+			out.WriteString(`\\`)
+		case '"':
+			out.WriteString(`\"`)
+		case '\n':
+			out.WriteString(`\n`)
+		case '\r':
+			out.WriteString(`\r`)
+		case '\t':
+			out.WriteString(`\t`)
+		default:
+			if c < 0x20 || c == 0x7f {
+				fmt.Fprintf(&out, "\\%03o", c)
+			} else {
+				out.WriteByte(c)
+			}
+		}
+	}
+	out.WriteByte('"')
+	return out.String()
 }
 
 func snapshottedText(snapshot *fileSnapshot, name string, arguments map[string]any) *string {

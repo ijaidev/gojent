@@ -36,8 +36,8 @@ models.
 - `execute_command` supports background execution: long-running foreground
   commands are promoted to the background, and `background: true` starts
   immediately.
-- Per-thread provider, model, access mode, workspace, reasoning level, and
-  collaboration mode.
+- Per-thread provider, model, workspace, reasoning level, and collaboration
+  mode.
 - Canceled and failed runs persist partial assistant text and tool results, and
   unfinished tool calls are closed with an interrupted result.
 
@@ -81,8 +81,8 @@ Diagnostics are written to stderr; stdout carries protocol frames only. The
 server supports `initialize`, `session/new` (including `cwd`,
 `additionalDirectories`, `mcpServers`, and per-session `configOptions`),
 `session/set_config_option`, `session/prompt` (text, PNG/JPEG/WebP images,
-resources, and resource links), `session/cancel`, `session/list`,
-`session/resume` (with `replayFrom: "start"`), `session/fork`,
+resources, and resource links), `session/cancel`, `terminal/cancel`,
+`session/list`, `session/resume` (with `replayFrom: "start"`), `session/fork`,
 `session/delete`, and `session/close`.
 
 Enabled providers and their chosen models configured in the `codjent` TUI are
@@ -92,8 +92,7 @@ does not expose `providers/*` methods.
 
 `session/new` connects client-supplied stdio and Streamable HTTP MCP servers,
 registers their tools, appends server instructions, and reports MCP identity
-metadata on tool calls. Failed optional MCP servers emit `notice` warnings when
-the client advertises `capabilities.session.notices`.
+metadata on tool calls. Failed optional MCP servers emit `notice` warnings.
 
 `session/new` and `session/resume` advertise `compact` and workspace skills
 (`<root>/.agents/skills/*/SKILL.md`) via `available_commands_update`. Every
@@ -117,7 +116,6 @@ keeps full raw conversation history.
 | `CODJENT_PROVIDER` | first runnable provider | Default provider ID for new threads |
 | `CODJENT_MODEL` | provider default | Default model ID for new threads |
 | `CODJENT_GOOGLE_MODELS` | unset | Google model IDs used when seeding a Google provider on first run |
-| `CODJENT_ACCESS_MODE` | `ask` | `ask` or `full` |
 | `CODJENT_MAX_STEPS` | `0` (unlimited) | ReAct step limit per run |
 | `CODJENT_AUTO_COMPACT` | `true` | Enable automatic mid-run context compaction (`--auto-compact`) |
 

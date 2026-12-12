@@ -590,20 +590,17 @@ func TestReplayMapsToolResultsAndImages(t *testing.T) {
 	resultOf(t, response)
 	updates := sessionUpdates(notifications)
 	var call map[string]any
-	sawResult := false
+	callUpdates := 0
 	for _, update := range updates {
 		switch update["sessionUpdate"] {
 		case "user_message":
 			if update["messageId"] != messageID {
 				t.Fatalf("replayed prompt ID = %v, want %q", update["messageId"], messageID)
 			}
-		case "tool_call":
-			if update["toolCallId"] == "call_edit" {
-				call = update
-			}
 		case "tool_call_update":
 			if update["toolCallId"] == "call_edit" {
-				sawResult = true
+				call = update
+				callUpdates++
 			}
 		}
 	}
@@ -614,8 +611,8 @@ func TestReplayMapsToolResultsAndImages(t *testing.T) {
 		t.Fatalf("replayed tool status = %v", call["status"])
 	}
 	content, _ := call["content"].([]any)
-	if len(content) != 1 || sawResult {
-		t.Fatalf("replayed tool content = %v, separate update = %t", content, sawResult)
+	if len(content) != 1 || callUpdates != 1 {
+		t.Fatalf("replayed tool content = %v, updates = %d", content, callUpdates)
 	}
 	if title, _ := call["title"].(string); !strings.Contains(title, "note.txt") {
 		t.Fatalf("replayed tool title = %q", title)

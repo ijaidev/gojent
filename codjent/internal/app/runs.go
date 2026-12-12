@@ -23,43 +23,26 @@ type RunStatus string
 
 // Run lifecycle states.
 const (
-	RunStarting        RunStatus = "starting"
-	RunRunning         RunStatus = "running"
-	RunWaitingApproval RunStatus = "waiting_approval"
-	RunCompleted       RunStatus = "completed"
-	RunFailed          RunStatus = "failed"
-	RunCanceled        RunStatus = "canceled"
+	RunStarting  RunStatus = "starting"
+	RunRunning   RunStatus = "running"
+	RunCompleted RunStatus = "completed"
+	RunFailed    RunStatus = "failed"
+	RunCanceled  RunStatus = "canceled"
 )
 
-// PendingApproval is a tool call waiting for an allow/deny decision.
-type PendingApproval struct {
-	ID         string    `json:"id"`
-	ToolCallID string    `json:"tool_call_id"`
-	ToolName   string    `json:"tool_name"`
-	Arguments  string    `json:"arguments"`
-	CreatedAt  time.Time `json:"created_at"`
-}
-
-// ApprovalDecision is the client's response to a pending approval.
-type ApprovalDecision struct {
-	Allow bool   `json:"allow"`
-	Note  string `json:"note,omitempty"`
-}
-
-// RunInfo is the API-facing snapshot of a run.
+// RunInfo is the snapshot of a run.
 type RunInfo struct {
-	ID              string           `json:"id"`
-	ThreadID        string           `json:"thread_id"`
-	MessageID       string           `json:"message_id,omitempty"`
-	Status          RunStatus        `json:"status"`
-	Error           string           `json:"error,omitempty"`
-	PendingApproval *PendingApproval `json:"pending_approval,omitempty"`
-	Usage           llm.Usage        `json:"usage"`
-	CreatedAt       time.Time        `json:"created_at"`
-	UpdatedAt       time.Time        `json:"updated_at"`
+	ID        string    `json:"id"`
+	ThreadID  string    `json:"thread_id"`
+	MessageID string    `json:"message_id,omitempty"`
+	Status    RunStatus `json:"status"`
+	Error     string    `json:"error,omitempty"`
+	Usage     llm.Usage `json:"usage"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 	// ThreadTitle and ThreadUpdatedAt mirror the persisted thread when the run
-	// starts. They are transport-internal so ACP can announce an auto-generated
-	// title without a second store read, and are not part of the HTTP JSON.
+	// starts so ACP can announce an auto-generated title without a second store
+	// read.
 	ThreadTitle     string    `json:"-"`
 	ThreadUpdatedAt time.Time `json:"-"`
 }
@@ -83,7 +66,6 @@ type run struct {
 	mu        sync.Mutex
 	status    RunStatus
 	err       error
-	pending   *pendingApproval
 	usage     llm.Usage
 	createdAt time.Time
 	updatedAt time.Time
@@ -91,11 +73,6 @@ type run struct {
 	// reads the shared thread pointer while StartMessageWith updates it.
 	threadTitle     string
 	threadUpdatedAt time.Time
-}
-
-type pendingApproval struct {
-	request  PendingApproval
-	decision chan ApprovalDecision
 }
 
 func newRun(ctx context.Context, thread *Thread, history []*Message, user *Message) *run {
@@ -136,10 +113,6 @@ func (r *run) info() *RunInfo {
 	if r.err != nil {
 		info.Error = r.err.Error()
 	}
-	if r.pending != nil {
-		pending := r.pending.request
-		info.PendingApproval = &pending
-	}
 	if r.user != nil {
 		info.MessageID = r.user.ID
 	}
@@ -165,7 +138,6 @@ func (r *run) finish(status RunStatus, err error) bool {
 	}
 	r.status = status
 	r.err = err
-	r.pending = nil
 	r.updatedAt = nowUTC()
 	return true
 }
@@ -183,7 +155,6 @@ func (r *run) complete(resp *agent.Response, messageIDs []string) {
 	r.status = RunCompleted
 	r.usage = resp.Usage
 	r.err = nil
-	r.pending = nil
 	r.updatedAt = nowUTC()
 	r.mu.Unlock()
 
@@ -212,69 +183,6 @@ func (r *run) terminal() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.terminalLocked()
-}
-
-func (r *run) resolveApproval(approvalID string, decision ApprovalDecision) error {
-	r.mu.Lock()
-	if r.status != RunWaitingApproval {
-		r.mu.Unlock()
-		return ErrRunFinished
-	}
-	pending := r.pending
-	if pending == nil || pending.request.ID != approvalID {
-		r.mu.Unlock()
-		return ErrApprovalNotFound
-	}
-	r.pending = nil
-	r.mu.Unlock()
-
-	pending.decision <- decision
-	return nil
-}
-
-func (r *run) awaitApproval(ctx context.Context, req PendingApproval) (ApprovalDecision, error) {
-	pending := &pendingApproval{
-		request:  req,
-		decision: make(chan ApprovalDecision, 1),
-	}
-
-	r.mu.Lock()
-	r.pending = pending
-	r.status = RunWaitingApproval
-	r.updatedAt = nowUTC()
-	r.mu.Unlock()
-
-	r.emit(EventApprovalRequired, ApprovalRequiredEvent{Approval: req})
-
-	select {
-	case decision := <-pending.decision:
-		r.mu.Lock()
-		if r.pending == pending {
-			r.pending = nil
-		}
-		r.status = RunRunning
-		r.updatedAt = nowUTC()
-		r.mu.Unlock()
-		r.emit(EventApprovalResolved, ApprovalResolvedEvent{
-			ApprovalID: req.ID,
-			Allow:      decision.Allow,
-			Note:       decision.Note,
-		})
-		return decision, nil
-	case <-ctx.Done():
-		r.mu.Lock()
-		if r.pending == pending {
-			r.pending = nil
-		}
-		r.updatedAt = nowUTC()
-		r.mu.Unlock()
-		r.emit(EventApprovalResolved, ApprovalResolvedEvent{
-			ApprovalID: req.ID,
-			Allow:      false,
-			Note:       "run canceled",
-		})
-		return ApprovalDecision{}, ctx.Err()
-	}
 }
 
 func (r *run) subscribe(after int64) (backlog []Event, live <-chan Event, cancel func()) {
@@ -678,10 +586,9 @@ func (s *Service) execute(r *run) {
 
 	r.setStatus(RunRunning)
 	r.emit(EventRunStarted, RunStartedEvent{
-		ThreadID:   r.thread.ID,
-		Provider:   r.thread.Provider,
-		Model:      r.thread.Model,
-		AccessMode: r.thread.AccessMode,
+		ThreadID: r.thread.ID,
+		Provider: r.thread.Provider,
+		Model:    r.thread.Model,
 	})
 
 	model, err := s.models.NewModel(r.ctx, r.thread.Provider, r.thread.Model)
@@ -948,30 +855,12 @@ func (s *Service) beforeTool(r *run, ctx context.Context, req *agent.ToolRequest
 		return agent.Deny, nil
 	}
 
-	if r.thread.AccessMode == AccessFull || !requiresApprovalForCall(subagents, call.Name, arguments) {
-		return agent.Allow, nil
-	}
-
-	decision, err := r.awaitApproval(ctx, PendingApproval{
-		ID:         newID("apr"),
-		ToolCallID: call.ID,
-		ToolName:   call.Name,
-		Arguments:  arguments,
-		CreatedAt:  nowUTC(),
-	})
-	if err != nil {
-		return agent.Deny, fmt.Errorf("approval interrupted: %w", err)
-	}
-	if !decision.Allow {
-		message := fmt.Sprintf("tool %q denied by user", call.Name)
-		if decision.Note != "" {
-			message += ": " + decision.Note
-		}
+	if isMutatingTool(subagents, call.Name, arguments) || call.Name == "subagent_cancel" {
 		r.emit(EventToolResult, ToolResultEvent{
 			Index:   call.Index,
 			ID:      call.ID,
 			Name:    call.Name,
-			Error:   message,
+			Error:   fmt.Sprintf("tool %q denied: no approval handler configured", call.Name),
 			Skipped: true,
 		})
 		return agent.Deny, nil
@@ -1194,20 +1083,6 @@ func presetModelSupportsReasoning(wireProvider, modelID string) bool {
 	return false
 }
 
-func requiresApproval(toolName string) bool {
-	return toolName == "execute_command" || toolName == "kill_process" || toolName == "subagent_cancel"
-}
-
-func requiresApprovalForCall(subagents *SessionSubagents, toolName, rawArguments string) bool {
-	if requiresApproval(toolName) {
-		return true
-	}
-	if toolName == "subagent_spawn" || toolName == "subagent_send" {
-		return SubagentToolMutates(subagents, toolName, rawArguments)
-	}
-	return false
-}
-
 // GetRun returns a snapshot of a run.
 func (s *Service) GetRun(runID string) (*RunInfo, error) {
 	s.mu.RLock()
@@ -1217,17 +1092,6 @@ func (s *Service) GetRun(runID string) (*RunInfo, error) {
 		return nil, ErrRunNotFound
 	}
 	return r.info(), nil
-}
-
-// ResolveApproval resolves a pending tool approval.
-func (s *Service) ResolveApproval(runID, approvalID string, decision ApprovalDecision) error {
-	s.mu.RLock()
-	r := s.runs[runID]
-	s.mu.RUnlock()
-	if r == nil {
-		return ErrRunNotFound
-	}
-	return r.resolveApproval(approvalID, decision)
 }
 
 // CancelRun cancels an active run.

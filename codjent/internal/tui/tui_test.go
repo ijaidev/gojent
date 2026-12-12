@@ -328,13 +328,12 @@ func TestInUseProviderBlocksDeleteAndDisable(t *testing.T) {
 
 	now := time.Now().UTC()
 	if err := store.CreateThread(context.Background(), &app.Thread{
-		ID:         "th_1",
-		Title:      "Pinned thread",
-		Provider:   inUseCfg.ID,
-		Model:      "gpt-5",
-		AccessMode: app.AccessAsk,
-		CreatedAt:  now,
-		UpdatedAt:  now,
+		ID:        "th_1",
+		Title:     "Pinned thread",
+		Provider:  inUseCfg.ID,
+		Model:     "gpt-5",
+		CreatedAt: now,
+		UpdatedAt: now,
 	}); err != nil {
 		t.Fatalf("CreateThread: %v", err)
 	}

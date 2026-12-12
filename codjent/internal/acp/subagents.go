@@ -86,9 +86,11 @@ type subagentBridge struct {
 	rootSess *session
 
 	mu        sync.Mutex
+	closed    bool
 	children  map[string]*acpSubagent
 	bySession map[string]*acpSubagent
 	callRefs  map[string][]string
+	pumpWG    sync.WaitGroup
 }
 
 type acpSubagent struct {
@@ -97,6 +99,10 @@ type acpSubagent struct {
 	sessionID       string
 	parentSessionID string
 	acpSess         *session
+	terminals       *runTerminals
+
+	termMu        sync.Mutex
+	liveTerminals map[string]*terminalStream
 
 	mu              sync.Mutex
 	title           string
@@ -106,6 +112,7 @@ type acpSubagent struct {
 	turn            int
 	idleSentForTurn int
 	running         bool
+	waitingAction   int
 	text            streamTextReducer
 	thinking        streamTextReducer
 	permissions     *runPermissions
@@ -225,6 +232,7 @@ func (b *subagentBridge) handleCreated(ev subagent.Event) {
 		sessionID:       ev.SessionID,
 		parentSessionID: parentSessionID,
 		acpSess:         childACP,
+		terminals:       newRunTerminals(),
 		title:           ev.Title,
 		description:     ev.Description,
 		cwd:             cwd,
@@ -235,7 +243,16 @@ func (b *subagentBridge) handleCreated(ev subagent.Event) {
 	b.mu.Lock()
 	b.children[ev.SubagentID] = child
 	b.bySession[ev.SessionID] = child
+	startPump := !b.closed
+	if startPump {
+		b.pumpWG.Add(1)
+	}
 	b.mu.Unlock()
+	if startPump {
+		go b.pumpChildTerminals(child)
+	} else {
+		child.terminals.close()
+	}
 
 	b.server.registerChildSession(child)
 	if ev.ParentCallID != "" {
@@ -265,6 +282,7 @@ func (b *subagentBridge) handleTurnStarted(ev subagent.Event) {
 
 	child.turn = ev.Turn
 	child.running = true
+	child.waitingAction = 0
 	child.text = streamTextReducer{}
 	child.thinking = streamTextReducer{}
 	child.lastUsage = llm.Usage{}
@@ -317,6 +335,10 @@ func (b *subagentBridge) handleIdle(ev subagent.Event) {
 	if child == nil {
 		return
 	}
+	// Deliver any causally prior terminal start/output/exit events before
+	// announcing that the child session reached idle.
+	child.flushAllTerminals()
+
 	child.mu.Lock()
 
 	turn := ev.Turn
@@ -331,6 +353,7 @@ func (b *subagentBridge) handleIdle(ev subagent.Event) {
 		child.idleSentForTurn = turn
 	}
 	child.running = false
+	child.waitingAction = 0
 
 	reason, errMessage := resolveChildStopReason(ev)
 	usage := ev.Usage
@@ -368,10 +391,10 @@ func (b *subagentBridge) handleIdle(ev subagent.Event) {
 	parentUpdate["sessionUpdate"] = "subagent_update"
 	parentUpdate["sessionId"] = child.sessionID
 	parentUpdate["state"] = stateSnapshot
+	b.server.notifySessionUpdate(child.parentSessionID, parentUpdate)
 	child.mu.Unlock()
 
 	b.clearSessionCallRefs(child.sessionID)
-	b.server.notifySessionUpdate(child.parentSessionID, parentUpdate)
 }
 
 func (b *subagentBridge) handleAgentEvent(ev subagent.Event) {
@@ -452,18 +475,21 @@ func (b *subagentBridge) handleAgentEvent(ev subagent.Event) {
 		child.permissions.record(typed.Call.ID, record)
 
 		pendingFields := child.acpSess.toolCallFields(typed.Call.ID, typed.Call.Name, args, "pending", snapshot)
-		pendingFields["sessionUpdate"] = "tool_call"
+		pendingFields["sessionUpdate"] = "tool_call_update"
 		inProgressFields := child.acpSess.toolCallFields(typed.Call.ID, typed.Call.Name, args, "in_progress", snapshot)
 		inProgressFields["sessionUpdate"] = "tool_call_update"
 		child.mu.Unlock()
 
 		b.server.notifySessionUpdate(child.sessionID, pendingFields)
 		b.server.notifySessionUpdate(child.sessionID, inProgressFields)
+		child.terminals.announce(typed.Call.ID)
+		child.flushAnnouncedTerminals()
 
 	case agent.ToolEnd:
 		if typed.Call.ID == "" {
 			return
 		}
+		child.flushAnnouncedTerminals()
 		child.mu.Lock()
 		var record *toolCallRecord
 		if child.permissions != nil {
@@ -502,9 +528,12 @@ func (b *subagentBridge) handleAgentEvent(ev subagent.Event) {
 			text = typed.Err.Error()
 		}
 
-		content := make([]map[string]any, 0, 3)
+		content := make([]map[string]any, 0, 4)
 		if typed.Err == nil && record != nil {
 			content = append(content, child.acpSess.completedDiff(record)...)
+		}
+		if terminal := child.terminalContent(typed.Call.ID); terminal != nil {
+			content = append(content, terminal)
 		}
 		for _, linkedSessionID := range b.takeSessionLinksForTool(child.sessionID, typed.Call.ID, typed.Call.Name, text) {
 			content = append(content, map[string]any{
@@ -616,6 +645,136 @@ func (b *subagentBridge) allChildSessionIDs() []string {
 		ids = append(ids, id)
 	}
 	return ids
+}
+
+func (b *subagentBridge) observeProcess(ev app.ChildProcessEvent) {
+	var child *acpSubagent
+	if ev.SessionID != "" {
+		child = b.lookupBySession(ev.SessionID)
+	}
+	if child == nil && ev.SubagentID != "" {
+		child = b.lookupChild(ev.SubagentID)
+	}
+	if child == nil || child.terminals == nil {
+		return
+	}
+	child.terminals.observe(ev.ProcessEvent)
+}
+
+func (b *subagentBridge) pumpChildTerminals(child *acpSubagent) {
+	defer b.pumpWG.Done()
+	for {
+		select {
+		case <-child.terminals.done:
+			child.flushAllTerminals()
+			return
+		case <-child.terminals.wake:
+			child.flushAnnouncedTerminals()
+		}
+	}
+}
+
+func (b *subagentBridge) close() {
+	b.mu.Lock()
+	b.closed = true
+	children := make([]*acpSubagent, 0, len(b.children))
+	for _, child := range b.children {
+		children = append(children, child)
+	}
+	b.mu.Unlock()
+	for _, child := range children {
+		if child.terminals != nil {
+			child.terminals.close()
+		}
+	}
+	b.pumpWG.Wait()
+}
+
+func (c *acpSubagent) flushAnnouncedTerminals() {
+	if c == nil || c.terminals == nil || c.bridge == nil {
+		return
+	}
+	c.termMu.Lock()
+	defer c.termMu.Unlock()
+	events := c.terminals.takeAnnounced()
+	if len(events) == 0 {
+		return
+	}
+	if c.liveTerminals == nil {
+		c.liveTerminals = make(map[string]*terminalStream)
+	}
+	for _, ev := range events {
+		emitTerminalEvent(c.bridge.server, c.sessionID, c.liveTerminals, ev)
+	}
+}
+
+func (c *acpSubagent) flushAllTerminals() {
+	if c == nil || c.terminals == nil || c.bridge == nil {
+		return
+	}
+	c.termMu.Lock()
+	defer c.termMu.Unlock()
+	events := c.terminals.takeAll()
+	if len(events) == 0 {
+		return
+	}
+	if c.liveTerminals == nil {
+		c.liveTerminals = make(map[string]*terminalStream)
+	}
+	for _, ev := range events {
+		emitTerminalEvent(c.bridge.server, c.sessionID, c.liveTerminals, ev)
+	}
+}
+
+func (c *acpSubagent) terminalContent(callID string) map[string]any {
+	if c == nil {
+		return nil
+	}
+	c.termMu.Lock()
+	defer c.termMu.Unlock()
+	return terminalContentFor(c.liveTerminals, callID)
+}
+
+func (c *acpSubagent) beginAction() func(resuming bool) {
+	if c == nil || c.bridge == nil {
+		return func(bool) {}
+	}
+	c.mu.Lock()
+	if !c.running {
+		c.mu.Unlock()
+		return func(bool) {}
+	}
+	turn := c.turn
+	c.waitingAction++
+	if c.waitingAction == 1 {
+		c.bridge.server.notifyState(c.sessionID, "requires_action")
+		c.bridge.server.notifySessionUpdate(c.parentSessionID, map[string]any{
+			"sessionUpdate": "subagent_update",
+			"sessionId":     c.sessionID,
+			"state":         map[string]any{"state": "requires_action"},
+		})
+	}
+	c.mu.Unlock()
+
+	return func(resuming bool) {
+		c.mu.Lock()
+		if !c.running || c.turn != turn {
+			c.mu.Unlock()
+			return
+		}
+		if c.waitingAction > 0 {
+			c.waitingAction--
+		}
+		if c.waitingAction == 0 && resuming {
+			c.bridge.server.notifyState(c.sessionID, "running")
+			c.bridge.server.notifySessionUpdate(c.parentSessionID, map[string]any{
+				"sessionUpdate": "subagent_update",
+				"sessionId":     c.sessionID,
+				"state":         map[string]any{"state": "running"},
+			})
+		}
+		c.mu.Unlock()
+	}
 }
 
 func (c *acpSubagent) copyAdditionalDirs() []string {
@@ -871,11 +1030,11 @@ func (s *Server) approveChildTool(ctx context.Context, rootSess *session, req ap
 		return app.ToolApprovalDecision{Allow: false, Note: "rejected for this session"}, nil
 	}
 
-	result, rpcErr := s.request(ctx, "session/request_permission", map[string]any{
-		"sessionId": childSess.id,
-		"toolCall":  childSess.toolCallFields(req.ToolCallID, req.Name, req.Arguments, "pending", snapshot),
-		"options":   permissionOptions(),
-	})
+	toolCall := childSess.toolCallFields(req.ToolCallID, req.Name, req.Arguments, "pending", snapshot)
+	endAction := child.beginAction()
+	result, rpcErr := s.request(ctx, "session/request_permission",
+		requestPermissionParams(childSess.id, toolCall, record.title))
+	endAction(ctx.Err() == nil)
 	if rpcErr != nil {
 		return app.ToolApprovalDecision{Allow: false, Note: "permission request did not complete"}, nil //nolint:nilerr // an unanswered request fails closed
 	}
@@ -934,6 +1093,16 @@ func (sess *session) closeSubagents(ctx context.Context, server *Server) {
 		defer cancel()
 		if err := sess.subagents.Close(closeCtx); err != nil && !errors.Is(err, app.ErrClosed) && server != nil {
 			server.logger.Printf("session %s: close subagents: %v", sess.id, err)
+		}
+	}
+	if sess.subagentBridge != nil {
+		sess.subagentBridge.close()
+		if server != nil {
+			childIDs := sess.subagentBridge.allChildSessionIDs()
+			server.unregisterChildSessions(childIDs)
+			for _, id := range childIDs {
+				server.unregisterSessionTerminals(id)
+			}
 		}
 	}
 }

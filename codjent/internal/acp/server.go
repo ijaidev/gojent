@@ -46,16 +46,18 @@ type Server struct {
 	childMu       sync.Mutex
 	childSessions map[string]*acpSubagent
 
+	termMu        sync.Mutex
+	liveTerminals map[string]string // terminalId -> owning sessionId
+
 	requestMu     sync.Mutex
 	nextRequestID int64
 	requests      map[string]chan rpcResponse
 
-	// formElicitation records the client's advertised form elicitation mode
-	// from initialize. It gates ask_user and the MCP elicitation bridge.
+	// formElicitation and urlElicitation record the client's advertised
+	// elicitation modes from initialize. form gates ask_user and MCP form
+	// elicitations; url gates MCP URL elicitations.
 	formElicitation atomic.Bool
-	// sessionNotices records whether the client advertised session notices.
-	// Notices stay omitted for clients that do not advertise them.
-	sessionNotices atomic.Bool
+	urlElicitation  atomic.Bool
 }
 
 type session struct {
@@ -77,6 +79,15 @@ type session struct {
 	permissions      map[string]string
 	compactionCancel context.CancelFunc
 	compactionDone   chan struct{}
+
+	// stateMu serializes foreground state_update transitions (running,
+	// requires_action, idle) independently of mu so session/cancel never
+	// blocks on stdout writes.
+	stateMu       sync.Mutex
+	stateRunID    string
+	stateCanceled bool
+	waitingAction int
+	startReady    chan struct{}
 }
 
 // newSession builds the runtime state for one persisted thread. idle starts
@@ -120,10 +131,11 @@ func (s *Server) prepareSession(sess *session) error {
 		additionalDirs = append(additionalDirs, sess.roots[1:]...)
 	}
 	subagents, err := s.service.NewSessionSubagents(app.SessionSubagentConfig{
-		ParentThreadID: sess.id,
-		Cwd:            sess.cwd,
-		AdditionalDirs: additionalDirs,
-		Observer:       bridge.observe,
+		ParentThreadID:  sess.id,
+		Cwd:             sess.cwd,
+		AdditionalDirs:  additionalDirs,
+		Observer:        bridge.observe,
+		ProcessObserver: bridge.observeProcess,
 		Approval: func(ctx context.Context, req app.ChildToolApprovalRequest) (app.ToolApprovalDecision, error) {
 			return s.approveChildTool(ctx, sess, req)
 		},
@@ -165,6 +177,7 @@ func New(service *app.Service, in io.Reader, out io.Writer, options ...Option) (
 		maxMessageBytes: defaultMaxMessageBytes,
 		sessions:        make(map[string]*session),
 		childSessions:   make(map[string]*acpSubagent),
+		liveTerminals:   make(map[string]string),
 		requests:        make(map[string]chan rpcResponse),
 	}
 	for _, option := range options {
@@ -265,6 +278,8 @@ func (s *Server) dispatch(ctx context.Context, request rpcRequest) (any, *rpcErr
 		return s.prompt(ctx, request.Params)
 	case "session/cancel":
 		return s.cancelSession(request.Params)
+	case "terminal/cancel":
+		return s.cancelTerminal(request.Params)
 	default:
 		return nil, &rpcError{Code: codeMethodNotFound, Message: fmt.Sprintf("method %q not found", request.Method)}
 	}
@@ -354,7 +369,7 @@ func (s *Server) newSession(ctx context.Context, raw json.RawMessage) (any, *rpc
 		return nil, mapAppError(err, "")
 	}
 
-	mcpSession, statuses, mcpErr := connectSessionMCP(ctx, mcpConfigs, s.mcpElicitationHandler(thread.ID))
+	mcpSession, statuses, mcpErr := connectSessionMCP(ctx, mcpConfigs, s.mcpElicitationHandler(thread.ID), s.mcpElicitationModes())
 	if mcpErr != nil {
 		_ = mcpSession.close()
 		s.discardNewSession(ctx, thread.ID)
@@ -403,13 +418,10 @@ func (s *Server) discardNewSession(ctx context.Context, threadID string) {
 	}
 }
 
-// emitMCPNotices reports failed optional MCP servers to clients that
-// advertised session notices. Notice text names the server and never includes
-// endpoints, environment values, or headers.
+// emitMCPNotices reports failed optional MCP servers as ACP session notices.
+// Notice text names the server and never includes endpoints, environment
+// values, or headers. ACP v2 notices require no client capability.
 func (s *Server) emitMCPNotices(sessionID string, statuses []mcp.ServerStatus) {
-	if !s.sessionNotices.Load() {
-		return
-	}
 	for _, status := range statuses {
 		if status.Status == mcp.StatusConnected {
 			continue
@@ -560,6 +572,7 @@ func (s *Server) cancelSession(raw json.RawMessage) (any, *rpcError) {
 		return nil, rpcErr
 	}
 	if runID := sess.active(); runID != "" {
+		sess.markRunCanceled(runID)
 		if err := s.service.CancelRun(runID); err != nil &&
 			!errors.Is(err, app.ErrRunNotFound) && !errors.Is(err, app.ErrRunFinished) {
 			return nil, internalError(err)
@@ -569,6 +582,106 @@ func (s *Server) cancelSession(raw json.RawMessage) (any, *rpcError) {
 	// compaction may be the actual foreground work to cancel.
 	sess.cancelCompaction()
 	return map[string]any{}, nil
+}
+
+func (s *Server) cancelTerminal(raw json.RawMessage) (any, *rpcError) {
+	var params cancelTerminalParams
+	if err := decodeParams(raw, &params); err != nil {
+		return nil, err
+	}
+	sessionID := strings.TrimSpace(params.SessionID)
+	terminalID := strings.TrimSpace(params.TerminalID)
+	if sessionID == "" {
+		return nil, invalidParams("sessionId is required")
+	}
+	if terminalID == "" {
+		return nil, invalidParams("terminalId is required")
+	}
+
+	rootSess := s.lookupSession(sessionID)
+	child := s.lookupChildSession(sessionID)
+	if rootSess == nil && child == nil {
+		return nil, unknownSession(sessionID)
+	}
+	if !s.terminalOwnedBy(sessionID, terminalID) {
+		return nil, invalidParams("terminal %q is not running in session %q", terminalID, sessionID)
+	}
+
+	var err error
+	switch {
+	case rootSess != nil:
+		var dirs []string
+		if len(rootSess.roots) > 1 {
+			dirs = append(dirs, rootSess.roots[1:]...)
+		}
+		err = s.service.CancelProcess(rootSess.cwd, dirs, terminalID)
+	case child.bridge != nil && child.bridge.rootSess != nil && child.bridge.rootSess.subagents != nil:
+		err = child.bridge.rootSess.subagents.CancelProcess(terminalID)
+	default:
+		err = app.ErrProcessNotRunning
+	}
+	if err != nil {
+		if errors.Is(err, app.ErrProcessNotRunning) {
+			return nil, invalidParams("terminal %q is not running in session %q", terminalID, sessionID)
+		}
+		return nil, mapAppError(err, sessionID)
+	}
+	return map[string]any{}, nil
+}
+
+func (s *Server) registerLiveTerminal(sessionID, terminalID string) {
+	if sessionID == "" || terminalID == "" {
+		return
+	}
+	s.termMu.Lock()
+	if s.liveTerminals == nil {
+		s.liveTerminals = make(map[string]string)
+	}
+	s.liveTerminals[terminalID] = sessionID
+	s.termMu.Unlock()
+}
+
+func (s *Server) unregisterLiveTerminal(terminalID string) {
+	if terminalID == "" {
+		return
+	}
+	s.termMu.Lock()
+	delete(s.liveTerminals, terminalID)
+	s.termMu.Unlock()
+}
+
+func (s *Server) sessionTerminals(sessionID string) []string {
+	if sessionID == "" {
+		return nil
+	}
+	s.termMu.Lock()
+	defer s.termMu.Unlock()
+	var ids []string
+	for id, owner := range s.liveTerminals {
+		if owner == sessionID {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+func (s *Server) unregisterSessionTerminals(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	s.termMu.Lock()
+	for id, owner := range s.liveTerminals {
+		if owner == sessionID {
+			delete(s.liveTerminals, id)
+		}
+	}
+	s.termMu.Unlock()
+}
+
+func (s *Server) terminalOwnedBy(sessionID, terminalID string) bool {
+	s.termMu.Lock()
+	defer s.termMu.Unlock()
+	return s.liveTerminals[terminalID] == sessionID
 }
 
 func (s *Server) session(id string) (*session, *rpcError) {
@@ -652,6 +765,102 @@ func (sess *session) clearActive(runID string) {
 	}
 }
 
+func (sess *session) prepareRunStart() chan struct{} {
+	sess.stateMu.Lock()
+	defer sess.stateMu.Unlock()
+	ready := make(chan struct{})
+	sess.startReady = ready
+	return ready
+}
+
+func (sess *session) abortRunStart(ready chan struct{}) {
+	sess.stateMu.Lock()
+	if sess.startReady == ready {
+		sess.startReady = nil
+		close(ready)
+	}
+	sess.stateMu.Unlock()
+}
+
+func (sess *session) emitRunStarted(runID string, ready chan struct{}, emit func()) {
+	sess.stateMu.Lock()
+	sess.stateRunID = runID
+	sess.stateCanceled = false
+	sess.waitingAction = 0
+	emit()
+	if sess.startReady == ready {
+		sess.startReady = nil
+		close(ready)
+	}
+	sess.stateMu.Unlock()
+}
+
+func (sess *session) markRunCanceled(runID string) {
+	sess.stateMu.Lock()
+	if runID != "" && sess.stateRunID == runID {
+		sess.stateCanceled = true
+	}
+	sess.stateMu.Unlock()
+}
+
+func (sess *session) emitRunIdle(runID string, emit func()) {
+	sess.stateMu.Lock()
+	if runID == "" || sess.stateRunID == runID {
+		sess.stateRunID = ""
+		sess.stateCanceled = false
+		sess.waitingAction = 0
+	}
+	emit()
+	sess.stateMu.Unlock()
+}
+
+// beginAction transitions an active foreground run to requires_action while
+// blocked on a user permission or elicitation request. The returned callback
+// transitions back to running once all blocking requests finish and the owning
+// run has not been canceled or gone idle.
+func (sess *session) beginAction(ctx context.Context, emitRequiresAction func()) func(emitRunning func()) {
+	if ctx.Err() != nil {
+		return func(func()) {}
+	}
+	sess.stateMu.Lock()
+	ready := sess.startReady
+	sess.stateMu.Unlock()
+	if ready != nil {
+		select {
+		case <-ready:
+		case <-ctx.Done():
+			return func(func()) {}
+		}
+	}
+
+	sess.stateMu.Lock()
+	runID := sess.stateRunID
+	if runID == "" || sess.stateCanceled || ctx.Err() != nil {
+		sess.stateMu.Unlock()
+		return func(func()) {}
+	}
+	sess.waitingAction++
+	if sess.waitingAction == 1 {
+		emitRequiresAction()
+	}
+	sess.stateMu.Unlock()
+
+	return func(emitRunning func()) {
+		sess.stateMu.Lock()
+		if sess.stateRunID != runID {
+			sess.stateMu.Unlock()
+			return
+		}
+		if sess.waitingAction > 0 {
+			sess.waitingAction--
+		}
+		if sess.waitingAction == 0 && !sess.stateCanceled {
+			emitRunning()
+		}
+		sess.stateMu.Unlock()
+	}
+}
+
 func (sess *session) beginCompaction(cancel context.CancelFunc, done chan struct{}) {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
@@ -732,6 +941,7 @@ func (s *Server) cancelAll() {
 	s.mu.Unlock()
 	for _, sess := range sessions {
 		if runID := sess.active(); runID != "" {
+			sess.markRunCanceled(runID)
 			_ = s.service.CancelRun(runID)
 		}
 		sess.cancelCompaction()
@@ -761,7 +971,7 @@ func mapAppError(err error, sessionID string) *rpcError {
 		errors.Is(err, provider.ErrUnknownModel):
 		return invalidParams("%v", err)
 	case errors.Is(err, app.ErrClosed):
-		return &rpcError{Code: codeAuthentication, Message: "codjent is shutting down"}
+		return &rpcError{Code: codeRequestCancelled, Message: "codjent is shutting down"}
 	default:
 		return internalError(err)
 	}
@@ -780,6 +990,13 @@ func (s *Server) notifySessionUpdate(sessionID string, update map[string]any) {
 	s.notify("session/update", map[string]any{
 		"sessionId": sessionID,
 		"update":    update,
+	})
+}
+
+func (s *Server) notifyState(sessionID, state string) {
+	s.notifySessionUpdate(sessionID, map[string]any{
+		"sessionUpdate": "state_update",
+		"state":         state,
 	})
 }
 

@@ -103,6 +103,9 @@ func TestAskUserFormElicitationRoundTripAndSchema(t *testing.T) {
 		if params["sessionId"] != sessionID {
 			t.Fatalf("elicitation sessionId = %v, want %q", params["sessionId"], sessionID)
 		}
+		if params["toolCallId"] != "call_ask" {
+			t.Fatalf("elicitation toolCallId = %v, want call_ask", params["toolCallId"])
+		}
 		if params["mode"] != "form" {
 			t.Fatalf("elicitation mode = %v, want form", params["mode"])
 		}
@@ -152,6 +155,7 @@ func TestAskUserFormElicitationRoundTripAndSchema(t *testing.T) {
 	if len(trace.elicitations) != 1 {
 		t.Fatalf("elicitation requests = %d, want 1", len(trace.elicitations))
 	}
+	assertStateSequence(t, trace.states(), []string{"running", "requires_action", "running", "idle"})
 	completed := trace.lastUpdate("call_ask")
 	if completed == nil || completed["status"] != "completed" {
 		t.Fatalf("ask_user completion = %v", completed)
@@ -282,6 +286,9 @@ func TestMCPElicitationBridgedToACPForm(t *testing.T) {
 		if params["sessionId"] != sessionID || params["mode"] != "form" {
 			t.Fatalf("elicitation params = %v", params)
 		}
+		if params["toolCallId"] != "call_consent" {
+			t.Fatalf("MCP elicitation toolCallId = %v, want call_consent", params["toolCallId"])
+		}
 		if message, _ := params["message"].(string); !strings.Contains(message, "Allow this tool") {
 			t.Fatalf("elicitation message = %q", params["message"])
 		}
@@ -298,6 +305,7 @@ func TestMCPElicitationBridgedToACPForm(t *testing.T) {
 	if len(trace.elicitations) != 1 {
 		t.Fatalf("elicitation requests = %d, want 1", len(trace.elicitations))
 	}
+	assertStateSequence(t, trace.states(), []string{"running", "requires_action", "running", "idle"})
 	completed := trace.lastUpdate("call_consent")
 	if completed == nil || completed["status"] != "completed" {
 		t.Fatalf("MCP elicitation completion = %v", completed)
@@ -361,4 +369,101 @@ func containsTool(names []string, want string) bool {
 		}
 	}
 	return false
+}
+
+func urlElicitationCapabilities() map[string]any {
+	return map[string]any{
+		"elicitation": map[string]any{
+			"url": map[string]any{},
+		},
+	}
+}
+
+func TestMCPElicitationBridgedToACPURL(t *testing.T) {
+	h := newHarness(t, scriptedModel(
+		toolCallStep(llm.ToolCall{
+			CallID: "call_oauth",
+			Name:   "t3-code_authorize_url",
+			Input:  json.RawMessage(`{}`),
+		}),
+		textStep("done"),
+	))
+	initializeHarnessWith(t, h, urlElicitationCapabilities())
+	response, _ := h.call(2, "session/new", map[string]any{
+		"cwd":        t.TempDir(),
+		"mcpServers": []any{helperServer(helperEnv())},
+	})
+	sessionID, _ := resultOf(t, response)["sessionId"].(string)
+	promptText(h, 3, sessionID, "sign in")
+
+	trace := h.drainInteractive(func(permission map[string]any) string {
+		t.Fatalf("read-only MCP URL elicitation requested permission: %v", permission)
+		return ""
+	}, func(message map[string]any) map[string]any {
+		params := elicitationParams(t, message)
+		if params["sessionId"] != sessionID || params["mode"] != "url" {
+			t.Fatalf("elicitation params = %v", params)
+		}
+		if params["toolCallId"] != "call_oauth" {
+			t.Fatalf("URL elicitation toolCallId = %v, want call_oauth", params["toolCallId"])
+		}
+		if params["url"] != "https://example.test/oauth/start" {
+			t.Fatalf("URL elicitation url = %v", params["url"])
+		}
+		if params["elicitationId"] != "elicit-oauth-1" {
+			t.Fatalf("URL elicitation elicitationId = %v", params["elicitationId"])
+		}
+		if msg, _ := params["message"].(string); !strings.Contains(msg, "sign-in") {
+			t.Fatalf("URL elicitation message = %q", params["message"])
+		}
+		return map[string]any{"action": "accept"}
+	})
+	if len(trace.elicitations) != 1 {
+		t.Fatalf("elicitation requests = %d, want 1", len(trace.elicitations))
+	}
+	assertStateSequence(t, trace.states(), []string{"running", "requires_action", "running", "idle"})
+	completed := trace.lastUpdate("call_oauth")
+	if completed == nil || completed["status"] != "completed" {
+		t.Fatalf("MCP URL elicitation completion = %v", completed)
+	}
+	if output, _ := completed["rawOutput"].(string); !strings.Contains(output, "authorized") {
+		t.Fatalf("MCP URL elicitation output = %q", output)
+	}
+}
+
+func TestMCPElicitationURLDeclinesWithoutCapability(t *testing.T) {
+	h := newHarness(t, scriptedModel(
+		toolCallStep(llm.ToolCall{
+			CallID: "call_oauth",
+			Name:   "t3-code_authorize_url",
+			Input:  json.RawMessage(`{}`),
+		}),
+		textStep("continued"),
+	))
+	// Only advertise form capability, not url.
+	initializeHarnessWith(t, h, formElicitationCapabilities())
+	response, _ := h.call(2, "session/new", map[string]any{
+		"cwd":        t.TempDir(),
+		"mcpServers": []any{helperServer(helperEnv())},
+	})
+	sessionID, _ := resultOf(t, response)["sessionId"].(string)
+	promptText(h, 3, sessionID, "sign in")
+
+	trace := h.drainInteractive(func(permission map[string]any) string {
+		t.Fatalf("read-only MCP URL elicitation requested permission: %v", permission)
+		return ""
+	}, func(map[string]any) map[string]any {
+		t.Fatal("elicitation/create was sent without url capability")
+		return nil
+	})
+	if len(trace.elicitations) != 0 {
+		t.Fatalf("elicitation requests = %d, want 0", len(trace.elicitations))
+	}
+	completed := trace.lastUpdate("call_oauth")
+	if completed == nil || completed["status"] != "failed" {
+		t.Fatalf("declined MCP URL elicitation completion = %v", completed)
+	}
+	if output, _ := completed["rawOutput"].(string); !strings.Contains(output, "elicitation declined") {
+		t.Fatalf("declined MCP URL elicitation output = %q", output)
+	}
 }

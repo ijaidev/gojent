@@ -79,13 +79,12 @@ func TestCatalogDisableAndInUse(t *testing.T) {
 
 	now := time.Now().UTC()
 	thread := &app.Thread{
-		ID:         "th_provider",
-		Title:      "Provider thread",
-		Provider:   created.ID,
-		Model:      "llama3",
-		AccessMode: app.AccessAsk,
-		CreatedAt:  now,
-		UpdatedAt:  now,
+		ID:        "th_provider",
+		Title:     "Provider thread",
+		Provider:  created.ID,
+		Model:     "llama3",
+		CreatedAt: now,
+		UpdatedAt: now,
 	}
 	if err := store.CreateThread(ctx, thread); err != nil {
 		t.Fatalf("CreateThread: %v", err)
@@ -259,13 +258,12 @@ func TestCatalogDeleteBlockedByThreads(t *testing.T) {
 
 	now := time.Now().UTC()
 	thread := &app.Thread{
-		ID:         "th_1",
-		Title:      "Thread",
-		Provider:   created.ID,
-		Model:      "llama3",
-		AccessMode: app.AccessAsk,
-		CreatedAt:  now,
-		UpdatedAt:  now,
+		ID:        "th_1",
+		Title:     "Thread",
+		Provider:  created.ID,
+		Model:     "llama3",
+		CreatedAt: now,
+		UpdatedAt: now,
 	}
 	if err := store.CreateThread(ctx, thread); err != nil {
 		t.Fatalf("CreateThread: %v", err)
@@ -543,13 +541,12 @@ func TestCatalogCreateReservesProviderIDsReferencedByHistoricalThreads(t *testin
 
 	now := time.Now().UTC()
 	if err := store.CreateThread(ctx, &app.Thread{
-		ID:         "th_hist",
-		Title:      "Historical",
-		Provider:   created.ID,
-		Model:      "llama3",
-		AccessMode: app.AccessAsk,
-		CreatedAt:  now,
-		UpdatedAt:  now,
+		ID:        "th_hist",
+		Title:     "Historical",
+		Provider:  created.ID,
+		Model:     "llama3",
+		CreatedAt: now,
+		UpdatedAt: now,
 	}); err != nil {
 		t.Fatalf("CreateThread: %v", err)
 	}

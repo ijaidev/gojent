@@ -21,7 +21,7 @@ import (
 )
 
 func TestThreadCRUD(t *testing.T) {
-	svc, _, _, _ := newTestService(t, AccessAsk, scriptedStep{text: "hello"})
+	svc, _, _, _ := newTestService(t, scriptedStep{text: "hello"})
 	ctx := context.Background()
 
 	thread, err := svc.CreateThread(ctx, CreateThreadInput{})
@@ -31,19 +31,18 @@ func TestThreadCRUD(t *testing.T) {
 	if thread.ID == "" || thread.Title != defaultThreadTitle {
 		t.Fatalf("thread defaults = %+v", thread)
 	}
-	if thread.Provider != "google" || thread.Model != "test-model" || thread.AccessMode != AccessAsk {
+	if thread.Provider != "google" || thread.Model != "test-model" {
 		t.Fatalf("thread settings = %+v", thread)
 	}
 
-	full, err := svc.CreateThread(ctx, CreateThreadInput{
-		Title:      "Full access",
-		AccessMode: AccessFull,
+	second, err := svc.CreateThread(ctx, CreateThreadInput{
+		Title: "Second thread",
 	})
 	if err != nil {
-		t.Fatalf("CreateThread full: %v", err)
+		t.Fatalf("CreateThread second: %v", err)
 	}
-	if full.AccessMode != AccessFull {
-		t.Fatalf("access mode = %q", full.AccessMode)
+	if second.Title != "Second thread" {
+		t.Fatalf("title = %q", second.Title)
 	}
 
 	threads, err := svc.ListThreads(ctx)
@@ -78,10 +77,6 @@ func TestThreadCRUD(t *testing.T) {
 		t.Fatalf("GetThread after delete = %v", err)
 	}
 
-	bad := AccessMode("root")
-	if _, err := svc.CreateThread(ctx, CreateThreadInput{AccessMode: bad}); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("invalid access mode error = %v", err)
-	}
 	if _, err := svc.CreateThread(ctx, CreateThreadInput{Provider: "nope"}); !errors.Is(err, provider.ErrUnknownProvider) {
 		t.Fatalf("unknown provider error = %v", err)
 	}
@@ -107,13 +102,12 @@ func TestStartMessageWithConcurrentTitleReads(t *testing.T) {
 		model: &scriptedModel{steps: []scriptedStep{{text: "hello"}}},
 	}
 	svc, err := New(Config{
-		Store:             store,
-		Models:            models,
-		Workspace:         t.TempDir(),
-		DefaultProvider:   "google",
-		DefaultModel:      "test-model",
-		DefaultAccessMode: AccessFull,
-		MaxSteps:          5,
+		Store:           store,
+		Models:          models,
+		Workspace:       t.TempDir(),
+		DefaultProvider: "google",
+		DefaultModel:    "test-model",
+		MaxSteps:        5,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -191,7 +185,7 @@ func TestStartMessageWithConcurrentTitleReads(t *testing.T) {
 }
 
 func TestReleaseWorkspaceClosesIdleToolsAndSkipsActiveRuns(t *testing.T) {
-	svc, _, _, workspace := newTestService(t, AccessAsk, scriptedStep{
+	svc, _, _, workspace := newTestService(t, scriptedStep{
 		stream: func(ctx context.Context) llm.Stream { return &scriptedStream{ctx: ctx} },
 	})
 	ctx := context.Background()
@@ -246,7 +240,7 @@ func TestReleaseWorkspaceClosesIdleToolsAndSkipsActiveRuns(t *testing.T) {
 }
 
 func TestManagedExecToolsRegistered(t *testing.T) {
-	svc, _, model, _ := newTestService(t, AccessAsk, scriptedStep{text: "ok"})
+	svc, _, model, _ := newTestService(t, scriptedStep{text: "ok"})
 
 	thread, err := svc.CreateThread(context.Background(), CreateThreadInput{})
 	if err != nil {
@@ -281,21 +275,21 @@ func TestManagedExecToolsRegistered(t *testing.T) {
 	}
 }
 
-func TestRequiresApproval(t *testing.T) {
-	for _, name := range []string{"execute_command", "kill_process"} {
-		if !requiresApproval(name) {
-			t.Errorf("requiresApproval(%q) = false, want true", name)
+func TestIsMutatingTool(t *testing.T) {
+	for _, name := range []string{"write_file", "edit_file", "execute_command", "kill_process", "subagent_cleanup"} {
+		if !isMutatingTool(nil, name, "") {
+			t.Errorf("isMutatingTool(%q) = false, want true", name)
 		}
 	}
-	for _, name := range []string{"process_status", "read_process_output", "wait_process"} {
-		if requiresApproval(name) {
-			t.Errorf("requiresApproval(%q) = true, want false", name)
+	for _, name := range []string{"read_file", "list_files", "glob_files", "grep_files", "process_status", "read_process_output", "wait_process"} {
+		if isMutatingTool(nil, name, "") {
+			t.Errorf("isMutatingTool(%q) = true, want false", name)
 		}
 	}
 }
 
 func TestBackgroundCommandThroughService(t *testing.T) {
-	svc, _, _, _ := newTestService(t, AccessFull,
+	svc, _, _, _ := newTestService(t,
 		scriptedStep{
 			toolCalls: []llm.ToolCall{{
 				CallID: "call_1",
@@ -313,11 +307,14 @@ func TestBackgroundCommandThroughService(t *testing.T) {
 		scriptedStep{text: "Background command started."},
 	)
 
-	thread, err := svc.CreateThread(context.Background(), CreateThreadInput{AccessMode: AccessFull})
+	thread, err := svc.CreateThread(context.Background(), CreateThreadInput{})
 	if err != nil {
 		t.Fatalf("CreateThread: %v", err)
 	}
-	run, err := svc.StartMessage(context.Background(), thread.ID, "start it")
+	run, err := svc.StartMessageWith(context.Background(), thread.ID, StartMessageInput{
+		Content:  "start it",
+		Approval: allowAllTools,
+	})
 	if err != nil {
 		t.Fatalf("StartMessage: %v", err)
 	}
@@ -375,8 +372,8 @@ func TestBackgroundCommandThroughService(t *testing.T) {
 	}
 }
 
-func TestKillProcessRequiresApproval(t *testing.T) {
-	svc, _, _, _ := newTestService(t, AccessAsk,
+func TestKillProcessFailsClosedWithoutApprovalHandler(t *testing.T) {
+	svc, _, _, _ := newTestService(t,
 		scriptedStep{
 			toolCalls: []llm.ToolCall{{
 				CallID: "call_1",
@@ -397,16 +394,6 @@ func TestKillProcessRequiresApproval(t *testing.T) {
 	}
 	reader := subscribe(t, svc, run.ID)
 	defer reader.cancel()
-	approvalEvent := reader.until(t, func(event Event) bool {
-		return event.Type == EventApprovalRequired
-	})
-	approval := approvalEvent.Data.(ApprovalRequiredEvent).Approval
-	if approval.ToolName != "kill_process" {
-		t.Fatalf("approval tool = %q, want kill_process", approval.ToolName)
-	}
-	if err := svc.ResolveApproval(run.ID, approval.ID, ApprovalDecision{Allow: false}); err != nil {
-		t.Fatalf("ResolveApproval: %v", err)
-	}
 	events := reader.drain(t)
 	result := assertEvent(t, events, EventToolResult)
 	if resultData := result.Data.(ToolResultEvent); !resultData.Skipped {
@@ -419,12 +406,11 @@ func TestDynamicProviderDefaults(t *testing.T) {
 	store := newFakeStore()
 	models := &fakeModels{model: &scriptedModel{}}
 	svc, err := New(Config{
-		Store:             store,
-		Models:            models,
-		Workspace:         t.TempDir(),
-		DefaultProvider:   "removed",
-		DefaultModel:      "old-model",
-		DefaultAccessMode: AccessAsk,
+		Store:           store,
+		Models:          models,
+		Workspace:       t.TempDir(),
+		DefaultProvider: "removed",
+		DefaultModel:    "old-model",
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -481,8 +467,8 @@ func TestDynamicProviderDefaults(t *testing.T) {
 	}
 }
 
-func TestFullAccessRunPersistsTranscript(t *testing.T) {
-	svc, _, model, _ := newTestService(t, AccessFull,
+func TestApprovedRunPersistsTranscript(t *testing.T) {
+	svc, _, model, _ := newTestService(t,
 		scriptedStep{
 			text: "Running the command.",
 			toolCalls: []llm.ToolCall{{
@@ -495,24 +481,22 @@ func TestFullAccessRunPersistsTranscript(t *testing.T) {
 		scriptedStep{text: "Second turn."},
 	)
 
-	thread, err := svc.CreateThread(context.Background(), CreateThreadInput{AccessMode: AccessFull})
+	thread, err := svc.CreateThread(context.Background(), CreateThreadInput{})
 	if err != nil {
 		t.Fatalf("CreateThread: %v", err)
 	}
-	run, err := svc.StartMessage(context.Background(), thread.ID, "run it")
+	run, err := svc.StartMessageWith(context.Background(), thread.ID, StartMessageInput{
+		Content:  "run it",
+		Approval: allowAllTools,
+	})
 	if err != nil {
-		t.Fatalf("StartMessage: %v", err)
+		t.Fatalf("StartMessageWith: %v", err)
 	}
 
 	reader := subscribe(t, svc, run.ID)
 	events := reader.drain(t)
 	reader.cancel()
 
-	for _, event := range events {
-		if event.Type == EventApprovalRequired {
-			t.Fatalf("full access emitted approval event: %+v", event)
-		}
-	}
 	assertEvent(t, events, EventToolCall)
 	result := assertEvent(t, events, EventToolResult)
 	resultData, ok := result.Data.(ToolResultEvent)
@@ -581,7 +565,7 @@ func TestFullAccessRunPersistsTranscript(t *testing.T) {
 }
 
 func TestStartMessageWithImage(t *testing.T) {
-	svc, _, model, _ := newTestService(t, AccessAsk, scriptedStep{text: "I can see it."})
+	svc, _, model, _ := newTestService(t, scriptedStep{text: "I can see it."})
 
 	thread, err := svc.CreateThread(context.Background(), CreateThreadInput{})
 	if err != nil {
@@ -635,14 +619,6 @@ func TestStartMessageWithImage(t *testing.T) {
 		t.Fatalf("text part = %+v", user.Payload.Content[1])
 	}
 
-	view := user.Views()[0]
-	if len(view.Content) != 2 ||
-		view.Content[0].Type != llm.PartTypeFile ||
-		view.Content[0].Filename != "screen.png" ||
-		!bytes.Equal(view.Content[0].Data, testPNG) {
-		t.Fatalf("user view = %+v", view)
-	}
-
 	requests := model.snapshotRequests()
 	if len(requests) != 1 {
 		t.Fatalf("model requests = %d, want 1", len(requests))
@@ -662,7 +638,7 @@ func TestStartMessageWithImage(t *testing.T) {
 }
 
 func TestStartMessageWithImageOnly(t *testing.T) {
-	svc, _, _, _ := newTestService(t, AccessAsk, scriptedStep{text: "Got it."})
+	svc, _, _, _ := newTestService(t, scriptedStep{text: "Got it."})
 
 	thread, err := svc.CreateThread(context.Background(), CreateThreadInput{})
 	if err != nil {
@@ -699,7 +675,7 @@ func TestStartMessageWithImageOnly(t *testing.T) {
 }
 
 func TestStartMessageWithRejectsInvalidInput(t *testing.T) {
-	svc, store, _, _ := newTestService(t, AccessAsk, scriptedStep{text: "unused"})
+	svc, store, _, _ := newTestService(t, scriptedStep{text: "unused"})
 	thread, err := svc.CreateThread(context.Background(), CreateThreadInput{})
 	if err != nil {
 		t.Fatalf("CreateThread: %v", err)
@@ -751,7 +727,7 @@ func TestStartMessageWithRejectsInvalidInput(t *testing.T) {
 }
 
 func TestApprovalAllow(t *testing.T) {
-	svc, _, _, workspace := newTestService(t, AccessAsk,
+	svc, _, _, workspace := newTestService(t,
 		scriptedStep{
 			toolCalls: []llm.ToolCall{{
 				CallID: "call_1",
@@ -766,18 +742,28 @@ func TestApprovalAllow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateThread: %v", err)
 	}
-	run, err := svc.StartMessage(context.Background(), thread.ID, "create the marker")
+	started := make(chan ToolApprovalRequest, 1)
+	release := make(chan ToolApprovalDecision, 1)
+	run, err := svc.StartMessageWith(context.Background(), thread.ID, StartMessageInput{
+		Content: "create the marker",
+		Approval: func(ctx context.Context, req ToolApprovalRequest) (ToolApprovalDecision, error) {
+			started <- req
+			select {
+			case decision := <-release:
+				return decision, nil
+			case <-ctx.Done():
+				return ToolApprovalDecision{}, ctx.Err()
+			}
+		},
+	})
 	if err != nil {
-		t.Fatalf("StartMessage: %v", err)
+		t.Fatalf("StartMessageWith: %v", err)
 	}
 
 	reader := subscribe(t, svc, run.ID)
 	defer reader.cancel()
-	approvalEvent := reader.until(t, func(event Event) bool {
-		return event.Type == EventApprovalRequired
-	})
-	approval := approvalEvent.Data.(ApprovalRequiredEvent).Approval
-	if approval.ToolName != "execute_command" || !strings.Contains(approval.Arguments, "approved-marker") {
+	approval := <-started
+	if approval.Name != "execute_command" || !strings.Contains(approval.Arguments, "approved-marker") {
 		t.Fatalf("approval = %+v", approval)
 	}
 
@@ -785,7 +771,7 @@ func TestApprovalAllow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetRun: %v", err)
 	}
-	if info.Status != RunWaitingApproval || info.PendingApproval == nil {
+	if info.Status != RunRunning {
 		t.Fatalf("run info = %+v", info)
 	}
 	if _, err := svc.StartMessage(context.Background(), thread.ID, "another"); !errors.Is(err, ErrThreadBusy) {
@@ -795,11 +781,8 @@ func TestApprovalAllow(t *testing.T) {
 		t.Fatalf("busy UpdateThread error = %v", err)
 	}
 
-	if err := svc.ResolveApproval(run.ID, approval.ID, ApprovalDecision{Allow: true}); err != nil {
-		t.Fatalf("ResolveApproval: %v", err)
-	}
+	release <- ToolApprovalDecision{Allow: true}
 	events := reader.drain(t)
-	assertEvent(t, events, EventApprovalResolved)
 	assertEvent(t, events, EventToolResult)
 	assertEvent(t, events, EventRunCompleted)
 
@@ -811,16 +794,13 @@ func TestApprovalAllow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetRun completed: %v", err)
 	}
-	if info.Status != RunCompleted || info.PendingApproval != nil {
+	if info.Status != RunCompleted {
 		t.Fatalf("completed run info = %+v", info)
-	}
-	if err := svc.ResolveApproval(run.ID, approval.ID, ApprovalDecision{Allow: true}); !errors.Is(err, ErrRunFinished) {
-		t.Fatalf("resolve after completion = %v", err)
 	}
 }
 
 func TestApprovalDeny(t *testing.T) {
-	svc, _, _, workspace := newTestService(t, AccessAsk,
+	svc, _, _, workspace := newTestService(t,
 		scriptedStep{
 			toolCalls: []llm.ToolCall{{
 				CallID: "call_1",
@@ -835,25 +815,22 @@ func TestApprovalDeny(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateThread: %v", err)
 	}
-	run, err := svc.StartMessage(context.Background(), thread.ID, "do not run")
+	run, err := svc.StartMessageWith(context.Background(), thread.ID, StartMessageInput{
+		Content: "do not run",
+		Approval: func(_ context.Context, _ ToolApprovalRequest) (ToolApprovalDecision, error) {
+			return ToolApprovalDecision{Allow: false, Note: "not this one"}, nil
+		},
+	})
 	if err != nil {
-		t.Fatalf("StartMessage: %v", err)
+		t.Fatalf("StartMessageWith: %v", err)
 	}
 
 	reader := subscribe(t, svc, run.ID)
 	defer reader.cancel()
-	approvalEvent := reader.until(t, func(event Event) bool {
-		return event.Type == EventApprovalRequired
-	})
-	approval := approvalEvent.Data.(ApprovalRequiredEvent).Approval
-
-	if err := svc.ResolveApproval(run.ID, approval.ID, ApprovalDecision{Allow: false, Note: "not this one"}); err != nil {
-		t.Fatalf("ResolveApproval: %v", err)
-	}
 	events := reader.drain(t)
 	result := assertEvent(t, events, EventToolResult)
 	resultData := result.Data.(ToolResultEvent)
-	if !resultData.Skipped || !strings.Contains(resultData.Error, "denied by user") {
+	if !resultData.Skipped || !strings.Contains(resultData.Error, "not this one") {
 		t.Fatalf("denied tool result = %+v", resultData)
 	}
 	assertEvent(t, events, EventRunCompleted)
@@ -864,7 +841,7 @@ func TestApprovalDeny(t *testing.T) {
 }
 
 func TestCancelRun(t *testing.T) {
-	svc, _, _, _ := newTestService(t, AccessAsk,
+	svc, _, _, _ := newTestService(t,
 		scriptedStep{
 			toolCalls: []llm.ToolCall{{
 				CallID: "call_1",
@@ -879,24 +856,29 @@ func TestCancelRun(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateThread: %v", err)
 	}
-	run, err := svc.StartMessage(context.Background(), thread.ID, "wait for approval")
+	waiting := make(chan struct{})
+	run, err := svc.StartMessageWith(context.Background(), thread.ID, StartMessageInput{
+		Content: "wait for approval",
+		Approval: func(ctx context.Context, _ ToolApprovalRequest) (ToolApprovalDecision, error) {
+			close(waiting)
+			<-ctx.Done()
+			return ToolApprovalDecision{}, ctx.Err()
+		},
+	})
 	if err != nil {
-		t.Fatalf("StartMessage: %v", err)
+		t.Fatalf("StartMessageWith: %v", err)
 	}
 
 	reader := subscribe(t, svc, run.ID)
 	defer reader.cancel()
-	reader.until(t, func(event Event) bool {
-		return event.Type == EventApprovalRequired
-	})
+	<-waiting
 
 	detail, err := svc.GetThread(context.Background(), thread.ID)
 	if err != nil {
 		t.Fatalf("GetThread: %v", err)
 	}
 	if detail.ActiveRun == nil || detail.ActiveRun.ID != run.ID ||
-		detail.ActiveRun.Status != RunWaitingApproval ||
-		detail.ActiveRun.PendingApproval == nil {
+		detail.ActiveRun.Status != RunRunning {
 		t.Fatalf("active run = %+v", detail.ActiveRun)
 	}
 
@@ -937,7 +919,7 @@ func TestCancelRun(t *testing.T) {
 }
 
 func TestCancelRunPersistsStreamedText(t *testing.T) {
-	svc, _, _, _ := newTestService(t, AccessFull, scriptedStep{
+	svc, _, _, _ := newTestService(t, scriptedStep{
 		stream: func(ctx context.Context) llm.Stream {
 			return &scriptedStream{ctx: ctx, events: []llm.StreamEvent{
 				llm.PartStart{Index: 0, Part: llm.NewTextPart("")},
@@ -993,7 +975,7 @@ func TestCancelRunPersistsStreamedText(t *testing.T) {
 }
 
 func TestFailedRunPersistsPartialTranscript(t *testing.T) {
-	svc, _, _, _ := newTestService(t, AccessFull, scriptedStep{
+	svc, _, _, _ := newTestService(t, scriptedStep{
 		stream: func(context.Context) llm.Stream {
 			return &scriptedStream{
 				events: []llm.StreamEvent{
@@ -1036,7 +1018,7 @@ func TestFailedRunPersistsPartialTranscript(t *testing.T) {
 }
 
 func TestRunFailure(t *testing.T) {
-	svc, _, _, _ := newTestService(t, AccessAsk,
+	svc, _, _, _ := newTestService(t,
 		scriptedStep{err: errors.New("model unavailable")},
 	)
 
@@ -1073,7 +1055,7 @@ func TestRunFailure(t *testing.T) {
 }
 
 func TestEventsReplay(t *testing.T) {
-	svc, _, _, _ := newTestService(t, AccessAsk, scriptedStep{text: "hello"})
+	svc, _, _, _ := newTestService(t, scriptedStep{text: "hello"})
 	thread, err := svc.CreateThread(context.Background(), CreateThreadInput{})
 	if err != nil {
 		t.Fatalf("CreateThread: %v", err)
@@ -1113,7 +1095,7 @@ func TestEventsReplay(t *testing.T) {
 }
 
 func TestRunStreamsIndexedDeltas(t *testing.T) {
-	svc, _, _, _ := newTestService(t, AccessFull, scriptedStep{events: []llm.StreamEvent{
+	svc, _, _, _ := newTestService(t, scriptedStep{events: []llm.StreamEvent{
 		llm.PartStart{Index: 0, Part: llm.NewTextPart("")},
 		llm.PartDelta{Index: 0, Kind: llm.PartTypeText, Text: "Hel", Replace: true},
 		llm.PartDelta{Index: 0, Kind: llm.PartTypeText, Text: "Hello", Replace: true},
@@ -1185,7 +1167,7 @@ func TestRunStreamsIndexedDeltas(t *testing.T) {
 }
 
 func TestCloseCancelsAndRejectsWork(t *testing.T) {
-	svc, _, _, _ := newTestService(t, AccessAsk, scriptedStep{text: "hello"})
+	svc, _, _, _ := newTestService(t, scriptedStep{text: "hello"})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := svc.Close(ctx); err != nil {
@@ -1544,31 +1526,6 @@ func (s *fakeStore) AppendMessages(_ context.Context, messages ...*Message) erro
 	return nil
 }
 
-func (s *fakeStore) ReplaceMessages(_ context.Context, threadID string, messages ...*Message) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	thread, ok := s.threads[threadID]
-	if !ok {
-		return ErrThreadNotFound
-	}
-	if len(messages) == 0 {
-		return fmt.Errorf("%w: replacement messages are required", ErrInvalidInput)
-	}
-	replacement := make([]*Message, 0, len(messages))
-	for _, message := range messages {
-		if message == nil || message.ID == "" || message.ThreadID != threadID {
-			return fmt.Errorf("%w: invalid replacement message", ErrInvalidInput)
-		}
-		if err := message.Payload.Validate(); err != nil {
-			return fmt.Errorf("%w: %w", ErrInvalidInput, err)
-		}
-		replacement = append(replacement, cloneMessage(message))
-	}
-	s.messages[threadID] = replacement
-	thread.UpdatedAt = time.Now().UTC()
-	return nil
-}
-
 func (s *fakeStore) ListMessages(_ context.Context, threadID string) ([]*Message, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1600,7 +1557,15 @@ func cloneMessage(message *Message) *Message {
 	return &clone
 }
 
-func newTestService(t *testing.T, mode AccessMode, steps ...scriptedStep) (*Service, *fakeStore, *scriptedModel, string) {
+func allowAllTools(_ context.Context, _ ToolApprovalRequest) (ToolApprovalDecision, error) {
+	return ToolApprovalDecision{Allow: true}, nil
+}
+
+func allowAllChildTools(_ context.Context, _ ChildToolApprovalRequest) (ToolApprovalDecision, error) {
+	return ToolApprovalDecision{Allow: true}, nil
+}
+
+func newTestService(t *testing.T, steps ...scriptedStep) (*Service, *fakeStore, *scriptedModel, string) {
 	t.Helper()
 	store := newFakeStore()
 	model := &scriptedModel{steps: steps}
@@ -1615,13 +1580,12 @@ func newTestService(t *testing.T, mode AccessMode, steps ...scriptedStep) (*Serv
 	}
 	workspace := t.TempDir()
 	svc, err := New(Config{
-		Store:             store,
-		Models:            models,
-		Workspace:         workspace,
-		DefaultProvider:   "google",
-		DefaultModel:      "test-model",
-		DefaultAccessMode: mode,
-		MaxSteps:          5,
+		Store:           store,
+		Models:          models,
+		Workspace:       workspace,
+		DefaultProvider: "google",
+		DefaultModel:    "test-model",
+		MaxSteps:        5,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -1705,7 +1669,7 @@ func assertEvent(t *testing.T, events []Event, eventType string) Event {
 }
 
 func TestThreadPerThreadMetadata(t *testing.T) {
-	svc, store, _, workspace := newTestService(t, AccessAsk)
+	svc, store, _, workspace := newTestService(t)
 	ctx := context.Background()
 
 	thread, err := svc.CreateThread(ctx, CreateThreadInput{})
@@ -1812,13 +1776,12 @@ func TestThreadPerThreadMetadata(t *testing.T) {
 	}
 
 	legacy := &Thread{
-		ID:         "th_legacy",
-		Title:      "Legacy",
-		Provider:   "google",
-		Model:      "test-model",
-		AccessMode: AccessAsk,
-		CreatedAt:  time.Now().UTC(),
-		UpdatedAt:  time.Now().UTC(),
+		ID:        "th_legacy",
+		Title:     "Legacy",
+		Provider:  "google",
+		Model:     "test-model",
+		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
 	}
 	if err := store.CreateThread(ctx, legacy); err != nil {
 		t.Fatalf("CreateThread legacy: %v", err)
@@ -1833,7 +1796,7 @@ func TestThreadPerThreadMetadata(t *testing.T) {
 }
 
 func TestPerThreadWorkspaceTools(t *testing.T) {
-	svc, _, model, defaultWorkspace := newTestService(t, AccessFull,
+	svc, _, model, defaultWorkspace := newTestService(t,
 		scriptedStep{toolCalls: []llm.ToolCall{{
 			CallID: "call_write",
 			Name:   "write_file",
@@ -1851,18 +1814,21 @@ func TestPerThreadWorkspaceTools(t *testing.T) {
 	dirA := t.TempDir()
 	dirB := t.TempDir()
 
-	threadA, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: dirA, AccessMode: AccessFull})
+	threadA, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: dirA})
 	if err != nil {
 		t.Fatalf("CreateThread A: %v", err)
 	}
-	threadB, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: dirB, AccessMode: AccessFull})
+	threadB, err := svc.CreateThread(ctx, CreateThreadInput{Cwd: dirB})
 	if err != nil {
 		t.Fatalf("CreateThread B: %v", err)
 	}
 
 	run := func(threadID, content string) []Event {
 		t.Helper()
-		started, err := svc.StartMessage(ctx, threadID, content)
+		started, err := svc.StartMessageWith(ctx, threadID, StartMessageInput{
+			Content:  content,
+			Approval: allowAllTools,
+		})
 		if err != nil {
 			t.Fatalf("StartMessage: %v", err)
 		}
@@ -1918,7 +1884,7 @@ func TestPerThreadWorkspaceTools(t *testing.T) {
 func TestThreadAdditionalDirectoryTools(t *testing.T) {
 	extra := t.TempDir()
 	outside := t.TempDir()
-	svc, _, _, defaultWorkspace := newTestService(t, AccessFull,
+	svc, _, _, defaultWorkspace := newTestService(t,
 		scriptedStep{toolCalls: []llm.ToolCall{
 			{
 				CallID: "call_glob",
@@ -1949,12 +1915,14 @@ func TestThreadAdditionalDirectoryTools(t *testing.T) {
 	thread, err := svc.CreateThread(ctx, CreateThreadInput{
 		Cwd:            t.TempDir(),
 		AdditionalDirs: []string{extra},
-		AccessMode:     AccessFull,
 	})
 	if err != nil {
 		t.Fatalf("CreateThread: %v", err)
 	}
-	run, err := svc.StartMessage(ctx, thread.ID, "find the note")
+	run, err := svc.StartMessageWith(ctx, thread.ID, StartMessageInput{
+		Content:  "find the note",
+		Approval: allowAllTools,
+	})
 	if err != nil {
 		t.Fatalf("StartMessage: %v", err)
 	}
@@ -2003,7 +1971,7 @@ func TestThreadAdditionalDirectoryTools(t *testing.T) {
 }
 
 func TestThreadReasoningPassedToRun(t *testing.T) {
-	svc, _, model, _ := newTestService(t, AccessFull,
+	svc, _, model, _ := newTestService(t,
 		scriptedStep{text: "high"},
 		scriptedStep{text: "default"},
 	)
@@ -2145,10 +2113,9 @@ func TestReasoningIncludeThoughtsAcrossProviders(t *testing.T) {
 	source.models["anthropic-prov/claude-sonnet-5-5"].steps = []scriptedStep{{text: "1"}, {text: "2"}, {text: "3"}}
 
 	svc, err := New(Config{
-		Workspace:         t.TempDir(),
-		Store:             newFakeStore(),
-		Models:            source,
-		DefaultAccessMode: AccessFull,
+		Workspace: t.TempDir(),
+		Store:     newFakeStore(),
+		Models:    source,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -2285,7 +2252,7 @@ func TestThreadReasoningFallsBackToDefaultWhenRemovedFromCatalog(t *testing.T) {
 }
 
 func TestForkThread(t *testing.T) {
-	svc, _, _, _ := newTestService(t, AccessFull,
+	svc, _, _, _ := newTestService(t,
 		scriptedStep{text: "source turn"},
 		scriptedStep{text: "fork turn"},
 	)
@@ -2356,17 +2323,16 @@ func TestForkThread(t *testing.T) {
 }
 
 func TestListThreadsFilteredNormalizesWorkspace(t *testing.T) {
-	svc, store, _, workspace := newTestService(t, AccessAsk)
+	svc, store, _, workspace := newTestService(t)
 	ctx := context.Background()
 
 	legacy := &Thread{
-		ID:         "th_legacy",
-		Title:      "Legacy",
-		Provider:   "google",
-		Model:      "test-model",
-		AccessMode: AccessAsk,
-		CreatedAt:  time.Now().UTC(),
-		UpdatedAt:  time.Now().UTC(),
+		ID:        "th_legacy",
+		Title:     "Legacy",
+		Provider:  "google",
+		Model:     "test-model",
+		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
 	}
 	if err := store.CreateThread(ctx, legacy); err != nil {
 		t.Fatalf("CreateThread legacy: %v", err)
@@ -2427,7 +2393,7 @@ func TestListThreadsFilteredNormalizesWorkspace(t *testing.T) {
 	}
 }
 
-func TestToolApprovalHookReplacesAccessMode(t *testing.T) {
+func TestToolApprovalHook(t *testing.T) {
 	for _, testCase := range []struct {
 		name  string
 		allow bool
@@ -2436,7 +2402,7 @@ func TestToolApprovalHookReplacesAccessMode(t *testing.T) {
 		{name: "denied", allow: false},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
-			svc, _, _, workspace := newTestService(t, AccessFull,
+			svc, _, _, workspace := newTestService(t,
 				scriptedStep{
 					toolCalls: []llm.ToolCall{{
 						CallID: "call_1",
@@ -2469,11 +2435,6 @@ func TestToolApprovalHookReplacesAccessMode(t *testing.T) {
 			reader := subscribe(t, svc, run.ID)
 			defer reader.cancel()
 			events := reader.drain(t)
-			for _, event := range events {
-				if event.Type == EventApprovalRequired {
-					t.Fatalf("approval hook still used the built-in approval channel: %+v", event)
-				}
-			}
 			if len(requests) != 1 || requests[0].Name != "execute_command" ||
 				requests[0].ToolCallID != "call_1" || !strings.Contains(requests[0].Arguments, "hook-marker") {
 				t.Fatalf("approval hook requests = %+v", requests)

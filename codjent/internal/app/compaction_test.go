@@ -19,7 +19,7 @@ import (
 )
 
 func TestStartCompactionRejectsOversizedInstructions(t *testing.T) {
-	svc, _, _, _ := newTestService(t, AccessFull)
+	svc, _, _, _ := newTestService(t)
 	thread, err := svc.CreateThread(context.Background(), CreateThreadInput{})
 	if err != nil {
 		t.Fatalf("CreateThread: %v", err)
@@ -63,7 +63,7 @@ func TestCompactionTranscriptLimitAccountsForInstructionsAndSmallWindows(t *test
 }
 
 func TestCompactionKeepsThreadReservedUntilRelease(t *testing.T) {
-	svc, store, _, _ := newTestService(t, AccessFull, scriptedStep{text: "summary"}, scriptedStep{text: "next"})
+	svc, store, _, _ := newTestService(t, scriptedStep{text: "summary"}, scriptedStep{text: "next"})
 	thread, err := svc.CreateThread(context.Background(), CreateThreadInput{})
 	if err != nil {
 		t.Fatalf("CreateThread: %v", err)
@@ -114,12 +114,11 @@ func (cancelingModelSource) NewModel(ctx context.Context, _, _ string) (llm.Mode
 func TestCompactionCanceledDuringModelCreation(t *testing.T) {
 	store := newFakeStore()
 	svc, err := New(Config{
-		Store:             store,
-		Models:            cancelingModelSource{},
-		Workspace:         t.TempDir(),
-		DefaultProvider:   "test",
-		DefaultModel:      "test-model",
-		DefaultAccessMode: AccessFull,
+		Store:           store,
+		Models:          cancelingModelSource{},
+		Workspace:       t.TempDir(),
+		DefaultProvider: "test",
+		DefaultModel:    "test-model",
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -346,13 +345,12 @@ func TestAutoCompactionProactiveReactiveCheckpointsAndKillSwitch(t *testing.T) {
 		}
 
 		svc, err := New(Config{
-			Store:             store,
-			Checkpoints:       checkpoints,
-			Models:            staticModelSource{model: model},
-			Workspace:         workspace,
-			DefaultProvider:   "test",
-			DefaultModel:      "compact-model",
-			DefaultAccessMode: AccessFull,
+			Store:           store,
+			Checkpoints:     checkpoints,
+			Models:          staticModelSource{model: model},
+			Workspace:       workspace,
+			DefaultProvider: "test",
+			DefaultModel:    "compact-model",
 		})
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -478,7 +476,6 @@ func TestAutoCompactionProactiveReactiveCheckpointsAndKillSwitch(t *testing.T) {
 				Workspace:          t.TempDir(),
 				DefaultProvider:    "test",
 				DefaultModel:       "compact-model",
-				DefaultAccessMode:  AccessFull,
 				DisableAutoCompact: disableAuto,
 			})
 			if err != nil {
@@ -578,13 +575,12 @@ func TestAutoCompactionProactiveReactiveCheckpointsAndKillSwitch(t *testing.T) {
 		}
 
 		svc, err := New(Config{
-			Store:             store,
-			Checkpoints:       checkpoints,
-			Models:            staticModelSource{model: model},
-			Workspace:         t.TempDir(),
-			DefaultProvider:   "test",
-			DefaultModel:      "compact-model",
-			DefaultAccessMode: AccessFull,
+			Store:           store,
+			Checkpoints:     checkpoints,
+			Models:          staticModelSource{model: model},
+			Workspace:       t.TempDir(),
+			DefaultProvider: "test",
+			DefaultModel:    "compact-model",
 		})
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -655,13 +651,12 @@ func TestAutoCompactionProactiveReactiveCheckpointsAndKillSwitch(t *testing.T) {
 		}
 
 		svc, err := New(Config{
-			Store:             store,
-			Checkpoints:       checkpoints,
-			Models:            staticModelSource{model: model},
-			Workspace:         t.TempDir(),
-			DefaultProvider:   "test",
-			DefaultModel:      "compact-model",
-			DefaultAccessMode: AccessFull,
+			Store:           store,
+			Checkpoints:     checkpoints,
+			Models:          staticModelSource{model: model},
+			Workspace:       t.TempDir(),
+			DefaultProvider: "test",
+			DefaultModel:    "compact-model",
 		})
 		if err != nil {
 			t.Fatalf("New: %v", err)

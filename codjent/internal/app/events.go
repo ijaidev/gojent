@@ -9,18 +9,16 @@ import (
 
 // Event types emitted by a run.
 const (
-	EventRunStarted       = "run_started"
-	EventTextDelta        = "text_delta"
-	EventThinkingDelta    = "thinking_delta"
-	EventToolCall         = "tool_call"
-	EventToolResult       = "tool_result"
-	EventCompaction       = "compaction"
-	EventUsage            = "usage"
-	EventApprovalRequired = "approval_required"
-	EventApprovalResolved = "approval_resolved"
-	EventRunCompleted     = "run_completed"
-	EventRunFailed        = "run_failed"
-	EventRunCanceled      = "run_canceled"
+	EventRunStarted    = "run_started"
+	EventTextDelta     = "text_delta"
+	EventThinkingDelta = "thinking_delta"
+	EventToolCall      = "tool_call"
+	EventToolResult    = "tool_result"
+	EventCompaction    = "compaction"
+	EventUsage         = "usage"
+	EventRunCompleted  = "run_completed"
+	EventRunFailed     = "run_failed"
+	EventRunCanceled   = "run_canceled"
 )
 
 // Event is one ordered run event. The sequence ID is stable for replay.
@@ -33,10 +31,9 @@ type Event struct {
 
 // RunStartedEvent describes the run setup.
 type RunStartedEvent struct {
-	ThreadID   string     `json:"thread_id"`
-	Provider   string     `json:"provider"`
-	Model      string     `json:"model"`
-	AccessMode AccessMode `json:"access_mode"`
+	ThreadID string `json:"thread_id"`
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
 }
 
 // TextDeltaEvent is a chunk of assistant text. Index is the canonical part
@@ -98,18 +95,6 @@ type UsageEvent struct {
 	Step          int       `json:"step"`
 	Usage         llm.Usage `json:"usage"`
 	ContextWindow int       `json:"context_window,omitempty"`
-}
-
-// ApprovalRequiredEvent asks the client to allow or deny a tool call.
-type ApprovalRequiredEvent struct {
-	Approval PendingApproval `json:"approval"`
-}
-
-// ApprovalResolvedEvent reports the decision for an approval request.
-type ApprovalResolvedEvent struct {
-	ApprovalID string `json:"approval_id"`
-	Allow      bool   `json:"allow"`
-	Note       string `json:"note,omitempty"`
 }
 
 // RunCompletedEvent closes a successful run.

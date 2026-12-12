@@ -29,7 +29,6 @@ const (
 	codeMethodNotFound     = -32601
 	codeInvalidParams      = -32602
 	codeInternalError      = -32603
-	codeAuthentication     = -32000
 	codeUnknownSession     = -32002
 	codeUnsupportedVersion = -32022
 	codeRequestCancelled   = -32800
@@ -68,7 +67,11 @@ func internalError(err error) *rpcError {
 }
 
 func unknownSession(id string) *rpcError {
-	return &rpcError{Code: codeUnknownSession, Message: fmt.Sprintf("unknown session %q", id)}
+	err := &rpcError{Code: codeUnknownSession, Message: fmt.Sprintf("unknown session %q", id)}
+	if id != "" {
+		err.Data = map[string]any{"sessionId": id}
+	}
+	return err
 }
 
 type initializeParams struct {
@@ -98,6 +101,11 @@ type promptParams struct {
 
 type cancelParams struct {
 	SessionID string `json:"sessionId"`
+}
+
+type cancelTerminalParams struct {
+	SessionID  string `json:"sessionId"`
+	TerminalID string `json:"terminalId"`
 }
 
 type listSessionsParams struct {

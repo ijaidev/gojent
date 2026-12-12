@@ -162,20 +162,23 @@ type terminalStream struct {
 
 // emitTerminals forwards buffered process events as ACP session updates.
 func (s *runStreamState) emitTerminals(events []app.ProcessEvent) {
-	for _, event := range events {
-		s.emitTerminal(event)
-	}
-}
-
-func (s *runStreamState) emitTerminal(event app.ProcessEvent) {
-	callID := event.ToolCallID
-	if callID == "" {
+	if len(events) == 0 {
 		return
 	}
 	if s.liveTerminals == nil {
 		s.liveTerminals = make(map[string]*terminalStream)
 	}
-	terminal := s.liveTerminals[callID]
+	for _, event := range events {
+		emitTerminalEvent(s.server, s.sessionID, s.liveTerminals, event)
+	}
+}
+
+func emitTerminalEvent(server *Server, sessionID string, live map[string]*terminalStream, event app.ProcessEvent) {
+	callID := event.ToolCallID
+	if callID == "" {
+		return
+	}
+	terminal := live[callID]
 
 	switch event.Kind {
 	case exec.ProcessEventStart:
@@ -187,20 +190,24 @@ func (s *runStreamState) emitTerminal(event app.ProcessEvent) {
 			return
 		}
 		terminal = &terminalStream{id: event.ProcessID, started: true}
-		s.liveTerminals[callID] = terminal
-		s.server.notify("session/update", map[string]any{
-			"sessionId": s.sessionID,
+		live[callID] = terminal
+		server.registerLiveTerminal(sessionID, terminal.id)
+		server.notify("session/update", map[string]any{
+			"sessionId": sessionID,
 			"update": map[string]any{
 				"sessionUpdate": "terminal_update",
 				"terminalId":    terminal.id,
 				"command":       snapshot.Command,
 				"cwd":           snapshot.WorkingDir,
+				"capabilities": map[string]any{
+					"cancel": map[string]any{},
+				},
 			},
 		})
-		// Link the terminal to its tool call after the initial tool_call frame
-		// has been sent. A client can also retain the terminal by ID alone.
-		s.server.notify("session/update", map[string]any{
-			"sessionId": s.sessionID,
+		// Link the terminal to its tool call after the initial tool_call_update
+		// frame has been sent. A client can also retain the terminal by ID alone.
+		server.notify("session/update", map[string]any{
+			"sessionId": sessionID,
 			"update": map[string]any{
 				"sessionUpdate": "tool_call_update",
 				"toolCallId":    callID,
@@ -216,8 +223,8 @@ func (s *runStreamState) emitTerminal(event app.ProcessEvent) {
 		}
 		for start := 0; start < len(event.Data); start += terminalChunkBytes {
 			end := min(start+terminalChunkBytes, len(event.Data))
-			s.server.notify("session/update", map[string]any{
-				"sessionId": s.sessionID,
+			server.notify("session/update", map[string]any{
+				"sessionId": sessionID,
 				"update": map[string]any{
 					"sessionUpdate": "terminal_output_chunk",
 					"terminalId":    terminal.id,
@@ -230,6 +237,7 @@ func (s *runStreamState) emitTerminal(event app.ProcessEvent) {
 			return
 		}
 		terminal.exited = true
+		server.unregisterLiveTerminal(terminal.id)
 		exitStatus := make(map[string]any)
 		if snapshot := event.Snapshot; snapshot != nil {
 			if snapshot.ExitCode != nil {
@@ -239,12 +247,13 @@ func (s *runStreamState) emitTerminal(event app.ProcessEvent) {
 				exitStatus["signal"] = snapshot.Signal
 			}
 		}
-		s.server.notify("session/update", map[string]any{
-			"sessionId": s.sessionID,
+		server.notify("session/update", map[string]any{
+			"sessionId": sessionID,
 			"update": map[string]any{
 				"sessionUpdate": "terminal_update",
 				"terminalId":    terminal.id,
 				"exitStatus":    exitStatus,
+				"capabilities":  map[string]any{},
 			},
 		})
 	}
@@ -253,7 +262,11 @@ func (s *runStreamState) emitTerminal(event app.ProcessEvent) {
 // terminalContent returns the terminal anchor for a tool call once its process
 // has started.
 func (s *runStreamState) terminalContent(callID string) map[string]any {
-	terminal := s.liveTerminals[callID]
+	return terminalContentFor(s.liveTerminals, callID)
+}
+
+func terminalContentFor(live map[string]*terminalStream, callID string) map[string]any {
+	terminal := live[callID]
 	if terminal == nil || !terminal.started {
 		return nil
 	}

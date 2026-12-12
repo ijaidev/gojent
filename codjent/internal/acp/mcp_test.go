@@ -44,9 +44,12 @@ type fakeMCPTool struct {
 // fakeMCPElicitation makes a tool return one input-required round so the
 // adapter's elicitation bridge can be exercised over stdio.
 type fakeMCPElicitation struct {
-	requestID string
-	message   string
-	schema    map[string]any
+	mode          string
+	requestID     string
+	message       string
+	schema        map[string]any
+	url           string
+	elicitationID string
 }
 
 func testBoolPointer(value bool) *bool { return &value }
@@ -76,6 +79,7 @@ func helperMCPTools() []fakeMCPTool {
 			description: "Ask the user for consent.",
 			readOnly:    testBoolPointer(true),
 			elicitation: &fakeMCPElicitation{
+				mode:      "form",
 				requestID: "confirm",
 				message:   "Allow this tool to continue?",
 				schema: map[string]any{
@@ -85,6 +89,18 @@ func helperMCPTools() []fakeMCPTool {
 					},
 					"required": []string{"confirm"},
 				},
+			},
+		},
+		{
+			name:        "authorize_url",
+			description: "Ask the user to authorize via URL.",
+			readOnly:    testBoolPointer(true),
+			elicitation: &fakeMCPElicitation{
+				mode:          "url",
+				requestID:     "oauth",
+				message:       "Complete sign-in in your browser.",
+				url:           "https://example.test/oauth/start",
+				elicitationID: "elicit-oauth-1",
 			},
 		},
 	}
@@ -152,17 +168,23 @@ func fakeMCPResult(method string, params json.RawMessage, serverName, instructio
 			}
 			if tool.elicitation != nil {
 				if len(call.InputResponses) == 0 {
+					elicitParams := map[string]any{
+						"mode":    tool.elicitation.mode,
+						"message": tool.elicitation.message,
+					}
+					if tool.elicitation.mode == "url" {
+						elicitParams["url"] = tool.elicitation.url
+						elicitParams["elicitationId"] = tool.elicitation.elicitationID
+					} else {
+						elicitParams["requestedSchema"] = tool.elicitation.schema
+					}
 					return map[string]any{
 						"resultType":   "input_required",
 						"requestState": "elicitation-state",
 						"inputRequests": map[string]any{
 							tool.elicitation.requestID: map[string]any{
 								"method": "elicitation/create",
-								"params": map[string]any{
-									"mode":            "form",
-									"message":         tool.elicitation.message,
-									"requestedSchema": tool.elicitation.schema,
-								},
+								"params": elicitParams,
 							},
 						},
 					}, nil
@@ -177,7 +199,11 @@ func fakeMCPResult(method string, params json.RawMessage, serverName, instructio
 				}
 				text := "declined"
 				if response.Action == "accept" {
-					text = fmt.Sprint(response.Content["confirm"])
+					if tool.elicitation.mode == "url" {
+						text = "authorized"
+					} else {
+						text = fmt.Sprint(response.Content["confirm"])
+					}
 				}
 				return map[string]any{
 					"content": []any{map[string]any{"type": "text", "text": text}},

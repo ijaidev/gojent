@@ -63,13 +63,27 @@ type ChildToolApprovalRequest struct {
 // ChildToolApprovalFunc gates tool calls inside child subagent runs.
 type ChildToolApprovalFunc func(ctx context.Context, req ChildToolApprovalRequest) (ToolApprovalDecision, error)
 
+// ChildProcessEvent is a live managed-process event from a child subagent's
+// execute_command tool, tagged with the child subagent and session IDs.
+type ChildProcessEvent struct {
+	SubagentID string
+	SessionID  string
+	ProcessEvent
+}
+
+// ChildProcessObserver receives live lifecycle and output events for processes
+// started inside child subagents. It is called synchronously on the process
+// output path and must return promptly.
+type ChildProcessObserver func(ChildProcessEvent)
+
 // SessionSubagentConfig configures a session-scoped subagent host.
 type SessionSubagentConfig struct {
-	ParentThreadID string
-	Cwd            string
-	AdditionalDirs []string
-	Observer       subagent.Observer
-	Approval       ChildToolApprovalFunc
+	ParentThreadID  string
+	Cwd             string
+	AdditionalDirs  []string
+	Observer        subagent.Observer
+	ProcessObserver ChildProcessObserver
+	Approval        ChildToolApprovalFunc
 }
 
 // SessionSubagents owns the session-scoped subagent manager, lifecycle tools,
@@ -153,7 +167,7 @@ func (s *Service) NewSessionSubagents(cfg SessionSubagentConfig) (*SessionSubage
 		},
 		Workspace: scopedWorkspace,
 		ToolBuilder: func(ctx context.Context, req subagent.ToolBuildRequest) ([]tool.Tool, error) {
-			return host.buildTools(ctx, s.store, parentThreadID, parentCwd, additionalDirs, req)
+			return host.buildTools(ctx, s.store, parentThreadID, parentCwd, additionalDirs, cfg.ProcessObserver, req)
 		},
 		RunHooks: func(ctx context.Context, meta subagent.RunMeta) subagent.RunHooksResult {
 			return s.subagentRunHooks(ctx, host, parentThreadID, cfg.Approval, meta)
@@ -226,6 +240,35 @@ func (h *SessionSubagents) ContextWindow(sessionID string) int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.contextWindows[sessionID]
+}
+
+// CancelProcess accepts cancellation of one running process started by any
+// child subagent owned by this host.
+func (h *SessionSubagents) CancelProcess(processID string) error {
+	if h == nil {
+		return ErrProcessNotRunning
+	}
+	processID = strings.TrimSpace(processID)
+	if processID == "" {
+		return ErrProcessNotRunning
+	}
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return ErrClosed
+	}
+	sets := slices.Clone(h.execTools)
+	h.mu.Unlock()
+
+	for _, set := range sets {
+		if set == nil {
+			continue
+		}
+		if err := cancelManagedProcess(set.Manager(), processID); err == nil {
+			return nil
+		}
+	}
+	return ErrProcessNotRunning
 }
 
 // Close cancels all active subagents, waits for worker goroutines to exit, and
@@ -330,7 +373,7 @@ func (h *SessionSubagents) setContextWindow(sessionID string, window int) {
 	h.contextWindows[sessionID] = window
 }
 
-func (h *SessionSubagents) buildTools(ctx context.Context, store Store, rootThreadID, parentCwd string, parentAdditionalDirs []string, req subagent.ToolBuildRequest) ([]tool.Tool, error) {
+func (h *SessionSubagents) buildTools(ctx context.Context, store Store, rootThreadID, parentCwd string, parentAdditionalDirs []string, processObserver ChildProcessObserver, req subagent.ToolBuildRequest) ([]tool.Tool, error) {
 	if len(req.RequestedTools) == 0 {
 		return nil, nil
 	}
@@ -357,7 +400,7 @@ func (h *SessionSubagents) buildTools(ctx context.Context, store Store, rootThre
 		}
 	}
 
-	tools, execTools, err := newToolsForNames(cwd, additionalDirs, req.RequestedTools)
+	tools, execTools, err := newToolsForNames(cwd, additionalDirs, req.RequestedTools, req.SubagentID, processObserver)
 	if err != nil {
 		return nil, err
 	}
@@ -376,7 +419,7 @@ func (h *SessionSubagents) buildTools(ctx context.Context, store Store, rootThre
 	return tools, nil
 }
 
-func newToolsForNames(workspace string, additionalDirs, requested []string) ([]tool.Tool, *exec.Tools, error) {
+func newToolsForNames(workspace string, additionalDirs, requested []string, subagentID string, processObserver ChildProcessObserver) ([]tool.Tool, *exec.Tools, error) {
 	fsConfig := fs.Config{BaseDir: workspace, AdditionalDirs: additionalDirs}
 
 	var (
@@ -392,9 +435,16 @@ func newToolsForNames(workspace string, additionalDirs, requested []string) ([]t
 
 	execByName := make(map[string]tool.Tool)
 	if needExec {
+		var hub *processHub
+		var mgrObserver exec.ProcessObserver
+		if processObserver != nil {
+			hub = newProcessHub()
+			mgrObserver = hub.observe
+		}
 		manager, err := exec.NewManager(exec.ManagerConfig{
 			BaseDir:        workspace,
 			AdditionalDirs: additionalDirs,
+			Observer:       mgrObserver,
 		})
 		if err != nil {
 			return nil, nil, err
@@ -406,6 +456,14 @@ func newToolsForNames(workspace string, additionalDirs, requested []string) ([]t
 		}
 		execTools = created
 		for _, candidate := range created.All() {
+			if hub != nil && candidate.Spec().Name == "execute_command" {
+				candidate = &childObservedTool{
+					inner:      candidate,
+					hub:        hub,
+					subagentID: subagentID,
+					observer:   processObserver,
+				}
+			}
 			execByName[candidate.Spec().Name] = candidate
 		}
 	}
@@ -453,6 +511,39 @@ func newToolsForNames(workspace string, additionalDirs, requested []string) ([]t
 	return built, execTools, nil
 }
 
+// childObservedTool wraps a child subagent's execute_command tool so every
+// process it starts is tagged with the child subagent ID, session ID, and
+// tool call ID before forwarding to the session's ChildProcessObserver.
+type childObservedTool struct {
+	inner      tool.Tool
+	hub        *processHub
+	subagentID string
+	observer   ChildProcessObserver
+}
+
+func (t *childObservedTool) Spec() tool.Spec {
+	return t.inner.Spec()
+}
+
+func (t *childObservedTool) Execute(ctx context.Context, call tool.Call) (tool.Result, error) {
+	sessionID := ""
+	if activeSess, ok := session.FromContext(ctx); ok {
+		sessionID = activeSess.ID
+	}
+	wrapped := &observedTool{
+		inner: t.inner,
+		hub:   t.hub,
+		observer: func(ev ProcessEvent) {
+			t.observer(ChildProcessEvent{
+				SubagentID:   t.subagentID,
+				SessionID:    sessionID,
+				ProcessEvent: ev,
+			})
+		},
+	}
+	return wrapped.Execute(ctx, call)
+}
+
 func (s *Service) createSubagentSession(ctx context.Context, fallbackParentID string, req subagent.SessionCreateRequest) (session.Session, error) {
 	parentID := strings.TrimSpace(req.ParentSessionID)
 	if parentID == "" {
@@ -490,7 +581,6 @@ func (s *Service) createSubagentSession(ctx context.Context, fallbackParentID st
 		Title:               title,
 		Provider:            parentThread.Provider,
 		Model:               parentThread.Model,
-		AccessMode:          parentThread.AccessMode,
 		Cwd:                 cwd,
 		AdditionalDirs:      additionalDirs,
 		ReasoningLevel:      parentThread.ReasoningLevel,
@@ -613,7 +703,7 @@ func (s *Service) subagentRunHooks(
 					}
 					return agent.Allow, nil
 				}
-				if childThread.AccessMode == AccessAsk && (isMutatingTool(host, req.Call.Name, args) || req.Call.Name == "subagent_cancel") {
+				if isMutatingTool(host, req.Call.Name, args) || req.Call.Name == "subagent_cancel" {
 					return agent.Deny, nil
 				}
 				return agent.Allow, nil

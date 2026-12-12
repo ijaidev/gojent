@@ -9,6 +9,30 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-12
+
+### Added
+
+- Emit ACP v2 `state_update: requires_action` transitions while root or child subagent sessions wait on `session/request_permission` or `elicitation/create` (returning to `running` on resume, or going directly to `idle` on cancellation), and populate `ElicitationSessionScope.toolCallId` for both `ask_user` and MCP tool elicitations.
+- Bridge MCP URL-mode elicitations (`mode: "url"`) to ACP `elicitation/create` when the client advertises `capabilities.elicitation.url` (validating HTTP/HTTPS URIs and declining cleanly when unsupported).
+- Stream live ACP `terminal_update` and `terminal_output_chunk` frames (plus `type: "terminal"` tool-call anchors) for `execute_command` calls executed inside child subagents via `app.SessionSubagentConfig.ProcessObserver`.
+- Support client-initiated `terminal/cancel` over ACP for live root and child subagent terminals, advertising `capabilities.cancel` on running `terminal_update` frames, clearing it on exit, and enforcing per-session ownership (`-32602` for unknown, cross-session, or exited terminals).
+- Rehydrate `tools/task` state from persisted thread history on `session/resume` and `session/fork` (preserving sequential task IDs and statuses across restarts and compaction) and emit the current `plan_update` during `session/resume` replay.
+
+### Changed
+
+- Upgraded `github.com/ijaidev/gojent` to `v0.7.0` and `github.com/ijaidev/gojent/mcp` to `v0.3.0`, replacing local ACP task-status validation, task-list JSON decoding, and call-ID context wrappers with `task.Tracker.List`, `tool.CallIDFromContext`, and capability-accurate `mcp.WithElicitationModes` advertisement.
+- Align `codjent acp` with ACP v2 (`schema/v2`, `2.0.0-beta.7`):
+  - Emit `tool_call_update` exclusively (removing legacy v1 `tool_call` session updates across live runs, subagents, and replay).
+  - Send ACP v2 `session/request_permission` requests with top-level `title` and `subject: {type: "tool_call", toolCall: ...}` instead of legacy top-level `toolCall`.
+  - Emit ACP v2 `diff` tool call content blocks using structured `changes` (`operation`, `path`, `fileType`) and `patch` (`format: "git_patch"` with native absolute paths and no `a/`/`b/` prefixes) instead of legacy `path`/`oldText`/`newText`.
+  - Emit MCP `notice` session updates unconditionally without gating on removed `capabilities.session.notices`.
+  - Include `SessionNotFoundErrorData` (`{"sessionId": ...}`) on `-32002` unknown-session errors and map service shutdown (`app.ErrClosed`) to `-32800` instead of `-32000`.
+
+### Removed
+
+- **Breaking:** Removed non-ACP runtime leftovers: `--access-mode` / `CODJENT_ACCESS_MODE` (`app.AccessMode`), the legacy in-process approval channel (`PendingApproval`, `RunWaitingApproval`, `EventApprovalRequired`/`EventApprovalResolved`, `ResolveApproval`), unused web frontend JSON projections (`MessageView`, `PartView`, `ToolCallView`, `Message.MarshalJSON`, `ThreadDetail.MarshalJSON`), and unused `Store.ReplaceMessages`. Mutating tool calls now always fail closed when no transport approval hook is installed.
+
 ## [0.6.0] - 2026-12-11
 
 ### Added
@@ -160,7 +184,8 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
   persistence, runtime provider settings catalog, HTTP/SSE API, image
   attachments, and workspace tools.
 
-[Unreleased]: https://github.com/ijaidev/gojent/compare/codjent/v0.6.0...HEAD
+[Unreleased]: https://github.com/ijaidev/gojent/compare/codjent/v0.7.0...HEAD
+[0.7.0]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.7.0
 [0.6.0]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.6.0
 [0.5.0]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.5.0
 [0.4.0]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.4.0

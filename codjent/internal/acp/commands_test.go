@@ -211,9 +211,7 @@ func TestSessionNewEmitsMCPNoticeForFailedServer(t *testing.T) {
 
 	const secret = "Bearer notice-test-secret"
 	h := newHarness(t, func() llm.Model { return mockllm.New("unused") })
-	initializeHarnessWith(t, h, map[string]any{
-		"session": map[string]any{"notices": map[string]any{}},
-	})
+	initializeHarness(t, h)
 
 	response, notifications := h.call(2, "session/new", map[string]any{
 		"cwd": t.TempDir(),
@@ -260,36 +258,6 @@ func TestSessionNewEmitsMCPNoticeForFailedServer(t *testing.T) {
 		if strings.Contains(h.logs.String(), value) {
 			t.Fatalf("logs leaked %q: %s", value, h.logs.String())
 		}
-	}
-}
-
-func TestSessionNewNoticeRequiresClientCapability(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "unavailable", http.StatusInternalServerError)
-	}))
-	defer server.Close()
-
-	h := newHarness(t, func() llm.Model { return mockllm.New("unused") })
-	initializeHarness(t, h)
-	response, notifications := h.call(2, "session/new", map[string]any{
-		"cwd": t.TempDir(),
-		"mcpServers": []any{
-			map[string]any{"type": "http", "name": "remote", "url": server.URL},
-		},
-	})
-	result := resultOf(t, response)
-	sessionID, _ := result["sessionId"].(string)
-	if sessionID == "" {
-		t.Fatalf("session/new returned no sessionId: %v", result)
-	}
-	if update := findUpdate(notifications, "notice"); update != nil {
-		t.Fatalf("notice emitted without client capability: %v", update)
-	}
-	h.nextUpdate("available_commands_update")
-	response, notifications = h.call(3, "session/close", map[string]any{"sessionId": sessionID})
-	resultOf(t, response)
-	if update := findUpdate(notifications, "notice"); update != nil {
-		t.Fatalf("notice emitted without client capability: %v", update)
 	}
 }
 

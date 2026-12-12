@@ -89,6 +89,7 @@ func (s *Server) prompt(ctx context.Context, raw json.RawMessage) (any, *rpcErro
 
 	permissions := newRunPermissions(planMode)
 	terminals := newRunTerminals()
+	startReady := sess.prepareRunStart()
 	run, err := s.service.StartMessageWith(ctx, sess.id, app.StartMessageInput{
 		Content:      content,
 		Attachments:  attachments,
@@ -101,6 +102,7 @@ func (s *Server) prompt(ctx context.Context, raw json.RawMessage) (any, *rpcErro
 		Observer: terminals.observe,
 	})
 	if err != nil {
+		sess.abortRunStart(startReady)
 		return nil, mapAppError(err, sess.id)
 	}
 
@@ -113,12 +115,8 @@ func (s *Server) prompt(ctx context.Context, raw json.RawMessage) (any, *rpcErro
 	}
 	sess.setActive(run.ID)
 
-	s.notify("session/update", map[string]any{
-		"sessionId": sess.id,
-		"update": map[string]any{
-			"sessionUpdate": "state_update",
-			"state":         "running",
-		},
+	sess.emitRunStarted(run.ID, startReady, func() {
+		s.notifyState(sess.id, "running")
 	})
 	s.notify("session/update", map[string]any{
 		"sessionId": sess.id,
@@ -310,7 +308,9 @@ func (s *Server) streamRun(ctx context.Context, sess *session, runID string, per
 
 	backlog, live, cancel, err := s.service.Subscribe(runID, 0)
 	if err != nil {
-		s.notifyIdle(sess.id, "error", err.Error(), nil)
+		sess.emitRunIdle(runID, func() {
+			s.notifyIdle(sess.id, "error", err.Error(), nil)
+		})
 		return
 	}
 	defer func() {
@@ -650,17 +650,6 @@ func (s *runStreamState) handle(event app.Event) bool {
 			return false
 		}
 		s.server.notifyCompaction(s.sessionID, comp.ID, comp.Status, comp.Summary, comp.Error)
-	case app.EventApprovalRequired:
-		approval, ok := event.Data.(app.ApprovalRequiredEvent)
-		if !ok {
-			return false
-		}
-		// ACP runs install an approval hook, so this is only reachable if that
-		// hook is missing. Deny rather than leave the run waiting forever.
-		_ = s.server.service.ResolveApproval(s.runID, approval.Approval.ID, app.ApprovalDecision{
-			Allow: false,
-			Note:  "ACP run has no permission handler",
-		})
 	case app.EventUsage:
 		usage, ok := event.Data.(app.UsageEvent)
 		if !ok {
@@ -680,14 +669,18 @@ func (s *runStreamState) handle(event app.Event) bool {
 		}
 		// Announce idle before releasing waiters so a close that is waiting for
 		// this run observes the final state update already written.
-		s.server.notifyIdle(s.sessionID, stopReason(completed.FinishReason), "", &completed.Usage)
+		s.sess.emitRunIdle(s.runID, func() {
+			s.server.notifyIdle(s.sessionID, stopReason(completed.FinishReason), "", &completed.Usage)
+		})
 		s.sess.clearActive(s.runID)
 		return true
 	case app.EventRunCanceled:
 		if s.sess.subagentBridge != nil {
 			s.sess.subagentBridge.clearSessionCallRefs(s.sessionID)
 		}
-		s.server.notifyIdle(s.sessionID, "cancelled", "", s.usagePointer()) //nolint:misspell // ACP defines the British spelling.
+		s.sess.emitRunIdle(s.runID, func() {
+			s.server.notifyIdle(s.sessionID, "cancelled", "", s.usagePointer()) //nolint:misspell // ACP defines the British spelling.
+		})
 		s.sess.clearActive(s.runID)
 		return true
 	case app.EventRunFailed:
@@ -699,7 +692,9 @@ func (s *runStreamState) handle(event app.Event) bool {
 		if s.sess.subagentBridge != nil {
 			s.sess.subagentBridge.clearSessionCallRefs(s.sessionID)
 		}
-		s.server.notifyIdle(s.sessionID, "error", message, s.usagePointer())
+		s.sess.emitRunIdle(s.runID, func() {
+			s.server.notifyIdle(s.sessionID, "error", message, s.usagePointer())
+		})
 		s.sess.clearActive(s.runID)
 		return true
 	}
@@ -719,11 +714,7 @@ func (s *runStreamState) toolCall(call app.ToolCallEvent, status string) {
 		return
 	}
 	update := s.sess.toolCallFields(call.ID, call.Name, call.Arguments, status, nil)
-	sessionUpdate := "tool_call_update"
-	if status == "pending" {
-		sessionUpdate = "tool_call"
-	}
-	update["sessionUpdate"] = sessionUpdate
+	update["sessionUpdate"] = "tool_call_update"
 	s.server.notify("session/update", map[string]any{
 		"sessionId": s.sessionID,
 		"update":    update,
@@ -815,7 +806,9 @@ func (s *runStreamState) usage(event app.UsageEvent) {
 }
 
 func (s *runStreamState) fail(message string) {
-	s.server.notifyIdle(s.sessionID, "error", message, s.usagePointer())
+	s.sess.emitRunIdle(s.runID, func() {
+		s.server.notifyIdle(s.sessionID, "error", message, s.usagePointer())
+	})
 	s.sess.clearActive(s.runID)
 }
 

@@ -117,7 +117,7 @@ func (h *harness) drainInteractive(respond func(permission map[string]any) strin
 		update, _ := params["update"].(map[string]any)
 		trace.updates = append(trace.updates, update)
 		switch update["sessionUpdate"] {
-		case "tool_call", "tool_call_update":
+		case "tool_call_update":
 			id, _ := update["toolCallId"].(string)
 			trace.toolCalls[id] = append(trace.toolCalls[id], update)
 		case "plan_update":
@@ -126,6 +126,30 @@ func (h *harness) drainInteractive(respond func(permission map[string]any) strin
 			if update["state"] == "idle" {
 				return trace
 			}
+		}
+	}
+}
+
+func (t *promptTrace) states() []string {
+	var out []string
+	for _, update := range t.updates {
+		if update["sessionUpdate"] == "state_update" {
+			if state, ok := update["state"].(string); ok {
+				out = append(out, state)
+			}
+		}
+	}
+	return out
+}
+
+func assertStateSequence(t *testing.T, got, want []string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("state_update sequence = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("state_update sequence = %v, want %v", got, want)
 		}
 	}
 }
@@ -157,9 +181,23 @@ func permissionParams(t *testing.T, permission map[string]any) map[string]any {
 
 func permissionToolCall(t *testing.T, permission map[string]any) map[string]any {
 	t.Helper()
-	toolCall, ok := permissionParams(t, permission)["toolCall"].(map[string]any)
+	params := permissionParams(t, permission)
+	if title, _ := params["title"].(string); strings.TrimSpace(title) == "" {
+		t.Fatalf("permission title = %v, want non-empty string", params["title"])
+	}
+	if _, legacy := params["toolCall"]; legacy {
+		t.Fatalf("permission request must not include legacy top-level toolCall: %v", params)
+	}
+	subject, ok := params["subject"].(map[string]any)
 	if !ok {
-		t.Fatalf("permission toolCall = %T", permissionParams(t, permission)["toolCall"])
+		t.Fatalf("permission subject = %T (%v)", params["subject"], params["subject"])
+	}
+	if subject["type"] != "tool_call" {
+		t.Fatalf("permission subject.type = %v, want tool_call", subject["type"])
+	}
+	toolCall, ok := subject["toolCall"].(map[string]any)
+	if !ok {
+		t.Fatalf("permission subject.toolCall = %T", subject["toolCall"])
 	}
 	return toolCall
 }
@@ -186,7 +224,7 @@ func requireOptionKinds(t *testing.T, permission map[string]any) {
 	}
 }
 
-func requireDiff(t *testing.T, content any, path string) map[string]any {
+func requireDiff(t *testing.T, content any, path, wantOperation string) string {
 	t.Helper()
 	blocks, ok := content.([]any)
 	if !ok {
@@ -197,13 +235,35 @@ func requireDiff(t *testing.T, content any, path string) map[string]any {
 		if block["type"] != "diff" {
 			continue
 		}
-		if block["path"] != path {
-			t.Fatalf("diff path = %v, want %q", block["path"], path)
+		changes, ok := block["changes"].([]any)
+		if !ok || len(changes) != 1 {
+			t.Fatalf("diff changes = %v, want 1 entry", block["changes"])
 		}
-		return block
+		change, _ := changes[0].(map[string]any)
+		if change["path"] != path {
+			t.Fatalf("diff change path = %v, want %q", change["path"], path)
+		}
+		if change["operation"] != wantOperation {
+			t.Fatalf("diff change operation = %v, want %q", change["operation"], wantOperation)
+		}
+		if change["fileType"] != "text" {
+			t.Fatalf("diff change fileType = %v, want text", change["fileType"])
+		}
+		patch, ok := block["patch"].(map[string]any)
+		if !ok {
+			t.Fatalf("diff patch = %T (%v)", block["patch"], block["patch"])
+		}
+		if patch["format"] != "git_patch" {
+			t.Fatalf("diff patch.format = %v, want git_patch", patch["format"])
+		}
+		text, _ := patch["text"].(string)
+		if text == "" {
+			t.Fatalf("diff patch.text is empty: %v", block)
+		}
+		return text
 	}
 	t.Fatalf("content has no diff block for %q: %v", path, content)
-	return nil
+	return ""
 }
 
 func editFileCall(callID, path, oldString, newString string) llm.ToolCall {
@@ -275,9 +335,9 @@ func TestPermissionGatingReportsDiffAndRemembersAllowAlways(t *testing.T) {
 		if location["path"] != target {
 			t.Fatalf("permission location path = %v, want %q", location["path"], target)
 		}
-		diff := requireDiff(t, toolCall["content"], target)
-		if diff["oldText"] != "hello world\n" || diff["newText"] != "goodbye world\n" {
-			t.Fatalf("permission diff = %v", diff)
+		patch := requireDiff(t, toolCall["content"], target, "modify")
+		if !strings.Contains(patch, "-hello world\n") || !strings.Contains(patch, "+goodbye world\n") {
+			t.Fatalf("permission diff patch = %q", patch)
 		}
 		return permissionAllowAlways
 	})
@@ -289,9 +349,9 @@ func TestPermissionGatingReportsDiffAndRemembersAllowAlways(t *testing.T) {
 	if completed == nil || completed["status"] != "completed" {
 		t.Fatalf("call_edit completion = %v", completed)
 	}
-	diff := requireDiff(t, completed["content"], target)
-	if diff["oldText"] != "hello world\n" || diff["newText"] != "goodbye world\n" {
-		t.Fatalf("completion diff = %v", diff)
+	patch := requireDiff(t, completed["content"], target, "modify")
+	if !strings.Contains(patch, "-hello world\n") || !strings.Contains(patch, "+goodbye world\n") {
+		t.Fatalf("completion diff patch = %q", patch)
 	}
 	if status := trace.lastUpdate("call_edit_2")["status"]; status != "completed" {
 		t.Fatalf("call_edit_2 status = %v", status)
@@ -444,17 +504,16 @@ func TestWriteFileEmitsDiffFromSnapshot(t *testing.T) {
 		if toolCall["kind"] != "edit" {
 			t.Fatalf("write kind = %v", toolCall["kind"])
 		}
-		diff := requireDiff(t, toolCall["content"], map[string]string{
-			"call_new": newTarget, "call_overwrite": existingTarget,
-		}[fmt.Sprint(toolCall["toolCallId"])])
 		switch toolCall["toolCallId"] {
 		case "call_new":
-			if diff["oldText"] != nil || diff["newText"] != "fresh\n" {
-				t.Fatalf("new file diff = %v", diff)
+			patch := requireDiff(t, toolCall["content"], newTarget, "add")
+			if !strings.Contains(patch, "--- /dev/null\n") || !strings.Contains(patch, "+fresh\n") {
+				t.Fatalf("new file diff patch = %q", patch)
 			}
 		case "call_overwrite":
-			if diff["oldText"] != "before\n" || diff["newText"] != "after\n" {
-				t.Fatalf("overwrite diff = %v", diff)
+			patch := requireDiff(t, toolCall["content"], existingTarget, "modify")
+			if !strings.Contains(patch, "-before\n") || !strings.Contains(patch, "+after\n") {
+				t.Fatalf("overwrite diff patch = %q", patch)
 			}
 		}
 		return permissionAllowOnce
@@ -463,13 +522,13 @@ func TestWriteFileEmitsDiffFromSnapshot(t *testing.T) {
 		t.Fatalf("permission requests = %d, want 2", permissions)
 	}
 
-	newDiff := requireDiff(t, trace.lastUpdate("call_new")["content"], newTarget)
-	if newDiff["oldText"] != nil || newDiff["newText"] != "fresh\n" {
-		t.Fatalf("new file completion diff = %v", newDiff)
+	newPatch := requireDiff(t, trace.lastUpdate("call_new")["content"], newTarget, "add")
+	if !strings.Contains(newPatch, "--- /dev/null\n") || !strings.Contains(newPatch, "+fresh\n") {
+		t.Fatalf("new file completion diff patch = %q", newPatch)
 	}
-	overwriteDiff := requireDiff(t, trace.lastUpdate("call_overwrite")["content"], existingTarget)
-	if overwriteDiff["oldText"] != "before\n" || overwriteDiff["newText"] != "after\n" {
-		t.Fatalf("overwrite completion diff = %v", overwriteDiff)
+	overwritePatch := requireDiff(t, trace.lastUpdate("call_overwrite")["content"], existingTarget, "modify")
+	if !strings.Contains(overwritePatch, "-before\n") || !strings.Contains(overwritePatch, "+after\n") {
+		t.Fatalf("overwrite completion diff patch = %q", overwritePatch)
 	}
 	for path, want := range map[string]string{newTarget: "fresh\n", existingTarget: "after\n"} {
 		content, err := os.ReadFile(path)
@@ -566,9 +625,9 @@ func TestPermissionPathsUseClientRootsAndNeverLeakOutsideContent(t *testing.T) {
 			if location["path"] != wantPath {
 				t.Fatalf("inside location = %v, want %q", location["path"], wantPath)
 			}
-			diff := requireDiff(t, toolCall["content"], wantPath)
-			if diff["oldText"] != "hello\n" || diff["newText"] != "goodbye\n" {
-				t.Fatalf("inside diff = %v", diff)
+			patch := requireDiff(t, toolCall["content"], wantPath, "modify")
+			if !strings.Contains(patch, "-hello\n") || !strings.Contains(patch, "+goodbye\n") {
+				t.Fatalf("inside diff patch = %q", patch)
 			}
 			return permissionAllowOnce
 		case "call_escape":
@@ -636,12 +695,12 @@ func TestToolCallReportingKindsLocationsAndDiffs(t *testing.T) {
 
 	var readCall, grepCall, editCall map[string]any
 	for _, update := range trace.toolUpdates("call_read") {
-		if update["sessionUpdate"] == "tool_call" {
+		if update["sessionUpdate"] == "tool_call_update" && update["status"] == "pending" {
 			readCall = update
 		}
 	}
 	if readCall == nil || readCall["kind"] != "read" {
-		t.Fatalf("read tool_call = %v", readCall)
+		t.Fatalf("read tool_call_update = %v", readCall)
 	}
 	if title, _ := readCall["title"].(string); !strings.Contains(title, "note.txt") {
 		t.Fatalf("read title = %q", title)
@@ -656,12 +715,12 @@ func TestToolCallReportingKindsLocationsAndDiffs(t *testing.T) {
 	}
 
 	for _, update := range trace.toolUpdates("call_grep") {
-		if update["sessionUpdate"] == "tool_call" {
+		if update["sessionUpdate"] == "tool_call_update" && update["status"] == "pending" {
 			grepCall = update
 		}
 	}
 	if grepCall == nil || grepCall["kind"] != "search" {
-		t.Fatalf("grep tool_call = %v", grepCall)
+		t.Fatalf("grep tool_call_update = %v", grepCall)
 	}
 	if title, _ := grepCall["title"].(string); !strings.Contains(title, "alpha") {
 		t.Fatalf("grep title = %q", title)
@@ -672,12 +731,12 @@ func TestToolCallReportingKindsLocationsAndDiffs(t *testing.T) {
 	}
 
 	for _, update := range trace.toolUpdates("call_edit") {
-		if update["sessionUpdate"] == "tool_call" {
+		if update["sessionUpdate"] == "tool_call_update" && update["status"] == "pending" {
 			editCall = update
 		}
 	}
 	if editCall == nil || editCall["kind"] != "edit" {
-		t.Fatalf("edit tool_call = %v", editCall)
+		t.Fatalf("edit tool_call_update = %v", editCall)
 	}
 	editLocations, _ := editCall["locations"].([]any)
 	if len(editLocations) != 1 {
@@ -692,9 +751,9 @@ func TestToolCallReportingKindsLocationsAndDiffs(t *testing.T) {
 	if completed == nil || completed["status"] != "completed" {
 		t.Fatalf("edit completion = %v", completed)
 	}
-	diff := requireDiff(t, completed["content"], target)
-	if diff["oldText"] != "alpha\nbeta\n" || diff["newText"] != "alpha\nBETA\n" {
-		t.Fatalf("edit diff = %v", diff)
+	patch := requireDiff(t, completed["content"], target, "modify")
+	if !strings.Contains(patch, " alpha\n-beta\n+BETA\n") {
+		t.Fatalf("edit diff patch = %q", patch)
 	}
 	completedLocations, _ := completed["locations"].([]any)
 	if len(completedLocations) != 1 {
@@ -794,4 +853,219 @@ func TestConcurrentRejectAlwaysBlocksInFlightAllowOnce(t *testing.T) {
 
 	runConcurrent(permissionAllowOnce)
 	runConcurrent(permissionAllowAlways)
+}
+
+func TestFormatGitPatch(t *testing.T) {
+	t.Run("add file", func(t *testing.T) {
+		got := formatGitPatch("/repo/new.txt", nil, "first\nsecond\n")
+		want := "diff --git /repo/new.txt /repo/new.txt\n" +
+			"new file mode 100644\n" +
+			"--- /dev/null\n" +
+			"+++ /repo/new.txt\n" +
+			"@@ -0,0 +1,2 @@\n" +
+			"+first\n" +
+			"+second\n"
+		if got != want {
+			t.Fatalf("add patch =\n%s\nwant:\n%s", got, want)
+		}
+	})
+
+	t.Run("modify file with context", func(t *testing.T) {
+		old := "one\ntwo\nthree\n"
+		got := formatGitPatch("/repo/note.txt", &old, "one\nTWO\nthree\n")
+		want := "diff --git /repo/note.txt /repo/note.txt\n" +
+			"--- /repo/note.txt\n" +
+			"+++ /repo/note.txt\n" +
+			"@@ -1,3 +1,3 @@\n" +
+			" one\n" +
+			"-two\n" +
+			"+TWO\n" +
+			" three\n"
+		if got != want {
+			t.Fatalf("modify patch =\n%s\nwant:\n%s", got, want)
+		}
+	})
+
+	t.Run("no newline at eof and quoted path", func(t *testing.T) {
+		old := "hello"
+		got := formatGitPatch("/repo/my file.txt", &old, "world")
+		want := "diff --git \"/repo/my file.txt\" \"/repo/my file.txt\"\n" +
+			"--- \"/repo/my file.txt\"\n" +
+			"+++ \"/repo/my file.txt\"\n" +
+			"@@ -1 +1 @@\n" +
+			"-hello\n" +
+			"\\ No newline at end of file\n" +
+			"+world\n" +
+			"\\ No newline at end of file\n"
+		if got != want {
+			t.Fatalf("quoted/no-eof patch =\n%s\nwant:\n%s", got, want)
+		}
+	})
+
+	t.Run("identical content omits patch", func(t *testing.T) {
+		old := "same\n"
+		if got := formatGitPatch("/repo/same.txt", &old, "same\n"); got != "" {
+			t.Fatalf("identical patch = %q, want empty", got)
+		}
+	})
+
+	t.Run("append line after missing eof newline", func(t *testing.T) {
+		old := "hello"
+		got := formatGitPatch("/repo/eof.txt", &old, "hello\nworld\n")
+		want := "diff --git /repo/eof.txt /repo/eof.txt\n" +
+			"--- /repo/eof.txt\n" +
+			"+++ /repo/eof.txt\n" +
+			"@@ -1 +1,2 @@\n" +
+			"-hello\n" +
+			"\\ No newline at end of file\n" +
+			"+hello\n" +
+			"+world\n"
+		if got != want {
+			t.Fatalf("append after missing eof patch =\n%s\nwant:\n%s", got, want)
+		}
+	})
+
+	t.Run("remove line leaving missing eof newline", func(t *testing.T) {
+		old := "hello\nworld\n"
+		got := formatGitPatch("/repo/eof.txt", &old, "hello")
+		want := "diff --git /repo/eof.txt /repo/eof.txt\n" +
+			"--- /repo/eof.txt\n" +
+			"+++ /repo/eof.txt\n" +
+			"@@ -1,2 +1 @@\n" +
+			"-hello\n" +
+			"+hello\n" +
+			"\\ No newline at end of file\n" +
+			"-world\n"
+		if got != want {
+			t.Fatalf("remove leaving missing eof patch =\n%s\nwant:\n%s", got, want)
+		}
+	})
+}
+
+func TestBeginActionGuardsCanceledContextAndToolTimeout(t *testing.T) {
+	sess := &session{id: "s1"}
+	ready := sess.prepareRunStart()
+	var states []string
+	sess.emitRunStarted("run-1", ready, func() {
+		states = append(states, "running")
+	})
+
+	// An already-canceled context from a stale call must not emit requires_action.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	endStale := sess.beginAction(canceledCtx, func() {
+		states = append(states, "requires_action")
+	})
+	endStale(func() {
+		states = append(states, "running")
+	})
+	assertStateSequence(t, states, []string{"running"})
+
+	// A tool-local timeout (without run cancellation) must restore running.
+	toolCtx, toolCancel := context.WithTimeout(context.Background(), time.Hour)
+	endTimedOut := sess.beginAction(toolCtx, func() {
+		states = append(states, "requires_action")
+	})
+	toolCancel()
+	endTimedOut(func() {
+		states = append(states, "running")
+	})
+	assertStateSequence(t, states, []string{"running", "requires_action", "running"})
+
+	// An actual run cancellation must suppress running after requires_action.
+	endCanceled := sess.beginAction(context.Background(), func() {
+		states = append(states, "requires_action")
+	})
+	sess.markRunCanceled("run-1")
+	endCanceled(func() {
+		states = append(states, "running")
+	})
+	assertStateSequence(t, states, []string{"running", "requires_action", "running", "requires_action"})
+}
+
+func TestUnknownSessionErrorIncludesSessionIDData(t *testing.T) {
+	h := newHarness(t, func() llm.Model { return mockllm.New("unused") })
+	initializeHarness(t, h)
+
+	response, _ := h.call(2, "session/prompt", map[string]any{
+		"sessionId": "missing-session",
+		"prompt":    []any{map[string]any{"type": "text", "text": "hello"}},
+	})
+	errObj, ok := response["error"].(map[string]any)
+	if !ok {
+		t.Fatalf("response error = %v, want error object", response)
+	}
+	if errObj["code"] != float64(codeUnknownSession) {
+		t.Fatalf("error code = %v, want %d", errObj["code"], codeUnknownSession)
+	}
+	data, ok := errObj["data"].(map[string]any)
+	if !ok || data["sessionId"] != "missing-session" {
+		t.Fatalf("error data = %v, want sessionId=missing-session", errObj["data"])
+	}
+}
+
+func TestPermissionRequestEmitsRequiresActionStateUpdates(t *testing.T) {
+	writeToolCall := llm.ToolCall{
+		CallID: "call_write",
+		Name:   "write_file",
+		Input:  json.RawMessage(`{"path":"note.txt","content":"hello"}`),
+	}
+	t.Run("resumes running after user responds", func(t *testing.T) {
+		workspace := t.TempDir()
+		h := newHarness(t, scriptedModel(
+			toolCallStep(writeToolCall),
+			textStep("written"),
+		))
+		initializeHarness(t, h)
+		sessionID := createSession(t, h, 2, workspace, nil)
+		promptText(h, 3, sessionID, "write note")
+
+		trace := h.drain(func(map[string]any) string {
+			return permissionAllowOnce
+		})
+		if len(trace.permissions) != 1 {
+			t.Fatalf("permission requests = %d, want 1", len(trace.permissions))
+		}
+		assertStateSequence(t, trace.states(), []string{"running", "requires_action", "running", "idle"})
+	})
+
+	t.Run("goes directly to idle on cancel without spurious running", func(t *testing.T) {
+		workspace := t.TempDir()
+		h := newHarness(t, scriptedModel(
+			toolCallStep(writeToolCall),
+			textStep("should not run"),
+		))
+		initializeHarness(t, h)
+		sessionID := createSession(t, h, 2, workspace, nil)
+		promptText(h, 3, sessionID, "write note")
+
+		var states []string
+		canceled := false
+		for {
+			msg := h.next()
+			if msg["method"] == "session/request_permission" && !canceled {
+				canceled = true
+				h.write(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      4,
+					"method":  "session/cancel",
+					"params":  map[string]any{"sessionId": sessionID},
+				})
+				continue
+			}
+			if msg["method"] != "session/update" {
+				continue
+			}
+			params, _ := msg["params"].(map[string]any)
+			update, _ := params["update"].(map[string]any)
+			if update["sessionUpdate"] == "state_update" {
+				state, _ := update["state"].(string)
+				states = append(states, state)
+				if state == "idle" {
+					break
+				}
+			}
+		}
+		assertStateSequence(t, states, []string{"running", "requires_action", "idle"})
+	})
 }
