@@ -90,3 +90,58 @@ func TestTaskTracker_Lifecycle(t *testing.T) {
 		t.Errorf("expected 2 tasks, got %d", listAllRes.Total)
 	}
 }
+
+func TestTaskTracker_ValidationSpecsAndListSnapshot(t *testing.T) {
+	var nilTracker *task.Tracker
+	if got := nilTracker.List(); got != nil {
+		t.Fatalf("nilTracker.List() = %v, want nil", got)
+	}
+
+	for _, valid := range []task.Status{task.StatusPending, task.StatusInProgress, task.StatusCompleted, task.StatusCanceled} {
+		if !valid.Valid() {
+			t.Fatalf("%q.Valid() = false, want true", valid)
+		}
+	}
+	for _, invalid := range []task.Status{"", "done", "cancelled"} { //nolint:misspell // intentionally testing rejected spelling
+		if invalid.Valid() {
+			t.Fatalf("%q.Valid() = true, want false", invalid)
+		}
+	}
+
+	tracker := task.NewTracker()
+	tools, err := tracker.AllTools()
+	if err != nil {
+		t.Fatalf("AllTools: %v", err)
+	}
+	for _, candidate := range tools {
+		spec := candidate.Spec()
+		if spec.ExecutionMode != tool.ExecutionSequential {
+			t.Fatalf("%s ExecutionMode = %q, want %q", spec.Name, spec.ExecutionMode, tool.ExecutionSequential)
+		}
+		if spec.Name == "task_list" && !spec.Annotations.ReadOnly {
+			t.Fatalf("task_list Annotations.ReadOnly = false, want true")
+		}
+	}
+
+	createTool, listTool, updateTool := tools[0], tools[1], tools[2]
+	ctx := context.Background()
+	if _, err := createTool.Execute(ctx, tool.Call{Arguments: json.RawMessage(`{"title":"First"}`)}); err != nil {
+		t.Fatalf("create failed: %v", err)
+	}
+
+	if _, err := updateTool.Execute(ctx, tool.Call{Arguments: json.RawMessage(`{"id":"1","status":"done"}`)}); err == nil {
+		t.Fatal("expected task_update to reject invalid status")
+	}
+	if _, err := listTool.Execute(ctx, tool.Call{Arguments: json.RawMessage(`{"status":"done"}`)}); err == nil {
+		t.Fatal("expected task_list to reject invalid status")
+	}
+
+	snapshot := tracker.List()
+	if len(snapshot) != 1 || snapshot[0].ID != "1" || snapshot[0].Title != "First" || snapshot[0].Status != task.StatusPending {
+		t.Fatalf("tracker.List() = %+v", snapshot)
+	}
+	snapshot[0].Title = "Mutated"
+	if after := tracker.List(); after[0].Title != "First" {
+		t.Fatalf("tracker.List() returned aliased task: %+v", after)
+	}
+}

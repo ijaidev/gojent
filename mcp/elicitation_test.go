@@ -405,3 +405,122 @@ func executeTool(t *testing.T, client *Client, name string) (tool.Result, error)
 		Arguments: json.RawMessage(`{}`),
 	})
 }
+
+func TestElicitationCapabilityAdvertisement(t *testing.T) {
+	noopHandler := func(context.Context, Elicitation) (ElicitationResponse, error) {
+		return ElicitationResponse{Action: ElicitationAccept}, nil
+	}
+	cases := []struct {
+		name     string
+		options  []Option
+		wantForm bool
+		wantURL  bool
+	}{
+		{
+			name:     "no handler advertises nothing",
+			options:  nil,
+			wantForm: false,
+			wantURL:  false,
+		},
+		{
+			name:     "handler defaults to form and url",
+			options:  []Option{WithElicitationHandler(noopHandler)},
+			wantForm: true,
+			wantURL:  true,
+		},
+		{
+			name:     "form only",
+			options:  []Option{WithElicitationHandler(noopHandler), WithElicitationModes(ElicitationForm)},
+			wantForm: true,
+			wantURL:  false,
+		},
+		{
+			name:     "url only",
+			options:  []Option{WithElicitationHandler(noopHandler), WithElicitationModes(ElicitationURL)},
+			wantForm: false,
+			wantURL:  true,
+		},
+		{
+			name:     "explicitly empty modes advertises nothing",
+			options:  []Option{WithElicitationHandler(noopHandler), WithElicitationModes()},
+			wantForm: false,
+			wantURL:  false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var advertised *sdk.ElicitationCapabilities
+			server := sdk.NewServer(&sdk.Implementation{Name: "test", Version: "1"}, nil)
+			server.AddTool(&sdk.Tool{
+				Name:        "inspect",
+				Description: "Inspects client capabilities.",
+				InputSchema: map[string]any{"type": "object"},
+			}, func(_ context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+				if params := req.Session.InitializeParams(); params != nil && params.Capabilities != nil {
+					advertised = params.Capabilities.Elicitation
+				}
+				return &sdk.CallToolResult{Content: []sdk.Content{&sdk.TextContent{Text: "ok"}}}, nil
+			})
+			client := newClient(inMemoryDial(map[string]*sdk.Server{"test": server}), tc.options...)
+			t.Cleanup(func() { _ = client.Close() })
+			if _, err := client.Connect(context.Background(), []ServerConfig{{Name: "test", Command: "unused"}}); err != nil {
+				t.Fatalf("connect: %v", err)
+			}
+			if _, err := executeTool(t, client, "test_inspect"); err != nil {
+				t.Fatalf("inspect: %v", err)
+			}
+
+			gotForm := advertised != nil && advertised.Form != nil
+			gotURL := advertised != nil && advertised.URL != nil
+			if gotForm != tc.wantForm || gotURL != tc.wantURL {
+				t.Fatalf("advertised elicitation (form=%t, url=%t), want (form=%t, url=%t)",
+					gotForm, gotURL, tc.wantForm, tc.wantURL)
+			}
+		})
+	}
+}
+
+func TestElicitationDisabledModeDeclinesWithoutCallingHandler(t *testing.T) {
+	server := sdk.NewServer(&sdk.Implementation{Name: "test", Version: "1"}, nil)
+	server.AddTool(&sdk.Tool{
+		Name:        "auth",
+		Description: "Requests URL elicitation.",
+		InputSchema: map[string]any{"type": "object"},
+	}, func(_ context.Context, request *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+		if len(request.Params.InputResponses) == 0 {
+			return &sdk.CallToolResult{
+				InputRequests: sdk.InputRequestMap{
+					"auth": &sdk.ElicitParams{
+						Mode:          "url",
+						Message:       "Open browser.",
+						URL:           "https://example.test/auth",
+						ElicitationID: "auth-1",
+					},
+				},
+			}, nil
+		}
+		return &sdk.CallToolResult{Content: []sdk.Content{&sdk.TextContent{Text: "done"}}}, nil
+	})
+
+	called := false
+	client := newClient(inMemoryDial(map[string]*sdk.Server{"test": server}),
+		WithElicitationHandler(func(context.Context, Elicitation) (ElicitationResponse, error) {
+			called = true
+			return ElicitationResponse{Action: ElicitationAccept}, nil
+		}),
+		WithElicitationModes(ElicitationForm),
+	)
+	t.Cleanup(func() { _ = client.Close() })
+	if _, err := client.Connect(context.Background(), []ServerConfig{{Name: "test", Command: "unused"}}); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+
+	_, err := executeTool(t, client, "test_auth")
+	if !errors.Is(err, ErrElicitationDeclined) {
+		t.Fatalf("error = %v, want ErrElicitationDeclined", err)
+	}
+	if called {
+		t.Fatal("handler was called for a disabled elicitation mode")
+	}
+}

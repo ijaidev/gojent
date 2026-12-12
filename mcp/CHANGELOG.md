@@ -12,6 +12,21 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 Changes land here until a release. When cutting a version, move the entries
 under a new `## [x.y.z] - YYYY-MM-DD` heading.
 
+## [0.3.0] - 2026-12-12
+
+### Added
+
+- `WithElicitationModes` option to restrict which MCP elicitation modes
+  (`ElicitationForm`, `ElicitationURL`) the client advertises to servers and
+  forwards to `ElicitationHandler`.
+
+### Fixed
+
+- Stop advertising MCP elicitation capabilities when no `ElicitationHandler` is
+  configured or when `WithElicitationModes()` disables all modes, declining
+  disabled `form` and `url` elicitation modes without invoking the handler
+  (unknown elicitation modes continue to return an error).
+
 ## [0.2.0] - 2026-12-02
 
 ### Added
@@ -38,6 +53,7 @@ under a new `## [x.y.z] - YYYY-MM-DD` heading.
 - Requires Go 1.25.5.
 - Requires `github.com/ijaidev/gojent` v0.2.0.
 
-[Unreleased]: https://github.com/ijaidev/gojent/compare/mcp/v0.2.0...HEAD
+[Unreleased]: https://github.com/ijaidev/gojent/compare/mcp/v0.3.0...HEAD
+[0.3.0]: https://github.com/ijaidev/gojent/releases/tag/mcp/v0.3.0
 [0.2.0]: https://github.com/ijaidev/gojent/releases/tag/mcp/v0.2.0
 [0.1.0]: https://github.com/ijaidev/gojent/releases/tag/mcp/v0.1.0

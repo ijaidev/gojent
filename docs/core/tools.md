@@ -115,4 +115,8 @@ func main() {
 }
 ```
 
+## Tool call ID context
+
+Read the active tool call's ID inside a handler or downstream hook (such as an MCP elicitation handler) with `tool.CallIDFromContext(ctx)`. Both `BaseTool.Execute` and the `core/agent` tool runner propagate `call.ID` onto `ctx` automatically for typed tools and raw `tool.Tool` implementations. Custom wrappers can attach an ID explicitly via `tool.WithCallID(ctx, callID)`, which returns `ctx` unchanged when `callID` is empty.
+
 Explore ready-made filesystem, exec, web, and task tools in [Ready-Made Tools](/docs/modules/tools), or inspect the full API on [pkg.go.dev](https://pkg.go.dev/github.com/ijaidev/gojent/core/tool).

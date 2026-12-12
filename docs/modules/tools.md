@@ -161,6 +161,6 @@ func main() {
 ## Web and task tools (`tools/web`, `tools/task`)
 
 - **`tools.StandardWebTools` / `web.NewWebSearchTool`:** Provides `web_fetch` (bounded HTTP fetch with optional HTML-to-text extraction) and `web_search` backed by your `web.SearchProvider` implementation.
-- **`tools.StandardTaskTools`:** Returns an in-memory, thread-safe `*task.Tracker` and `task_create`, `task_list`, and `task_update` tools for multi-step agent planning.
+- **`tools.StandardTaskTools`:** Returns an in-memory, thread-safe `*task.Tracker` (with `Tracker.List()` for programmatic snapshots and `Status.Valid()` status validation) and sequentially scheduled `task_create`, `task_list` (read-only), and `task_update` tools for multi-step agent planning.
 
 Browse the full `tools` API on [pkg.go.dev](https://pkg.go.dev/github.com/ijaidev/gojent/tools).

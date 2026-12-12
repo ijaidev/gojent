@@ -47,6 +47,27 @@ type Validator interface {
 // ExecuteFunc is the typed execution function of a tool.
 type ExecuteFunc[In any, Out any] func(ctx context.Context, input In) (Out, error)
 
+type callIDContextKey struct{}
+
+// WithCallID returns a context carrying the active tool call ID. An empty
+// callID leaves ctx unchanged.
+func WithCallID(ctx context.Context, callID string) context.Context {
+	if callID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, callIDContextKey{}, callID)
+}
+
+// CallIDFromContext returns the active tool call ID carried by ctx, or the
+// empty string if none is set.
+func CallIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	id, _ := ctx.Value(callIDContextKey{}).(string)
+	return id
+}
+
 // Config configures a typed tool.
 type Config[In any, Out any] struct {
 	// ID is the unique tool name. Required.
@@ -198,7 +219,7 @@ func (t *BaseTool[In, Out]) Execute(ctx context.Context, call Call) (Result, err
 		return Result{}, fmt.Errorf("%w: tool %s: %w", ErrInvalidInput, t.spec.Name, err)
 	}
 
-	out, err := t.execute(ctx, in)
+	out, err := t.execute(WithCallID(ctx, call.ID), in)
 	if err != nil {
 		return Result{}, err
 	}
