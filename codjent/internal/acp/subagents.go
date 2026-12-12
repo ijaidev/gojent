@@ -1086,11 +1086,7 @@ func (sess *session) closeSubagents(ctx context.Context, server *Server) {
 		return
 	}
 	if sess.subagentBridge != nil && server != nil {
-		childIDs := sess.subagentBridge.allChildSessionIDs()
-		server.unregisterChildSessions(childIDs)
-		for _, id := range childIDs {
-			server.unregisterSessionTerminals(id)
-		}
+		server.unregisterChildSessions(sess.subagentBridge.allChildSessionIDs())
 	}
 	if sess.subagents != nil {
 		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -1101,5 +1097,12 @@ func (sess *session) closeSubagents(ctx context.Context, server *Server) {
 	}
 	if sess.subagentBridge != nil {
 		sess.subagentBridge.close()
+		if server != nil {
+			childIDs := sess.subagentBridge.allChildSessionIDs()
+			server.unregisterChildSessions(childIDs)
+			for _, id := range childIDs {
+				server.unregisterSessionTerminals(id)
+			}
+		}
 	}
 }

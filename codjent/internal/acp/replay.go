@@ -38,8 +38,7 @@ func (s *Server) replayTranscript(ctx context.Context, sess *session, messages [
 }
 
 func (s *Server) replaySessionMessages(sess *session, parentSessionID string, messages []*app.Message, announced map[string]bool) {
-	results := toolResultsByCall(messages)
-	for _, message := range messages {
+	for index, message := range messages {
 		if message == nil {
 			continue
 		}
@@ -51,6 +50,7 @@ func (s *Server) replaySessionMessages(sess *session, parentSessionID string, me
 				s.replayUserMessage(sess.id, message)
 			}
 		case llm.RoleAssistant:
+			results := resultsForAssistantMessage(messages, index)
 			s.replayAssistantMessage(sess, message, results, announced)
 		}
 	}
@@ -270,11 +270,19 @@ func (s *Server) replayToolCall(sess *session, call *llm.ToolCallPart, result ll
 	})
 }
 
-func toolResultsByCall(messages []*app.Message) map[string]llm.ToolResult {
+// resultsForAssistantMessage collects tool results belonging to the assistant
+// message at assistantIndex by scanning forward until the next assistant
+// message. Scoping per invocation prevents reused CallIDs in later prompts
+// from overwriting earlier results.
+func resultsForAssistantMessage(messages []*app.Message, assistantIndex int) map[string]llm.ToolResult {
 	results := make(map[string]llm.ToolResult)
-	for _, message := range messages {
+	for i := assistantIndex + 1; i < len(messages); i++ {
+		message := messages[i]
 		if message == nil {
 			continue
+		}
+		if message.Payload.Role == llm.RoleAssistant {
+			break
 		}
 		for _, part := range message.Payload.Content {
 			result, ok := part.(*llm.ToolResultPart)

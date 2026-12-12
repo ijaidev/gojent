@@ -908,6 +908,79 @@ func TestFormatGitPatch(t *testing.T) {
 			t.Fatalf("identical patch = %q, want empty", got)
 		}
 	})
+
+	t.Run("append line after missing eof newline", func(t *testing.T) {
+		old := "hello"
+		got := formatGitPatch("/repo/eof.txt", &old, "hello\nworld\n")
+		want := "diff --git /repo/eof.txt /repo/eof.txt\n" +
+			"--- /repo/eof.txt\n" +
+			"+++ /repo/eof.txt\n" +
+			"@@ -1 +1,2 @@\n" +
+			"-hello\n" +
+			"\\ No newline at end of file\n" +
+			"+hello\n" +
+			"+world\n"
+		if got != want {
+			t.Fatalf("append after missing eof patch =\n%s\nwant:\n%s", got, want)
+		}
+	})
+
+	t.Run("remove line leaving missing eof newline", func(t *testing.T) {
+		old := "hello\nworld\n"
+		got := formatGitPatch("/repo/eof.txt", &old, "hello")
+		want := "diff --git /repo/eof.txt /repo/eof.txt\n" +
+			"--- /repo/eof.txt\n" +
+			"+++ /repo/eof.txt\n" +
+			"@@ -1,2 +1 @@\n" +
+			"-hello\n" +
+			"+hello\n" +
+			"\\ No newline at end of file\n" +
+			"-world\n"
+		if got != want {
+			t.Fatalf("remove leaving missing eof patch =\n%s\nwant:\n%s", got, want)
+		}
+	})
+}
+
+func TestBeginActionGuardsCanceledContextAndToolTimeout(t *testing.T) {
+	sess := &session{id: "s1"}
+	ready := sess.prepareRunStart()
+	var states []string
+	sess.emitRunStarted("run-1", ready, func() {
+		states = append(states, "running")
+	})
+
+	// An already-canceled context from a stale call must not emit requires_action.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	endStale := sess.beginAction(canceledCtx, func() {
+		states = append(states, "requires_action")
+	})
+	endStale(func() {
+		states = append(states, "running")
+	})
+	assertStateSequence(t, states, []string{"running"})
+
+	// A tool-local timeout (without run cancellation) must restore running.
+	toolCtx, toolCancel := context.WithTimeout(context.Background(), time.Hour)
+	endTimedOut := sess.beginAction(toolCtx, func() {
+		states = append(states, "requires_action")
+	})
+	toolCancel()
+	endTimedOut(func() {
+		states = append(states, "running")
+	})
+	assertStateSequence(t, states, []string{"running", "requires_action", "running"})
+
+	// An actual run cancellation must suppress running after requires_action.
+	endCanceled := sess.beginAction(context.Background(), func() {
+		states = append(states, "requires_action")
+	})
+	sess.markRunCanceled("run-1")
+	endCanceled(func() {
+		states = append(states, "running")
+	})
+	assertStateSequence(t, states, []string{"running", "requires_action", "running", "requires_action"})
 }
 
 func TestUnknownSessionErrorIncludesSessionIDData(t *testing.T) {

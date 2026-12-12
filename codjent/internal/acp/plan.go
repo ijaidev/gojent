@@ -86,12 +86,12 @@ func (t *sessionTasks) rehydrate(messages []*app.Message) {
 	if t == nil || len(messages) == 0 {
 		return
 	}
-	results := toolResultsByCall(messages)
 	ctx := context.Background()
-	for _, message := range messages {
+	for index, message := range messages {
 		if message == nil || message.Payload.Role != llm.RoleAssistant {
 			continue
 		}
+		results := resultsForAssistantMessage(messages, index)
 		for _, part := range message.Payload.Content {
 			call, ok := part.(*llm.ToolCallPart)
 			if !ok || call.EffectiveKind() == llm.ToolKindServer {

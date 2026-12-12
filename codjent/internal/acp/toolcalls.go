@@ -503,12 +503,18 @@ func lcsDiffEdits(oldLines, newLines []string, oldOffset, newOffset int) []diffL
 }
 
 func writeUnifiedHunks(out *strings.Builder, edits []diffLine, oldTotal int, oldTrailing bool, newTotal int, newTrailing bool) {
+	equalEOFChanged := func(item diffLine) (oldHasNewline, newHasNewline, changed bool) {
+		oldHasNewline = item.oldIndex != oldTotal-1 || oldTrailing
+		newHasNewline = item.newIndex != newTotal-1 || newTrailing
+		return oldHasNewline, newHasNewline, oldHasNewline != newHasNewline
+	}
+
 	type span struct{ start, end int }
 	var hunks []span
 	for idx, edit := range edits {
 		changed := edit.op != diffEqual
-		if !changed && edit.oldIndex == oldTotal-1 && edit.newIndex == newTotal-1 && oldTrailing != newTrailing {
-			changed = true
+		if !changed {
+			_, _, changed = equalEOFChanged(edit)
 		}
 		if !changed {
 			continue
@@ -544,17 +550,18 @@ func writeUnifiedHunks(out *strings.Builder, edits []diffLine, oldTotal int, old
 		for _, item := range slice {
 			switch item.op {
 			case diffEqual:
-				if item.oldIndex == oldTotal-1 && item.newIndex == newTotal-1 && oldTrailing != newTrailing {
+				oldHasNewline, newHasNewline, eofChanged := equalEOFChanged(item)
+				if eofChanged {
 					out.WriteByte('-')
 					out.WriteString(item.text)
 					out.WriteByte('\n')
-					if !oldTrailing {
+					if !oldHasNewline {
 						out.WriteString("\\ No newline at end of file\n")
 					}
 					out.WriteByte('+')
 					out.WriteString(item.text)
 					out.WriteByte('\n')
-					if !newTrailing {
+					if !newHasNewline {
 						out.WriteString("\\ No newline at end of file\n")
 					}
 					continue
@@ -562,7 +569,7 @@ func writeUnifiedHunks(out *strings.Builder, edits []diffLine, oldTotal int, old
 				out.WriteByte(' ')
 				out.WriteString(item.text)
 				out.WriteByte('\n')
-				if item.oldIndex == oldTotal-1 && !oldTrailing {
+				if !oldHasNewline {
 					out.WriteString("\\ No newline at end of file\n")
 				}
 			case diffDelete:

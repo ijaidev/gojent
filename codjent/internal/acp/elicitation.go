@@ -71,7 +71,7 @@ func newAskUserTool(s *Server, sess *session) (tool.Tool, error) {
 				s.notifyState(sess.id, "requires_action")
 			})
 			result, rpcErr := s.request(ctx, "elicitation/create", params)
-			endAction(ctx.Err() == nil, func() {
+			endAction(func() {
 				s.notifyState(sess.id, "running")
 			})
 			if rpcErr != nil {
@@ -226,7 +226,7 @@ func (s *Server) mcpElicitationHandler(sessionID string) mcp.ElicitationHandler 
 		if callID := tool.CallIDFromContext(ctx); callID != "" {
 			params["toolCallId"] = callID
 		}
-		var endAction func(bool, func())
+		var endAction func(func())
 		if sess := s.lookupSession(sessionID); sess != nil {
 			endAction = sess.beginAction(ctx, func() {
 				s.notifyState(sessionID, "requires_action")
@@ -234,7 +234,7 @@ func (s *Server) mcpElicitationHandler(sessionID string) mcp.ElicitationHandler 
 		}
 		result, rpcErr := s.request(ctx, "elicitation/create", params)
 		if endAction != nil {
-			endAction(ctx.Err() == nil, func() {
+			endAction(func() {
 				s.notifyState(sessionID, "running")
 			})
 		}

@@ -423,3 +423,64 @@ func TestTasksRehydrateIndependentlyOnFork(t *testing.T) {
 		t.Fatalf("source task_list = %q, want 1 pending task isolated from fork", srcOut)
 	}
 }
+
+func TestTasksRehydrateScopedByInvocationOnReusedCallID(t *testing.T) {
+	cwd := t.TempDir()
+	h := newHarness(t, scriptedModel(
+		// Turn 1: create task 1 using CallID "shared_call_id"
+		toolCallStep(taskCreateCall("shared_call_id", "Keep me")),
+		textStep("turn 1"),
+		// Turn 2: failed update reusing the exact same CallID "shared_call_id"
+		toolCallStep(taskUpdateCall("shared_call_id", "1", "invalid-status")),
+		textStep("turn 2"),
+		// Turn 3 after resume: create task 2
+		toolCallStep(taskCreateCall("call_after_resume", "Second task")),
+		textStep("turn 3"),
+	))
+	initializeHarness(t, h)
+	sessionID := createSession(t, h, 2, cwd, nil)
+
+	promptText(h, 3, sessionID, "first turn")
+	h.drain(func(map[string]any) string { t.Fatal("unexpected permission"); return "" })
+
+	promptText(h, 4, sessionID, "second turn")
+	trace2 := h.drain(func(map[string]any) string { t.Fatal("unexpected permission"); return "" })
+	if status := trace2.lastUpdate("shared_call_id")["status"]; status != "failed" {
+		t.Fatalf("turn 2 failed update status = %v, want failed", status)
+	}
+
+	closeResp, _ := h.call(5, "session/close", map[string]any{"sessionId": sessionID})
+	resultOf(t, closeResp)
+
+	resumeResp, notifications := h.call(6, "session/resume", map[string]any{
+		"sessionId":  sessionID,
+		"cwd":        cwd,
+		"replayFrom": map[string]any{"type": "start"},
+	})
+	resultOf(t, resumeResp)
+
+	var replayedPlan map[string]any
+	for _, upd := range sessionUpdates(notifications) {
+		if upd["sessionUpdate"] == "plan_update" {
+			replayedPlan = upd
+		}
+	}
+	if replayedPlan == nil {
+		t.Fatal("expected replayed plan_update for task 1 despite reused CallID")
+	}
+	entries := planEntries(t, replayedPlan)
+	if len(entries) != 1 {
+		t.Fatalf("replayed plan entries = %v, want 1", entries)
+	}
+	entry0, _ := entries[0].(map[string]any)
+	if entry0["content"] != "Keep me" || entry0["status"] != "pending" {
+		t.Fatalf("replayed entry[0] = %v", entry0)
+	}
+	h.drain(func(map[string]any) string { t.Fatal("unexpected permission"); return "" })
+
+	promptText(h, 7, sessionID, "third turn")
+	trace3 := h.drain(func(map[string]any) string { t.Fatal("unexpected permission"); return "" })
+	if out, _ := trace3.lastUpdate("call_after_resume")["rawOutput"].(string); !strings.Contains(out, `"id":"2"`) {
+		t.Fatalf("post-resume task_create output = %q, want id 2", out)
+	}
+}

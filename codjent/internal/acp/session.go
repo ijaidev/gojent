@@ -239,13 +239,20 @@ func (s *Server) forkSession(ctx context.Context, raw json.RawMessage) (any, *rp
 		return nil, mapAppError(err, clone.ID)
 	}
 
+	clonedDetail, err := s.service.GetThread(ctx, updated.ID)
+	if err != nil {
+		_ = mcpSession.close()
+		s.rollbackForkedThread(ctx, updated.ID)
+		return nil, mapAppError(err, updated.ID)
+	}
+
 	sess := newSession(updated, mcpSession)
 	if err := s.prepareSession(sess); err != nil {
 		_ = mcpSession.close()
 		s.rollbackForkedThread(ctx, updated.ID)
 		return nil, internalError(err)
 	}
-	sess.tasks.rehydrate(source.Messages)
+	sess.tasks.rehydrate(clonedDetail.Messages)
 	s.registerSession(sess)
 	s.logMCPStatuses("session/fork", statuses)
 	if mcpSession != nil && mcpSession.toolsErr != nil {
@@ -313,6 +320,7 @@ func (s *Server) closeSession(ctx context.Context, raw json.RawMessage) (any, *r
 // clients, and releases the workspace tool set when no run still needs it.
 func (s *Server) stopSession(ctx context.Context, sess *session) {
 	if runID := sess.active(); runID != "" {
+		sess.markRunCanceled(runID)
 		if err := s.service.CancelRun(runID); err != nil &&
 			!errors.Is(err, app.ErrRunNotFound) && !errors.Is(err, app.ErrRunFinished) {
 			s.logger.Printf("session %s: cancel run: %v", sess.id, err)
@@ -338,14 +346,21 @@ func (s *Server) stopSession(ctx context.Context, sess *session) {
 		s.logger.Printf("session %s: close MCP: %v", sess.id, err)
 	}
 	sess.closeSubagents(ctx, s)
-	s.unregisterSessionTerminals(sess.id)
 
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
 	var dirs []string
 	if len(sess.roots) > 1 {
 		dirs = append(dirs, sess.roots[1:]...)
 	}
+	// Stop this session's own background terminals before removing ownership so
+	// they do not stay orphaned when another session keeps the shared workspace
+	// process manager alive.
+	for _, termID := range s.sessionTerminals(sess.id) {
+		_ = s.service.CancelProcess(sess.cwd, dirs, termID)
+	}
+	s.unregisterSessionTerminals(sess.id)
+
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
 	if err := s.service.ReleaseWorkspace(cleanupCtx, sess.cwd, dirs); err != nil &&
 		!errors.Is(err, app.ErrClosed) {
 		s.logger.Printf("session %s: release workspace: %v", sess.id, err)

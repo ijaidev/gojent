@@ -141,7 +141,7 @@ func (s *Server) approveTool(ctx context.Context, sess *session, permissions *ru
 	})
 	result, rpcErr := s.request(ctx, "session/request_permission",
 		requestPermissionParams(sess.id, toolCall, record.title))
-	endAction(ctx.Err() == nil, func() {
+	endAction(func() {
 		s.notifyState(sess.id, "running")
 	})
 	if rpcErr != nil {

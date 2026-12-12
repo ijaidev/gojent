@@ -85,6 +85,7 @@ type session struct {
 	// blocks on stdout writes.
 	stateMu       sync.Mutex
 	stateRunID    string
+	stateCanceled bool
 	waitingAction int
 	startReady    chan struct{}
 }
@@ -571,6 +572,7 @@ func (s *Server) cancelSession(raw json.RawMessage) (any, *rpcError) {
 		return nil, rpcErr
 	}
 	if runID := sess.active(); runID != "" {
+		sess.markRunCanceled(runID)
 		if err := s.service.CancelRun(runID); err != nil &&
 			!errors.Is(err, app.ErrRunNotFound) && !errors.Is(err, app.ErrRunFinished) {
 			return nil, internalError(err)
@@ -646,6 +648,21 @@ func (s *Server) unregisterLiveTerminal(terminalID string) {
 	s.termMu.Lock()
 	delete(s.liveTerminals, terminalID)
 	s.termMu.Unlock()
+}
+
+func (s *Server) sessionTerminals(sessionID string) []string {
+	if sessionID == "" {
+		return nil
+	}
+	s.termMu.Lock()
+	defer s.termMu.Unlock()
+	var ids []string
+	for id, owner := range s.liveTerminals {
+		if owner == sessionID {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 func (s *Server) unregisterSessionTerminals(sessionID string) {
@@ -768,6 +785,7 @@ func (sess *session) abortRunStart(ready chan struct{}) {
 func (sess *session) emitRunStarted(runID string, ready chan struct{}, emit func()) {
 	sess.stateMu.Lock()
 	sess.stateRunID = runID
+	sess.stateCanceled = false
 	sess.waitingAction = 0
 	emit()
 	if sess.startReady == ready {
@@ -777,10 +795,19 @@ func (sess *session) emitRunStarted(runID string, ready chan struct{}, emit func
 	sess.stateMu.Unlock()
 }
 
+func (sess *session) markRunCanceled(runID string) {
+	sess.stateMu.Lock()
+	if runID != "" && sess.stateRunID == runID {
+		sess.stateCanceled = true
+	}
+	sess.stateMu.Unlock()
+}
+
 func (sess *session) emitRunIdle(runID string, emit func()) {
 	sess.stateMu.Lock()
 	if runID == "" || sess.stateRunID == runID {
 		sess.stateRunID = ""
+		sess.stateCanceled = false
 		sess.waitingAction = 0
 	}
 	emit()
@@ -789,9 +816,12 @@ func (sess *session) emitRunIdle(runID string, emit func()) {
 
 // beginAction transitions an active foreground run to requires_action while
 // blocked on a user permission or elicitation request. The returned callback
-// transitions back to running once all blocking requests finish and the run
-// has not been canceled or gone idle.
-func (sess *session) beginAction(ctx context.Context, emitRequiresAction func()) func(resuming bool, emitRunning func()) {
+// transitions back to running once all blocking requests finish and the owning
+// run has not been canceled or gone idle.
+func (sess *session) beginAction(ctx context.Context, emitRequiresAction func()) func(emitRunning func()) {
+	if ctx.Err() != nil {
+		return func(func()) {}
+	}
 	sess.stateMu.Lock()
 	ready := sess.startReady
 	sess.stateMu.Unlock()
@@ -799,15 +829,15 @@ func (sess *session) beginAction(ctx context.Context, emitRequiresAction func())
 		select {
 		case <-ready:
 		case <-ctx.Done():
-			return func(bool, func()) {}
+			return func(func()) {}
 		}
 	}
 
 	sess.stateMu.Lock()
 	runID := sess.stateRunID
-	if runID == "" {
+	if runID == "" || sess.stateCanceled || ctx.Err() != nil {
 		sess.stateMu.Unlock()
-		return func(bool, func()) {}
+		return func(func()) {}
 	}
 	sess.waitingAction++
 	if sess.waitingAction == 1 {
@@ -815,7 +845,7 @@ func (sess *session) beginAction(ctx context.Context, emitRequiresAction func())
 	}
 	sess.stateMu.Unlock()
 
-	return func(resuming bool, emitRunning func()) {
+	return func(emitRunning func()) {
 		sess.stateMu.Lock()
 		if sess.stateRunID != runID {
 			sess.stateMu.Unlock()
@@ -824,7 +854,7 @@ func (sess *session) beginAction(ctx context.Context, emitRequiresAction func())
 		if sess.waitingAction > 0 {
 			sess.waitingAction--
 		}
-		if sess.waitingAction == 0 && resuming {
+		if sess.waitingAction == 0 && !sess.stateCanceled {
 			emitRunning()
 		}
 		sess.stateMu.Unlock()
@@ -911,6 +941,7 @@ func (s *Server) cancelAll() {
 	s.mu.Unlock()
 	for _, sess := range sessions {
 		if runID := sess.active(); runID != "" {
+			sess.markRunCanceled(runID)
 			_ = s.service.CancelRun(runID)
 		}
 		sess.cancelCompaction()
