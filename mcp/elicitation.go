@@ -81,11 +81,69 @@ type ElicitationResponse struct {
 type ElicitationHandler func(context.Context, Elicitation) (ElicitationResponse, error)
 
 // WithElicitationHandler configures the host handler for server input requests.
-// Without it, the client declines every request; it never blocks.
+// Without it, the client advertises no elicitation capabilities and declines
+// every request without blocking.
 func WithElicitationHandler(handler ElicitationHandler) Option {
 	return func(client *Client) {
 		client.elicitationHandler = handler
 	}
+}
+
+// WithElicitationModes restricts which elicitation modes the client advertises
+// to MCP servers and forwards to the configured ElicitationHandler. Calling it
+// with no modes disables elicitation advertisement and declines all requests.
+// When omitted and WithElicitationHandler is set, both form and url modes are
+// advertised.
+func WithElicitationModes(modes ...ElicitationMode) Option {
+	return func(client *Client) {
+		client.elicitationModesSet = true
+		client.elicitationForm = false
+		client.elicitationURL = false
+		for _, mode := range modes {
+			switch mode {
+			case ElicitationForm:
+				client.elicitationForm = true
+			case ElicitationURL:
+				client.elicitationURL = true
+			}
+		}
+	}
+}
+
+func (c *Client) elicitationModeEnabled(mode ElicitationMode) bool {
+	if c.elicitationHandler == nil {
+		return false
+	}
+	if !c.elicitationModesSet {
+		return mode == ElicitationForm || mode == ElicitationURL
+	}
+	switch mode {
+	case ElicitationForm:
+		return c.elicitationForm
+	case ElicitationURL:
+		return c.elicitationURL
+	default:
+		return false
+	}
+}
+
+func (c *Client) elicitationCapabilities() *sdk.ElicitationCapabilities {
+	if c.elicitationHandler == nil {
+		return nil
+	}
+	form := !c.elicitationModesSet || c.elicitationForm
+	url := !c.elicitationModesSet || c.elicitationURL
+	if !form && !url {
+		return nil
+	}
+	caps := &sdk.ElicitationCapabilities{}
+	if form {
+		caps.Form = &sdk.FormElicitationCapabilities{}
+	}
+	if url {
+		caps.URL = &sdk.URLElicitationCapabilities{}
+	}
+	return caps
 }
 
 // answerInputRequests answers one input-required round. It returns the
@@ -126,7 +184,7 @@ func (c *Client) answerInputRequests(ctx context.Context, serverName string, req
 		}
 
 		response := ElicitationResponse{Action: ElicitationDecline}
-		if c.elicitationHandler != nil {
+		if c.elicitationModeEnabled(elicitation.Mode) {
 			if err := ctx.Err(); err != nil {
 				return nil, nil, err
 			}

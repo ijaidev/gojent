@@ -233,9 +233,10 @@ type session interface {
 // notifications carries a session's list-changed callbacks. The values are
 // called asynchronously by the SDK notification path.
 type notifications struct {
-	tools     func(context.Context)
-	resources func(context.Context)
-	prompts   func(context.Context)
+	tools       func(context.Context)
+	resources   func(context.Context)
+	prompts     func(context.Context)
+	elicitation *sdk.ElicitationCapabilities
 }
 
 // Option configures a Client at construction.
@@ -336,8 +337,11 @@ type server struct {
 type Client struct {
 	dial dialFunc
 
-	onCatalogChange    func(CatalogChange)
-	elicitationHandler ElicitationHandler
+	onCatalogChange     func(CatalogChange)
+	elicitationHandler  ElicitationHandler
+	elicitationModesSet bool
+	elicitationForm     bool
+	elicitationURL      bool
 
 	mu        sync.RWMutex
 	servers   []*server
@@ -1137,6 +1141,7 @@ func (c *Client) notifications(srv *server) notifications {
 		prompts: func(ctx context.Context) {
 			c.refreshCatalog(ctx, srv, CatalogPrompts)
 		},
+		elicitation: c.elicitationCapabilities(),
 	}
 }
 
@@ -1289,17 +1294,16 @@ func dialStdio(ctx context.Context, config ServerConfig, notify notifications) (
 // handlers feed the adapter's catalog refresh; the SDK subscribes only to the
 // catalogs the server advertises.
 func newSDKClient(notify notifications) *sdk.Client {
+	capabilities := &sdk.ClientCapabilities{}
 	options := &sdk.ClientOptions{
-		Capabilities: &sdk.ClientCapabilities{
-			Elicitation: &sdk.ElicitationCapabilities{
-				Form: &sdk.FormElicitationCapabilities{},
-				URL:  &sdk.URLElicitationCapabilities{},
-			},
-		},
+		Capabilities:   capabilities,
 		MultiRoundTrip: &sdk.MultiRoundTripOptions{Disabled: true},
-		ElicitationHandler: func(context.Context, *sdk.ElicitRequest) (*sdk.ElicitResult, error) {
+	}
+	if notify.elicitation != nil {
+		capabilities.Elicitation = notify.elicitation
+		options.ElicitationHandler = func(context.Context, *sdk.ElicitRequest) (*sdk.ElicitResult, error) {
 			return &sdk.ElicitResult{Action: "decline"}, nil
-		},
+		}
 	}
 	if notify.tools != nil {
 		options.ToolListChangedHandler = func(ctx context.Context, _ *sdk.ToolListChangedRequest) {
