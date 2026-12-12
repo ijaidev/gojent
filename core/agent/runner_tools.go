@@ -422,6 +422,7 @@ func (r *runner) afterTool(ctx context.Context, step int, call tool.Call, result
 }
 
 func (r *runner) executeTool(ctx context.Context, impl tool.Tool, call tool.Call) (tool.Result, error) {
+	ctx = tool.WithCallID(ctx, call.ID)
 	if isToolTimeoutExempt(impl) {
 		return callTool(ctx, impl, call)
 	}

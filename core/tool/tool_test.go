@@ -719,3 +719,35 @@ func TestTool_NilAndZeroValue(t *testing.T) {
 		t.Errorf("expected ErrExecuteRequired for zero tool, got %v", err)
 	}
 }
+
+func TestTool_CallIDContext(t *testing.T) {
+	if got := tool.CallIDFromContext(context.Background()); got != "" {
+		t.Fatalf("empty context CallID = %q, want empty", got)
+	}
+	ctx := tool.WithCallID(context.Background(), "")
+	if got := tool.CallIDFromContext(ctx); got != "" {
+		t.Fatalf("blank WithCallID = %q, want empty", got)
+	}
+	ctx = tool.WithCallID(context.Background(), "call_direct")
+	if got := tool.CallIDFromContext(ctx); got != "call_direct" {
+		t.Fatalf("CallIDFromContext = %q, want call_direct", got)
+	}
+
+	var observed string
+	echo := tool.MustNew(tool.Config[struct{}, string]{
+		ID:          "echo_call_id",
+		Description: "Reads the active call ID from context.",
+		Execute: func(ctx context.Context, _ struct{}) (string, error) {
+			observed = tool.CallIDFromContext(ctx)
+			return observed, nil
+		},
+	})
+
+	res, err := echo.Execute(context.Background(), tool.Call{ID: "call_123", Name: "echo_call_id"})
+	if err != nil {
+		t.Fatalf("Execute failed: %v", err)
+	}
+	if observed != "call_123" || res.Text() != "call_123" {
+		t.Fatalf("observed=%q result=%q, want call_123", observed, res.Text())
+	}
+}

@@ -302,3 +302,33 @@ func TestAgent_ValidatesToolArguments(t *testing.T) {
 	}
 	assertNoDanglingToolCalls(t, messages)
 }
+
+type rawCallIDTool struct {
+	name string
+	seen *string
+}
+
+func (r rawCallIDTool) Spec() tool.Spec {
+	return tool.Spec{Name: r.name, Description: "Records tool.CallIDFromContext."}
+}
+
+func (r rawCallIDTool) Execute(ctx context.Context, _ tool.Call) (tool.Result, error) {
+	*r.seen = tool.CallIDFromContext(ctx)
+	return tool.Result{Content: []llm.Part{llm.NewTextPart(*r.seen)}}, nil
+}
+
+func TestAgent_PropagatesToolCallIDInContext(t *testing.T) {
+	var seen string
+	raw := rawCallIDTool{name: "raw_id", seen: &seen}
+	model := &scriptModel{steps: []step{
+		toolCallStep(llm.ToolCall{CallID: "call_ctx_42", Name: "raw_id", Input: json.RawMessage(`{}`)}),
+		finalText("done"),
+	}}
+	a := mustAgent(t, agent.Config{Name: "ctx-id", Model: model, Tools: []tool.Tool{raw}})
+	if _, err := a.Generate(context.Background(), "go"); err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if seen != "call_ctx_42" {
+		t.Fatalf("CallIDFromContext = %q, want call_ctx_42", seen)
+	}
+}
