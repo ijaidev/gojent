@@ -81,8 +81,8 @@ Diagnostics are written to stderr; stdout carries protocol frames only. The
 server supports `initialize`, `session/new` (including `cwd`,
 `additionalDirectories`, `mcpServers`, and per-session `configOptions`),
 `session/set_config_option`, `session/prompt` (text, PNG/JPEG/WebP images,
-resources, and resource links), `session/cancel`, `session/list`,
-`session/resume` (with `replayFrom: "start"`), `session/fork`,
+resources, and resource links), `session/cancel`, `terminal/cancel`,
+`session/list`, `session/resume` (with `replayFrom: "start"`), `session/fork`,
 `session/delete`, and `session/close`.
 
 Enabled providers and their chosen models configured in the `codjent` TUI are

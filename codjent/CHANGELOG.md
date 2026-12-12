@@ -9,6 +9,13 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 ## [Unreleased]
 
+### Added
+
+- Emit ACP v2 `state_update: requires_action` transitions while root or child subagent sessions wait on `session/request_permission` or `elicitation/create` (returning to `running` on resume, or going directly to `idle` on cancellation), and populate `ElicitationSessionScope.toolCallId` for both `ask_user` and MCP tool elicitations.
+- Bridge MCP URL-mode elicitations (`mode: "url"`) to ACP `elicitation/create` when the client advertises `capabilities.elicitation.url` (validating HTTP/HTTPS URIs and declining cleanly when unsupported).
+- Stream live ACP `terminal_update` and `terminal_output_chunk` frames (plus `type: "terminal"` tool-call anchors) for `execute_command` calls executed inside child subagents via `app.SessionSubagentConfig.ProcessObserver`.
+- Support client-initiated `terminal/cancel` over ACP for live root and child subagent terminals, advertising `capabilities.cancel` on running `terminal_update` frames, clearing it on exit, and enforcing per-session ownership (`-32602` for unknown, cross-session, or exited terminals).
+
 ### Changed
 
 - Align `codjent acp` with ACP v2 (`schema/v2`, `2.0.0-beta.7`):
