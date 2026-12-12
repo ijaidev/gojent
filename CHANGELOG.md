@@ -13,6 +13,24 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 Changes land here until a release. When cutting a version, move the entries
 under a new `## [x.y.z] - YYYY-MM-DD` heading.
 
+## [0.7.0] - 2026-12-12
+
+### Added
+
+- `tool.WithCallID` and `tool.CallIDFromContext` in `core/tool`, populated
+  automatically by `BaseTool.Execute` and `core/agent` tool execution so typed
+  tools and raw `tool.Tool` implementations (such as MCP tools) can read the
+  active tool call ID from `ctx`.
+- `task.Tracker.List` and `task.Status.Valid` in `tools/task` for safe
+  programmatic task snapshots and status validation.
+
+### Fixed
+
+- `tools/task`: reject unrecognized task statuses in `task_update` and
+  `task_list`, schedule `task_create`/`task_list`/`task_update` sequentially
+  (`tool.ExecutionSequential`), and mark `task_list` with
+  `tool.Annotations{ReadOnly: true}`.
+
 ## [0.6.0] - 2026-12-10
 
 ### Added
@@ -210,7 +228,8 @@ under a new `## [x.y.z] - YYYY-MM-DD` heading.
   contracts, typed tools, the session store contract, ready-made tools, and the
   deterministic mock provider.
 
-[Unreleased]: https://github.com/ijaidev/gojent/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/ijaidev/gojent/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/ijaidev/gojent/releases/tag/v0.7.0
 [0.6.0]: https://github.com/ijaidev/gojent/releases/tag/v0.6.0
 [0.5.0]: https://github.com/ijaidev/gojent/releases/tag/v0.5.0
 [0.4.0]: https://github.com/ijaidev/gojent/releases/tag/v0.4.0
