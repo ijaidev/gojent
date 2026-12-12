@@ -9,6 +9,8 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-12
+
 ### Added
 
 - Emit ACP v2 `state_update: requires_action` transitions while root or child subagent sessions wait on `session/request_permission` or `elicitation/create` (returning to `running` on resume, or going directly to `idle` on cancellation), and populate `ElicitationSessionScope.toolCallId` for both `ask_user` and MCP tool elicitations.
@@ -19,6 +21,7 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 ### Changed
 
+- Upgraded `github.com/ijaidev/gojent` to `v0.7.0` and `github.com/ijaidev/gojent/mcp` to `v0.3.0`, replacing local ACP task-status validation, task-list JSON decoding, and call-ID context wrappers with `task.Tracker.List`, `tool.CallIDFromContext`, and capability-accurate `mcp.WithElicitationModes` advertisement.
 - Align `codjent acp` with ACP v2 (`schema/v2`, `2.0.0-beta.7`):
   - Emit `tool_call_update` exclusively (removing legacy v1 `tool_call` session updates across live runs, subagents, and replay).
   - Send ACP v2 `session/request_permission` requests with top-level `title` and `subject: {type: "tool_call", toolCall: ...}` instead of legacy top-level `toolCall`.
@@ -181,7 +184,8 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
   persistence, runtime provider settings catalog, HTTP/SSE API, image
   attachments, and workspace tools.
 
-[Unreleased]: https://github.com/ijaidev/gojent/compare/codjent/v0.6.0...HEAD
+[Unreleased]: https://github.com/ijaidev/gojent/compare/codjent/v0.7.0...HEAD
+[0.7.0]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.7.0
 [0.6.0]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.6.0
 [0.5.0]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.5.0
 [0.4.0]: https://github.com/ijaidev/gojent/releases/tag/codjent/v0.4.0
