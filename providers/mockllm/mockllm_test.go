@@ -170,6 +170,31 @@ func TestModel_StreamMatchesGenerate(t *testing.T) {
 	}
 }
 
+func TestModel_StreamPreservesText(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		text string
+	}{
+		{"multilingual", "你好 κόσμε café cafe\u0301"},
+		{"emoji", "👩‍💻 builds 🚀"},
+		{"mixed whitespace", "\t  first  line\r\n\nsecond\t\tline \n"},
+		{"whitespace only", " \t\n  "},
+		{"unicode and whitespace", "\n東京  🗼\t東京\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := mockllm.New(tc.text)
+			stream, err := model.Stream(t.Context(), &llm.Request{})
+			if err != nil {
+				t.Fatalf("Stream: %v", err)
+			}
+			resp := llmtest.Collect(t, stream)
+			if got := resp.Message.Text(); got != tc.text {
+				t.Errorf("text = %q, want %q", got, tc.text)
+			}
+		})
+	}
+}
+
 func TestModel_StreamToolCalls(t *testing.T) {
 	calls := []llm.ToolCall{
 		{CallID: "c1", Name: "lookup", Input: json.RawMessage(`{"q":"go"}`)},
