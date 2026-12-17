@@ -67,6 +67,64 @@ func main() {
 }
 ```
 
+## Inspect requests with the mock provider
+
+Use `mockllm.New` to test what an agent sends to the model without credentials or network access. `LastCall()` returns a copy of the most recent request, or `nil` before the first call. Use `Calls()` if you need the whole history.
+
+The test below checks the latest user message, then resets the mock. `Reset()` clears the recorded calls and rewinds the scripted responses.
+
+```go
+package example
+
+import (
+	"testing"
+
+	"github.com/ijaidev/gojent/core/agent"
+	"github.com/ijaidev/gojent/core/llm"
+	"github.com/ijaidev/gojent/providers/mockllm"
+)
+
+func TestMockRequests(t *testing.T) {
+	model := mockllm.New("first reply", "second reply")
+	assistant, err := agent.New(agent.Config{Name: "test-agent", Model: model})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const prompt = "Report the test signal."
+	generate := func(want string) {
+		t.Helper()
+		resp, err := assistant.Generate(t.Context(), prompt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := resp.Text; got != want {
+			t.Fatalf("reply = %q, want %q", got, want)
+		}
+	}
+
+	generate("first reply")
+	if got := model.CallCount(); got != 1 {
+		t.Fatalf("call count = %d, want 1", got)
+	}
+	req := model.LastCall()
+	if req == nil || len(req.Messages) == 0 {
+		t.Fatal("expected a recorded request with messages")
+	}
+	msg := req.Messages[len(req.Messages)-1]
+	if msg.Role != llm.RoleUser || msg.Text() != prompt {
+		t.Fatalf("last message = (%s, %q), want (user, %q)", msg.Role, msg.Text(), prompt)
+	}
+
+	generate("second reply")
+	model.Reset()
+	if model.CallCount() != 0 || model.LastCall() != nil {
+		t.Fatal("reset did not clear the request history")
+	}
+	generate("first reply")
+}
+```
+
 ## Headers, dynamic per-call headers, and custom endpoints
 
 Every provider adapter accepts static `Headers` and dynamic `HeaderFunc` on its `Config`:
