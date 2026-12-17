@@ -43,6 +43,34 @@ func TestRun_ExitImmediate(t *testing.T) {
 	}
 }
 
+func Test_Run_CustomExitCommand(t *testing.T) {
+	model := mockllm.New("Never called")
+	output := &bytes.Buffer{}
+
+	err := chatbot.Run(context.Background(), model, chatbot.WithIO(strings.NewReader("bye\n"),output), chatbot.WithExitCommands("bye"))
+
+	if err != nil{
+		t.Fatalf("unexpected error: %v", err)
+	}
+	out := output.String()
+
+	if !strings.Contains(out, "Type 'bye'"){
+		t.Errorf("expected custom exit command in banner, got:\n%s", out)
+	}
+
+	if strings.Contains(out, "type 'exit' or 'quit'"){
+		t.Errorf("unexpected default banner in the output, got:\n%s", out)
+	}
+
+	if !strings.Contains(out, "Goodbye!"){
+		t.Errorf("expected goodbye in output, got:\n%s", out)
+	}
+
+	if model.CallCount() != 0 {
+		t.Errorf("model was called %d times", model.CallCount())
+	}
+}
+
 func TestRun_MultiTurnMemory(t *testing.T) {
 	model := mockllm.New(
 		"Hello Alice! Nice to meet you.",

@@ -167,7 +167,7 @@ func Run(ctx context.Context, model llm.Model, opts ...Option) error {
 		printLine("============================================================")
 		printf("Gojent Interactive Chatbot (%s)\n", cfg.AgentName)
 		printLine("Type your message and press Enter.")
-		printLine("Type 'exit' or 'quit' to end the conversation.")
+		printLine(exitCommandsHint(cfg.ExitCommands))
 		printLine("============================================================")
 	}
 
@@ -231,4 +231,24 @@ func isExitCommand(input string, commands []string) bool {
 // RunChatbot is a convenience alias for Run.
 func RunChatbot(ctx context.Context, model llm.Model, opts ...Option) error {
 	return Run(ctx, model, opts...)
+}
+
+// helper function to now the exit commands
+func exitCommandsHint(commands []string) string {
+	if len(commands) == 5 &&
+		commands[0] == "exit" &&
+		commands[1] == "quit" &&
+		commands[2] == "/q" &&
+		commands[3] == ":q" &&
+		commands[4] == "q" {
+		return "Type 'exit' or 'quit' to end the conversation."
+	}
+
+	quoted := make([]string, len(commands))
+
+	for i, command := range commands {
+		quoted[i] = "'" + command + "'"
+	}
+
+	return "Type " + strings.Join(quoted, " or ") + " to end the conversation."
 }
