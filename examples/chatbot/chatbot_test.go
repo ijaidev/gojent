@@ -43,6 +43,119 @@ func TestRun_ExitImmediate(t *testing.T) {
 	}
 }
 
+func TestRun_CustomExitCommand(t *testing.T) {
+	model := mockllm.New("Never called")
+	output := &bytes.Buffer{}
+
+	err := chatbot.Run(context.Background(), model, chatbot.WithIO(strings.NewReader("bye\n"), output),
+		chatbot.WithExitCommands("bye"))
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	out := output.String()
+
+	if !strings.Contains(out, "Type 'bye' to end the conversation.") {
+		t.Errorf("expected custom exit command in banner, got:\n%s", out)
+	}
+
+	if strings.Contains(out, "'exit'") || strings.Contains(out, "'quit'") {
+		t.Errorf("unexpected default banner in the output, got:\n%s", out)
+	}
+
+	if !strings.Contains(out, "Goodbye!") {
+		t.Errorf("expected goodbye in output, got:\n%s", out)
+	}
+
+	if model.CallCount() != 0 {
+		t.Errorf("model was called %d times", model.CallCount())
+	}
+}
+
+func TestRun_MultipleCustomExitCommands(t *testing.T) {
+	model := mockllm.New("Never called")
+	output := &bytes.Buffer{}
+
+	err := chatbot.Run(context.Background(), model, chatbot.WithIO(strings.NewReader("stop\n"), output),
+		chatbot.WithExitCommands("bye", "stop"))
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	out := output.String()
+
+	if !strings.Contains(out, "Type 'bye' or 'stop' to end the conversation.") {
+		t.Errorf("expected multiple custom exit command in the banner, got:\n%s", out)
+	}
+
+	if strings.Contains(out, "'exit'") || strings.Contains(out, "'quit'") {
+		t.Errorf("unexpected default banner in the output, got:\n%s", out)
+	}
+
+	if !strings.Contains(out, "Goodbye!") {
+		t.Errorf("expected goodbye banner in the output, got:\n%s", out)
+	}
+
+	if model.CallCount() != 0 {
+		t.Errorf("model was called %d times", model.CallCount())
+	}
+}
+
+func TestRun_CustomBannerWithExitCommands(t *testing.T) {
+	model := mockllm.New("Never called")
+	output := &bytes.Buffer{}
+
+	err := chatbot.Run(context.Background(), model, chatbot.WithIO(strings.NewReader("bye\n"), output),
+		chatbot.WithBanner("Welcome to Gojent Chatbot"), chatbot.WithExitCommands("bye"))
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	out := output.String()
+
+	if !strings.Contains(out, "Welcome to Gojent Chatbot") {
+		t.Errorf("expected custom banner, got:\n%s", out)
+	}
+
+	if strings.Contains(out, "Type 'bye' to end the conversation.") {
+		t.Errorf("exit hint should not appear with custom banner, got:\n%s", out)
+	}
+
+	if !strings.Contains(out, "Goodbye!") {
+		t.Errorf("expected goodbye in output, got:\n%s", out)
+	}
+
+	if model.CallCount() != 0 {
+		t.Errorf("model was called %d times", model.CallCount())
+	}
+}
+
+func TestRun_DefaultExitCommands(t *testing.T) {
+	model := mockllm.New("Never called")
+
+	output := &bytes.Buffer{}
+
+	err := chatbot.Run(context.Background(), model, chatbot.WithIO(strings.NewReader("exit\n"), output))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	out := output.String()
+
+	if !strings.Contains(out, "Type 'exit' or 'quit' to end the conversation.") {
+		t.Errorf("expected default banner in the output, got:\n%s", out)
+	}
+
+	if !strings.Contains(out, "Goodbye!") {
+		t.Errorf("expected goodbye in output, got:\n%s", out)
+	}
+
+	if model.CallCount() != 0 {
+		t.Errorf("model was called %d times", model.CallCount())
+	}
+}
+
 func TestRun_MultiTurnMemory(t *testing.T) {
 	model := mockllm.New(
 		"Hello Alice! Nice to meet you.",
