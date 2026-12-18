@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/ijaidev/gojent/core/agent"
@@ -19,6 +20,8 @@ import (
 
 // DefaultInstructions is the default system prompt guiding the chatbot.
 const DefaultInstructions = "You are a friendly, concise, and helpful AI assistant. Answer user questions clearly and accurately."
+
+var defaultExitCommands = []string{"exit", "quit", "/q", ":q", "q"}
 
 // Config defines the configuration options for a chatbot session.
 type Config struct {
@@ -137,7 +140,7 @@ func Run(ctx context.Context, model llm.Model, opts ...Option) error {
 		Input:        os.Stdin,
 		Output:       os.Stdout,
 		PromptPrefix: "You > ",
-		ExitCommands: []string{"exit", "quit", "/q", ":q", "q"},
+		ExitCommands: defaultExitCommands,
 	}
 	for _, opt := range opts {
 		opt(cfg)
@@ -233,14 +236,9 @@ func RunChatbot(ctx context.Context, model llm.Model, opts ...Option) error {
 	return Run(ctx, model, opts...)
 }
 
-// helper function to now the exit commands
+// helper function to know the exit commands
 func exitCommandsHint(commands []string) string {
-	if len(commands) == 5 &&
-		commands[0] == "exit" &&
-		commands[1] == "quit" &&
-		commands[2] == "/q" &&
-		commands[3] == ":q" &&
-		commands[4] == "q" {
+	if slices.Equal(commands, defaultExitCommands) {
 		return "Type 'exit' or 'quit' to end the conversation."
 	}
 
