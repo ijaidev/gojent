@@ -140,7 +140,7 @@ func Run(ctx context.Context, model llm.Model, opts ...Option) error {
 		Input:        os.Stdin,
 		Output:       os.Stdout,
 		PromptPrefix: "You > ",
-		ExitCommands: defaultExitCommands,
+		ExitCommands: slices.Clone(defaultExitCommands),
 	}
 	for _, opt := range opts {
 		opt(cfg)
