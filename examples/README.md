@@ -13,6 +13,7 @@ the other programs use built-in prompts and exit on their own.
 | [Simple agent](mock/simple_agent/) | `go run ./examples/mock/simple_agent` | Scripted replies and a model swap for the final prompt. |
 | [Streaming agent](mock/streaming_agent/) | `go run ./examples/mock/streaming_agent` | Streamed reply text, finish reasons, and token counts. |
 | [Tool agent](mock/tool_agent/) | `go run ./examples/mock/tool_agent` | Local calculator and weather examples, with tool calls shown in normal and streaming runs. |
+| [Structured output](mock/structured_output/) | `go run ./examples/mock/structured_output` | A typed build summary from a scripted reply: `demo: 3 checks passed`. |
 | [Mock chatbot](mock/chatbot/) | `go run ./examples/mock/chatbot` | An interactive chat with scripted, streamed replies. |
 
 For either chatbot, type a message and press Enter. Type `exit` or `quit` to
