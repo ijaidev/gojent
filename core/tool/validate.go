@@ -94,7 +94,7 @@ func validateValue(schema map[string]any, value any, path string) error {
 		if !ok {
 			continue
 		}
-		branches, ok := raw.([]any)
+		branches, ok := schemaBranches(raw)
 		if !ok {
 			continue
 		}
@@ -102,7 +102,7 @@ func validateValue(schema map[string]any, value any, path string) error {
 		var lastErr error
 		for _, branch := range branches {
 			branchSchema, ok := branch.(map[string]any)
-			if !ok {
+			if !ok || branchSchema == nil {
 				continue
 			}
 			if err := validateValue(branchSchema, value, path); err != nil {
@@ -131,6 +131,23 @@ func validateValue(schema map[string]any, value any, path string) error {
 	}
 
 	return nil
+}
+
+func schemaBranches(raw any) ([]any, bool) {
+	switch typed := raw.(type) {
+	case []any:
+		return typed, true
+	case []map[string]any:
+		branches := make([]any, len(typed))
+		for i, item := range typed {
+			if item != nil {
+				branches[i] = item
+			}
+		}
+		return branches, true
+	default:
+		return nil, false
+	}
 }
 
 func validateType(rawType, value any, path string) error {

@@ -258,6 +258,52 @@ func TestTool_CustomSchemaFormats(t *testing.T) {
 	}
 }
 
+func TestTool_SchemaCloneIsolatesCombinatorSlices(t *testing.T) {
+	branches := []map[string]any{
+		{"type": "string"},
+		{"type": "integer"},
+	}
+	nestedAny := []any{
+		[]any{map[string]any{"type": "boolean"}},
+	}
+	schema := map[string]any{
+		"anyOf":    branches,
+		"nested":   nestedAny,
+		"required": []string{},
+	}
+
+	customTool := tool.MustNew(tool.Config[any, string]{
+		ID:         "combo",
+		Parameters: schema,
+		Execute: func(_ context.Context, _ any) (string, error) {
+			return "ok", nil
+		},
+	})
+
+	// Mutate caller-supplied inputs after construction.
+	branches[0]["type"] = "number"
+	nestedAny[0].([]any)[0].(map[string]any)["type"] = "null"
+
+	// Mutate returned Parameters() and Spec().InputSchema copies.
+	params := customTool.Parameters()
+	params["anyOf"].([]map[string]any)[1]["type"] = "boolean"
+	specSchema := customTool.Spec().InputSchema
+	specSchema["anyOf"].([]map[string]any)[0]["type"] = "array"
+
+	gotBranches := customTool.Parameters()["anyOf"].([]map[string]any)
+	if gotBranches[0]["type"] != "string" || gotBranches[1]["type"] != "integer" {
+		t.Fatalf("internal anyOf schema mutated: %+v", gotBranches)
+	}
+	gotNested := customTool.Parameters()["nested"].([]any)[0].([]any)[0].(map[string]any)
+	if gotNested["type"] != "boolean" {
+		t.Fatalf("internal nested slice schema mutated: %+v", gotNested)
+	}
+	gotRequired, ok := customTool.Parameters()["required"].([]string)
+	if !ok || gotRequired == nil || len(gotRequired) != 0 {
+		t.Fatalf("empty []string cloned as %#v, want non-nil empty []string", customTool.Parameters()["required"])
+	}
+}
+
 func TestTool_Execute(t *testing.T) {
 	weatherTool := tool.MustNew(tool.Config[WeatherInput, WeatherOutput]{
 		ID:          "weather",

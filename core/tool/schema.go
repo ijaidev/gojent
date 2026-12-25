@@ -406,24 +406,41 @@ func cloneSchemaMap(schema map[string]any) map[string]any {
 	}
 	out := make(map[string]any, len(schema))
 	for k, v := range schema {
-		switch value := v.(type) {
-		case map[string]any:
-			out[k] = cloneSchemaMap(value)
-		case []any:
-			items := make([]any, len(value))
-			for i, item := range value {
-				if nested, ok := item.(map[string]any); ok {
-					items[i] = cloneSchemaMap(nested)
-				} else {
-					items[i] = item
-				}
-			}
-			out[k] = items
-		case []string:
-			out[k] = append([]string(nil), value...)
-		default:
-			out[k] = v
-		}
+		out[k] = cloneSchemaValue(v)
 	}
 	return out
+}
+
+func cloneSchemaValue(v any) any {
+	switch value := v.(type) {
+	case map[string]any:
+		return cloneSchemaMap(value)
+	case []map[string]any:
+		if value == nil {
+			return []map[string]any(nil)
+		}
+		items := make([]map[string]any, len(value))
+		for i, item := range value {
+			items[i] = cloneSchemaMap(item)
+		}
+		return items
+	case []any:
+		if value == nil {
+			return []any(nil)
+		}
+		items := make([]any, len(value))
+		for i, item := range value {
+			items[i] = cloneSchemaValue(item)
+		}
+		return items
+	case []string:
+		if value == nil {
+			return []string(nil)
+		}
+		items := make([]string, len(value))
+		copy(items, value)
+		return items
+	default:
+		return v
+	}
 }

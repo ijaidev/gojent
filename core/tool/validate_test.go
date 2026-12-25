@@ -178,6 +178,41 @@ func TestValidate_SchemaCombinations(t *testing.T) {
 	}
 }
 
+func TestValidate_SchemaCombinationsTypedMapSlice(t *testing.T) {
+	branches := []map[string]any{
+		{"type": "integer"},
+		{"type": "number", "minimum": 0, "maximum": 10},
+	}
+	for _, tc := range []struct {
+		keyword        string
+		valid, invalid []string
+	}{
+		{"allOf", []string{"0", "10"}, []string{"1.5", "-1", "11", "null"}},
+		{"anyOf", []string{"0", "1.5", "-1"}, []string{"11.5", "null"}},
+		{"oneOf", []string{"1.5", "-1"}, []string{"0", "11.5", "null"}},
+	} {
+		t.Run(tc.keyword, func(t *testing.T) {
+			checkInputs(t, map[string]any{tc.keyword: branches}, tc.valid, tc.invalid)
+		})
+	}
+
+	t.Run("nil entry in typed map slice handled safely", func(t *testing.T) {
+		nilBranches := []map[string]any{nil, {"type": "string"}}
+		for _, tc := range []struct {
+			keyword        string
+			valid, invalid []string
+		}{
+			{"allOf", nil, []string{`"ok"`, "123"}},
+			{"anyOf", []string{`"ok"`}, []string{"123"}},
+			{"oneOf", []string{`"ok"`}, []string{"123"}},
+		} {
+			t.Run(tc.keyword, func(t *testing.T) {
+				checkInputs(t, map[string]any{tc.keyword: nilBranches}, tc.valid, tc.invalid)
+			})
+		}
+	})
+}
+
 func TestValidate_ValueConstraints(t *testing.T) {
 	for _, tc := range []struct {
 		name           string

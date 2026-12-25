@@ -12,6 +12,7 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 ### Fixed
 
+- `core/tool`: support `[]map[string]any` combinator slices in `tool.Validate` and deep-clone `[]map[string]any`, nested `[]any`, and `[]string` in `cloneSchemaMap`.
 - `core/agent`: enforce fail-closed capability checks for non-level
   `llm.ReasoningConfig` (`BudgetTokens > 0`, `IncludeThoughts: true`),
   `*llm.FilePart` inside `*llm.ToolResultPart`, and mixed-case MIME types.
