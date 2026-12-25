@@ -15,6 +15,7 @@ the other programs use built-in prompts and exit on their own.
 | [Tool agent](mock/tool_agent/) | `go run ./examples/mock/tool_agent` | Local calculator and weather examples, with tool calls shown in normal and streaming runs. |
 | [Structured output](mock/structured_output/) | `go run ./examples/mock/structured_output` | A typed build summary from a scripted reply: `demo: 3 checks passed`. |
 | [Context compaction](mock/compaction/) | `go run ./examples/mock/compaction` | Multi-turn sliding-window compaction with non-destructive checkpoints (`active` vs `raw` counts). |
+| [Policy and approval](mock/policy_approval/) | `go run ./examples/mock/policy_approval` | A tool call approved by an operator, one denied by the operator, and one denied because no approver is set (fail closed). |
 | [Mock chatbot](mock/chatbot/) | `go run ./examples/mock/chatbot` | An interactive chat with scripted, streamed replies. |
 
 For either chatbot, type a message and press Enter. Type `exit` or `quit` to
