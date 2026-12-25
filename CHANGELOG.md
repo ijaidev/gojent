@@ -12,6 +12,10 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 ### Fixed
 
+- `tools/exec`: normalize `Config.BaseDir` and enforce symlink-resolved
+  working-directory containment in foreground `NewExecuteCommandTool`,
+  returning `exec.ErrWorkingDirOutsideBase` for escaping paths while preserving
+  unsandboxed behavior when `BaseDir` is empty.
 - `core/tool`: support `[]map[string]any` combinator slices in `tool.Validate` and deep-clone `[]map[string]any`, nested `[]any`, and `[]string` in `cloneSchemaMap`.
 - `core/agent`: enforce fail-closed capability checks for non-level
   `llm.ReasoningConfig` (`BudgetTokens > 0`, `IncludeThoughts: true`),

@@ -29,6 +29,8 @@ const (
 
 // Config configures the command execution tool.
 type Config struct {
+	// BaseDir bounds working directories when set (after symlink resolution).
+	// It is not a sandbox: commands still run with the host user's permissions.
 	BaseDir        string
 	DefaultTimeout time.Duration
 	MaxOutputBytes int
@@ -78,6 +80,13 @@ func NewExecuteCommandTool(cfg ...Config) (tool.Tool, error) {
 	if len(cfg) > 0 {
 		c = cfg[0]
 	}
+	if c.BaseDir != "" {
+		abs, err := filepath.Abs(c.BaseDir)
+		if err != nil {
+			return nil, fmt.Errorf("exec: resolve base directory: %w", err)
+		}
+		c.BaseDir = filepath.Clean(abs)
+	}
 	if c.DefaultTimeout <= 0 {
 		c.DefaultTimeout = defaultTimeout
 	}
@@ -96,6 +105,11 @@ func NewExecuteCommandTool(cfg ...Config) (tool.Tool, error) {
 		Execute: func(ctx context.Context, in CommandInput) (CommandOutput, error) {
 			if in.Command == "" {
 				return CommandOutput{}, fmt.Errorf("execute_command: command cannot be empty")
+			}
+
+			workDir, err := resolveWorkDir(c.BaseDir, nil, in.WorkingDir)
+			if err != nil {
+				return CommandOutput{}, err
 			}
 
 			timeout := c.DefaultTimeout
@@ -124,14 +138,6 @@ func NewExecuteCommandTool(cfg ...Config) (tool.Tool, error) {
 			configureProcessGroup(cmd)
 			cmd.WaitDelay = waitDelay
 
-			workDir := c.BaseDir
-			if in.WorkingDir != "" {
-				if filepath.IsAbs(in.WorkingDir) || c.BaseDir == "" {
-					workDir = in.WorkingDir
-				} else {
-					workDir = filepath.Join(c.BaseDir, in.WorkingDir)
-				}
-			}
 			if workDir != "" {
 				cmd.Dir = workDir
 			}
