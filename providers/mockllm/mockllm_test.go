@@ -362,7 +362,22 @@ func TestConformance_ScriptedTurns(t *testing.T) {
 			Usage:           &customUsage,
 			FinishReason:    llm.FinishReasonLength,
 			RawFinishReason: "length",
-			Status:          llm.MessageStatusCompleted,
+			Status:          llm.MessageStatusIncomplete,
+		},
+		llmtest.Case{
+			Name:    "ContentFilterFinishReason",
+			Request: &llm.Request{Messages: []llm.Message{llm.UserMessage("blocked")}},
+			Model: func(t *testing.T) llm.Model {
+				return mockllm.New().ApplyOptions(mockllm.WithTurns(mockllm.Turn{
+					Text:         "filtered",
+					FinishReason: llm.FinishReasonContentFilter,
+				}))
+			},
+			Text:            "filtered",
+			Usage:           &defaultUsage,
+			FinishReason:    llm.FinishReasonContentFilter,
+			RawFinishReason: "content_filter",
+			Status:          llm.MessageStatusIncomplete,
 		},
 		llmtest.Case{
 			Name:    "ReasoningTextToolCallsAndProviderMetadata",
@@ -426,7 +441,7 @@ func TestConformance_ScriptedTurns(t *testing.T) {
 			Usage:           &defaultUsage,
 			FinishReason:    llm.FinishReasonLength,
 			RawFinishReason: "length",
-			Status:          llm.MessageStatusCompleted,
+			Status:          llm.MessageStatusIncomplete,
 		},
 	)
 }
@@ -694,13 +709,13 @@ func TestModel_ResetRewindsAndPreservesScriptedTurns(t *testing.T) {
 			if r2.ID != "mock-3" || r2.Message.Text() != "done" {
 				t.Fatalf("turn 2 Stream resp = (%q, %q)", r2.ID, r2.Message.Text())
 			}
-			// Exhausted sequence repeats the final turn.
+			// Exhausted sequence repeats the final turn with a fresh response ID.
 			s3, err := mock.Stream(ctx, &llm.Request{})
 			if err != nil {
 				t.Fatalf("turn 3 Stream: %v", err)
 			}
 			r3 := llmtest.Collect(t, s3)
-			if r3.ID != "mock-3" || r3.Message.Text() != "done" {
+			if r3.ID != "mock-4" || r3.Message.Text() != "done" {
 				t.Fatalf("turn 3 Stream resp = (%q, %q)", r3.ID, r3.Message.Text())
 			}
 			return
@@ -727,7 +742,7 @@ func TestModel_ResetRewindsAndPreservesScriptedTurns(t *testing.T) {
 		if err != nil {
 			t.Fatalf("turn 3 Generate: %v", err)
 		}
-		if r3.ID != "mock-3" || r3.Message.Text() != "done" {
+		if r3.ID != "mock-4" || r3.Message.Text() != "done" {
 			t.Fatalf("turn 3 Generate resp = (%q, %q)", r3.ID, r3.Message.Text())
 		}
 	}
@@ -783,6 +798,31 @@ func TestModel_TurnsMutationIsolationAndSetTurns(t *testing.T) {
 		t.Fatalf("m2 tool call input mutated: %s", got)
 	}
 
+	// Mutating streamed InputSnapshot must not affect subsequent calls either.
+	m2.Reset()
+	s2, err := m2.Stream(t.Context(), &llm.Request{})
+	if err != nil {
+		t.Fatalf("m2.Stream: %v", err)
+	}
+	for {
+		ev, serr := s2.Recv()
+		if serr != nil {
+			break
+		}
+		if delta, ok := ev.(llm.PartDelta); ok && delta.Call != nil && len(delta.Call.InputSnapshot) > 10 {
+			delta.Call.InputSnapshot[10] = 'Q'
+		}
+	}
+	_ = s2.Close()
+	m2.Reset()
+	r2Replay, err := m2.Generate(t.Context(), &llm.Request{})
+	if err != nil {
+		t.Fatalf("m2.Generate after stream mutation: %v", err)
+	}
+	if got := string(r2Replay.Message.ToolCalls()[0].Input); got != `{"city":"Osaka"}` {
+		t.Fatalf("m2 replay tool call input mutated by stream consumer: %s", got)
+	}
+
 	// SetTurns replaces turns, clones inputs, rewinds index to 0, and preserves recorded calls.
 	setInput := json.RawMessage(`{"q":"alpha"}`)
 	m1.SetTurns(mockllm.Turn{
@@ -804,6 +844,19 @@ func TestModel_TurnsMutationIsolationAndSetTurns(t *testing.T) {
 		t.Errorf("CallCount after SetTurns = %d, want 2 (history preserved)", m1.CallCount())
 	}
 
+	// Single-turn script repeats with monotonic response IDs and does not alias earlier mutations.
+	r3.Message.Content[0].(*llm.ToolCallPart).Input[6] = 'Z'
+	r3Repeat, err := m1.Generate(t.Context(), &llm.Request{})
+	if err != nil {
+		t.Fatalf("m1.Generate repeated single turn: %v", err)
+	}
+	if r3Repeat.ID != "mock-2" {
+		t.Errorf("repeated single-turn ID = %q, want mock-2", r3Repeat.ID)
+	}
+	if got := string(r3Repeat.Message.ToolCalls()[0].Input); got != `{"q":"alpha"}` {
+		t.Fatalf("repeated single-turn input mutated: %s", got)
+	}
+
 	// Calling SetTurns() with zero args clears scripted turns and falls back to New responses.
 	m1.SetTurns()
 	r4, err := m1.Generate(t.Context(), &llm.Request{})
@@ -814,6 +867,31 @@ func TestModel_TurnsMutationIsolationAndSetTurns(t *testing.T) {
 		t.Errorf("fallback text = %q, want fallback-1", r4.Message.Text())
 	}
 
+	// WithTurns() with zero args also clears scripted turns and rewinds to New responses,
+	// while non-empty WithTurns does not inherit legacy WithReasoning or WithToolCalls.
+	m3 := mockllm.New("legacy-1", "legacy-2").ApplyOptions(
+		mockllm.WithReasoning("legacy-reasoning"),
+		mockllm.WithToolCalls(llm.ToolCall{CallID: "legacy-call", Name: "fn", Input: json.RawMessage(`{}`)}),
+		mockllm.WithTurns(mockllm.Turn{Text: "scripted-only"}),
+	)
+	rScripted, err := m3.Generate(t.Context(), &llm.Request{})
+	if err != nil {
+		t.Fatalf("m3.Generate scripted: %v", err)
+	}
+	if rScripted.Message.Text() != "scripted-only" || llmtest.ReasoningText(rScripted.Message) != "" || len(rScripted.Message.ToolCalls()) != 0 {
+		t.Fatalf("scripted turn inherited legacy options: text=%q reasoning=%q tools=%+v",
+			rScripted.Message.Text(), llmtest.ReasoningText(rScripted.Message), rScripted.Message.ToolCalls())
+	}
+	m3.ApplyOptions(mockllm.WithTurns())
+	rCleared, err := m3.Generate(t.Context(), &llm.Request{})
+	if err != nil {
+		t.Fatalf("m3.Generate after WithTurns(): %v", err)
+	}
+	if rCleared.ID != "mock-1" || rCleared.Message.Text() != "legacy-1" || llmtest.ReasoningText(rCleared.Message) != "legacy-reasoning" || len(rCleared.Message.ToolCalls()) != 1 {
+		t.Fatalf("WithTurns() fallback = (id=%q text=%q reasoning=%q tools=%d)",
+			rCleared.ID, rCleared.Message.Text(), llmtest.ReasoningText(rCleared.Message), len(rCleared.Message.ToolCalls()))
+	}
+
 	// Passing nil option to ApplyOptions is safely ignored.
 	m1.ApplyOptions(nil)
 }
@@ -821,7 +899,10 @@ func TestModel_TurnsMutationIsolationAndSetTurns(t *testing.T) {
 func TestModel_CustomHandlersTakePrecedenceOverTurns(t *testing.T) {
 	mock := mockllm.New()
 	mock.ApplyOptions(
-		mockllm.WithTurns(mockllm.Turn{Text: "from-turn"}),
+		mockllm.WithTurns(
+			mockllm.Turn{Text: "from-turn-1"},
+			mockllm.Turn{Text: "from-turn-2"},
+		),
 		mockllm.WithCustomStreamHandler(func(ctx context.Context, _ *llm.Request) (llm.Stream, error) {
 			// Re-entering model getters must not deadlock.
 			_ = mock.CallCount()
@@ -834,7 +915,7 @@ func TestModel_CustomHandlersTakePrecedenceOverTurns(t *testing.T) {
 		}),
 	)
 
-	// Stream uses custom stream handler.
+	// Stream uses custom stream handler without consuming scripted turns.
 	stream, err := mock.Stream(t.Context(), &llm.Request{})
 	if err != nil {
 		t.Fatalf("Stream: %v", err)
@@ -843,13 +924,29 @@ func TestModel_CustomHandlersTakePrecedenceOverTurns(t *testing.T) {
 		t.Errorf("Stream text = %q, want from-custom-stream", got)
 	}
 
-	// Generate has no custom handler, so it executes the scripted turn.
+	// Generate has no custom handler, so it executes turn 1 and turn 2 in order.
 	resp, err := mock.Generate(t.Context(), &llm.Request{})
 	if err != nil {
 		t.Fatalf("Generate: %v", err)
 	}
-	if got := resp.Message.Text(); got != "from-turn" {
-		t.Errorf("Generate text = %q, want from-turn", got)
+	if resp.ID != "mock-1" || resp.Message.Text() != "from-turn-1" {
+		t.Errorf("Generate turn 1 = (%q, %q), want (mock-1, from-turn-1)", resp.ID, resp.Message.Text())
+	}
+
+	stream, err = mock.Stream(t.Context(), &llm.Request{})
+	if err != nil {
+		t.Fatalf("second Stream: %v", err)
+	}
+	if got := llmtest.Collect(t, stream).Message.Text(); got != "from-custom-stream" {
+		t.Errorf("second Stream text = %q, want from-custom-stream", got)
+	}
+
+	resp, err = mock.Generate(t.Context(), &llm.Request{})
+	if err != nil {
+		t.Fatalf("second Generate: %v", err)
+	}
+	if resp.ID != "mock-2" || resp.Message.Text() != "from-turn-2" {
+		t.Errorf("Generate turn 2 = (%q, %q), want (mock-2, from-turn-2)", resp.ID, resp.Message.Text())
 	}
 
 	// Custom generate handler overrides scripted turns for Generate.
@@ -862,6 +959,9 @@ func TestModel_CustomHandlersTakePrecedenceOverTurns(t *testing.T) {
 	}
 	if got := resp.Message.Text(); got != "from-custom-generate" {
 		t.Errorf("Generate text = %q, want from-custom-generate", got)
+	}
+	if got := mock.CallCount(); got != 5 {
+		t.Errorf("CallCount = %d, want 5", got)
 	}
 }
 

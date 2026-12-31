@@ -26,7 +26,9 @@ type Turn struct {
 	Usage llm.Usage
 	// FinishReason overrides the default finish reason when non-empty.
 	// When empty, it defaults to llm.FinishReasonTool when ToolCalls is
-	// non-empty, otherwise llm.FinishReasonStop.
+	// non-empty, otherwise llm.FinishReasonStop. Non-stop/non-tool finish
+	// reasons (such as llm.FinishReasonLength or llm.FinishReasonContentFilter)
+	// report llm.MessageStatusIncomplete, matching real provider adapters.
 	FinishReason llm.FinishReason
 	// Err, when non-nil, is returned directly by both Generate and Stream.
 	Err error
@@ -233,14 +235,15 @@ func (m *Model) Generate(ctx context.Context, req *llm.Request) (*llm.Response, 
 			return nil, fmt.Errorf("mockllm: set provider metadata: %w", err)
 		}
 	}
+	status := messageStatus(step.finishReason)
 	message := llm.AssistantMessageWithParts(parts...)
-	message.Status = llm.MessageStatusCompleted
+	message.Status = status
 
 	return &llm.Response{
 		ID:              fmt.Sprintf("mock-%d", step.index),
 		Model:           step.modelID,
 		Message:         message,
-		Status:          llm.MessageStatusCompleted,
+		Status:          status,
 		FinishReason:    step.finishReason,
 		RawFinishReason: rawFinishReason(step.finishReason),
 		Usage:           step.usage,
@@ -283,18 +286,22 @@ func (m *Model) nextResolvedTurnLocked() resolvedTurn {
 		providerValue: m.providerValue,
 		modelID:       m.modelID,
 	}
+	idx := m.callIndex
+	m.callIndex++
 	if len(m.turns) > 0 {
-		turn := m.nextTurnLocked()
+		turn := m.turns[min(idx, len(m.turns)-1)]
 		step.text = turn.Text
 		step.reasoning = turn.Reasoning
-		step.toolCalls = turn.ToolCalls
+		step.toolCalls = cloneCalls(turn.ToolCalls)
 		if turn.Usage != (llm.Usage{}) {
 			step.usage = turn.Usage
 		}
 		step.finishReason = turn.FinishReason
 		step.err = turn.Err
 	} else {
-		step.text = m.nextTextLocked()
+		if len(m.responses) > 0 {
+			step.text = m.responses[min(idx, len(m.responses)-1)]
+		}
 		step.reasoning = m.reasoning
 		step.toolCalls = cloneCalls(m.toolCalls)
 	}
@@ -309,28 +316,16 @@ func (m *Model) nextResolvedTurnLocked() resolvedTurn {
 	return step
 }
 
-func (m *Model) nextTurnLocked() Turn {
-	var turn Turn
-	if m.callIndex < len(m.turns) {
-		turn = m.turns[m.callIndex]
-		m.callIndex++
-	} else {
-		turn = m.turns[len(m.turns)-1]
+// messageStatus maps a terminal finish reason to canonical message status.
+// Only a normal stop or a tool request counts as a completed turn, matching
+// the real provider adapters.
+func messageStatus(reason llm.FinishReason) llm.MessageStatus {
+	switch reason {
+	case llm.FinishReasonStop, llm.FinishReasonTool, "":
+		return llm.MessageStatusCompleted
+	default:
+		return llm.MessageStatusIncomplete
 	}
-	turn.ToolCalls = cloneCalls(turn.ToolCalls)
-	return turn
-}
-
-func (m *Model) nextTextLocked() string {
-	if len(m.responses) == 0 {
-		return ""
-	}
-	if m.callIndex < len(m.responses) {
-		text := m.responses[m.callIndex]
-		m.callIndex++
-		return text
-	}
-	return m.responses[len(m.responses)-1]
 }
 
 func rawFinishReason(reason llm.FinishReason) string {
@@ -432,7 +427,7 @@ func buildEvents(step resolvedTurn) ([]llm.StreamEvent, error) {
 	}
 
 	events = append(events, llm.MessageEnd{
-		Status:          llm.MessageStatusCompleted,
+		Status:          messageStatus(step.finishReason),
 		FinishReason:    step.finishReason,
 		RawFinishReason: rawFinishReason(step.finishReason),
 		Usage:           step.usage,
