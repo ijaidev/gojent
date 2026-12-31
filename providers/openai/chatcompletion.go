@@ -56,6 +56,10 @@ type ChatCompletionConfig struct {
 	// resolved base URL (enabled for the default OpenAI endpoint and disabled
 	// for custom base URLs or pre-configured Clients whose endpoint is unknown).
 	EnablePromptCacheKey *bool
+	// UseMaxCompletionTokens sends Request.MaxTokens as max_completion_tokens,
+	// which limits both visible output and reasoning tokens. The default
+	// (false) sends max_tokens for compatibility with older endpoints.
+	UseMaxCompletionTokens bool
 }
 
 // ChatCompletionModel implements llm.Model and llm.Streamer using the OpenAI
@@ -68,6 +72,7 @@ type ChatCompletionModel struct {
 	reasoning               *llm.ReasoningConfig
 	promptCache             *llm.PromptCacheConfig
 	promptCacheKeySupported bool
+	useMaxCompletionTokens  bool
 }
 
 var (
@@ -108,6 +113,7 @@ func NewChatCompletion(_ context.Context, cfg ChatCompletionConfig) (*ChatComple
 		reasoning:               cfg.Reasoning.Clone(),
 		promptCache:             cfg.PromptCache.Clone(),
 		promptCacheKeySupported: supportsPromptCacheKey(baseURL, cfg.Client != nil, cfg.EnablePromptCacheKey),
+		useMaxCompletionTokens:  cfg.UseMaxCompletionTokens,
 	}, nil
 }
 
@@ -283,7 +289,12 @@ func (m *ChatCompletionModel) requestParams(req *llm.Request) (sdk.ChatCompletio
 		if *req.MaxTokens <= 0 {
 			return sdk.ChatCompletionNewParams{}, fmt.Errorf("%w: max tokens %d", llm.ErrUnsupported, *req.MaxTokens)
 		}
-		params.MaxTokens = param.NewOpt(int64(*req.MaxTokens))
+		limit := param.NewOpt(int64(*req.MaxTokens))
+		if m.useMaxCompletionTokens {
+			params.MaxCompletionTokens = limit
+		} else {
+			params.MaxTokens = limit
+		}
 	}
 	if len(req.Stop) > 0 {
 		params.Stop.OfStringArray = append([]string(nil), req.Stop...)

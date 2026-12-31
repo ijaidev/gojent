@@ -12,6 +12,12 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 Changes land here until a release. When cutting a version, move the entries
 under a new `## [x.y.z] - YYYY-MM-DD` heading.
 
+### Added
+
+- Set `ChatCompletionConfig.UseMaxCompletionTokens` to `true` to send
+  `Request.MaxTokens` as `max_completion_tokens` in `Generate` and `Stream`.
+  The default remains `max_tokens` for compatibility with existing gateways.
+
 ## [0.2.1] - 2026-12-31
 
 ### Fixed
