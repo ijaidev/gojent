@@ -5,27 +5,35 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/anthropics/anthropic-sdk-go"
+	"github.com/anthropics/anthropic-sdk-go/option"
 	"github.com/ijaidev/gojent/core/llm"
 )
 
 func newAnthropicError(t *testing.T, status int, errType string) *anthropic.Error {
 	t.Helper()
+	return newAnthropicErrorWithMessage(t, status, errType, "test error", nil)
+}
+
+func newAnthropicErrorWithMessage(t *testing.T, status int, errType, message string, header http.Header) *anthropic.Error {
+	t.Helper()
 	apiErr := &anthropic.Error{
 		StatusCode: status,
 		Request:    httptest.NewRequest(http.MethodPost, "https://api.anthropic.com/v1/messages", http.NoBody),
-		Response:   &http.Response{StatusCode: status},
+		Response:   &http.Response{StatusCode: status, Header: header},
 	}
 	if errType != "" {
 		raw, err := json.Marshal(map[string]any{
 			"type": "error",
 			"error": map[string]string{
 				"type":    errType,
-				"message": "test error",
+				"message": message,
 			},
 		})
 		if err != nil {
@@ -95,6 +103,323 @@ func TestClassifyAPIError(t *testing.T) {
 	}
 }
 
+func TestClassifyAPIError_ContextOverflow(t *testing.T) {
+	cases := []struct {
+		name      string
+		status    int
+		errType   string
+		message   string
+		want      llm.Kind
+		retryable bool
+	}{
+		{
+			name:    "prompt_is_too_long",
+			status:  http.StatusBadRequest,
+			errType: "invalid_request_error",
+			message: "prompt is too long: 213462 tokens > 200000 maximum",
+			want:    llm.KindContextOverflow,
+		},
+		{
+			name:    "input_and_max_tokens_exceed_context_limit",
+			status:  http.StatusBadRequest,
+			errType: "invalid_request_error",
+			message: "input length and max_tokens exceed context limit: 195000 + 8192 > 200000, decrease input length or max_tokens and try again",
+			want:    llm.KindContextOverflow,
+		},
+		{
+			name:    "exceeds_context_window",
+			status:  http.StatusBadRequest,
+			errType: "invalid_request_error",
+			message: "Request exceeds the context window of this model.",
+			want:    llm.KindContextOverflow,
+		},
+		{
+			name:    "context_length_exceeded_mixed_case",
+			status:  http.StatusBadRequest,
+			errType: "invalid_request_error",
+			message: "Context Length Exceeded for model.",
+			want:    llm.KindContextOverflow,
+		},
+		{
+			name:    "too_many_tokens",
+			status:  http.StatusBadRequest,
+			errType: "invalid_request_error",
+			message: "Input contains too many tokens.",
+			want:    llm.KindContextOverflow,
+		},
+		{
+			name:    "sse_200_invalid_request_prompt_too_long",
+			status:  http.StatusOK,
+			errType: "invalid_request_error",
+			message: "prompt is too long: 210000 tokens > 200000 maximum",
+			want:    llm.KindContextOverflow,
+		},
+		{
+			name:    "http_413_invalid_request",
+			status:  http.StatusRequestEntityTooLarge,
+			errType: "invalid_request_error",
+			message: "request body too large",
+			want:    llm.KindContextOverflow,
+		},
+		{
+			name:      "rate_limit_with_too_many_tokens_stays_rate_limit",
+			status:    http.StatusTooManyRequests,
+			errType:   "rate_limit_error",
+			message:   "Rate limit exceeded: too many tokens per minute",
+			want:      llm.KindRateLimit,
+			retryable: true,
+		},
+		{
+			name:    "non_overflow_invalid_model",
+			status:  http.StatusBadRequest,
+			errType: "invalid_request_error",
+			message: "model: invalid model",
+			want:    llm.KindInvalid,
+		},
+		{
+			name:    "non_overflow_messages_required",
+			status:  http.StatusBadRequest,
+			errType: "invalid_request_error",
+			message: "messages: field required",
+			want:    llm.KindInvalid,
+		},
+		{
+			name:    "non_overflow_max_tokens_minimum",
+			status:  http.StatusBadRequest,
+			errType: "invalid_request_error",
+			message: "max_tokens: must be >= 1",
+			want:    llm.KindInvalid,
+		},
+		{
+			name:    "non_overflow_max_output_tokens",
+			status:  http.StatusBadRequest,
+			errType: "invalid_request_error",
+			message: "max_tokens: 100000 > 64000, which is the maximum allowed number of output tokens for this model",
+			want:    llm.KindInvalid,
+		},
+		{
+			name:    "non_overflow_invalid_auth_token",
+			status:  http.StatusBadRequest,
+			errType: "invalid_request_error",
+			message: "invalid auth token",
+			want:    llm.KindInvalid,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			apiErr := newAnthropicErrorWithMessage(t, tc.status, tc.errType, tc.message, nil)
+			wrapped := wrapError(apiErr)
+			llmErr, ok := llm.AsError(wrapped)
+			if !ok {
+				t.Fatalf("wrapError = %T, want *llm.Error", wrapped)
+			}
+			if llmErr.Kind != tc.want {
+				t.Errorf("kind = %q, want %q", llmErr.Kind, tc.want)
+			}
+			if llmErr.Retryable() != tc.retryable {
+				t.Errorf("Retryable() = %v, want %v", llmErr.Retryable(), tc.retryable)
+			}
+			if !errors.Is(wrapped, apiErr) {
+				t.Errorf("wrapped error does not unwrap to *anthropic.Error")
+			}
+		})
+	}
+
+	t.Run("plain_text_400_body_overflow", func(t *testing.T) {
+		apiErr := &anthropic.Error{StatusCode: http.StatusBadRequest}
+		if err := apiErr.UnmarshalJSON([]byte("prompt is too long: 210000 tokens")); err != nil {
+			t.Fatalf("UnmarshalJSON: %v", err)
+		}
+		if got := classifyAPIError(apiErr); got != llm.KindContextOverflow {
+			t.Fatalf("kind = %q, want %q", got, llm.KindContextOverflow)
+		}
+	})
+
+	t.Run("flat_json_400_body_overflow", func(t *testing.T) {
+		apiErr := &anthropic.Error{StatusCode: http.StatusBadRequest}
+		if err := apiErr.UnmarshalJSON([]byte(`{"message":"prompt is too long: 210000 tokens > 200000 maximum"}`)); err != nil {
+			t.Fatalf("UnmarshalJSON: %v", err)
+		}
+		if got := classifyAPIError(apiErr); got != llm.KindContextOverflow {
+			t.Fatalf("kind = %q, want %q", got, llm.KindContextOverflow)
+		}
+	})
+
+	t.Run("nil_request_and_response_no_panic", func(t *testing.T) {
+		apiErr := &anthropic.Error{StatusCode: http.StatusBadRequest}
+		if got := classifyAPIError(apiErr); got != llm.KindInvalid {
+			t.Fatalf("kind = %q, want %q", got, llm.KindInvalid)
+		}
+	})
+}
+
+func TestParseRetryAfterAt(t *testing.T) {
+	now := time.Date(2026, time.June, 15, 12, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name   string
+		header string
+		want   time.Duration
+	}{
+		{name: "empty", header: "", want: 0},
+		{name: "whitespace_only", header: "   ", want: 0},
+		{name: "integer_seconds", header: "15", want: 15 * time.Second},
+		{name: "trimmed_integer_seconds", header: "  30  ", want: 30 * time.Second},
+		{name: "zero", header: "0", want: 0},
+		{name: "negative", header: "-10", want: 0},
+		{name: "plus_sign_rejected", header: "+5", want: 0},
+		{name: "fractional_rejected", header: "2.5", want: 0},
+		{name: "invalid_string", header: "later", want: 0},
+		{name: "overflow_clamped", header: "999999999999999", want: math.MaxInt64},
+		{
+			name:   "http_date_future",
+			header: now.Add(45 * time.Second).Format(http.TimeFormat),
+			want:   45 * time.Second,
+		},
+		{
+			name:   "http_date_rfc850_future",
+			header: now.Add(60 * time.Second).Format(time.RFC850),
+			want:   60 * time.Second,
+		},
+		{
+			name:   "http_date_past",
+			header: now.Add(-5 * time.Second).Format(http.TimeFormat),
+			want:   0,
+		},
+		{
+			name:   "http_date_equal",
+			header: now.Format(http.TimeFormat),
+			want:   0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseRetryAfterAt(tc.header, now); got != tc.want {
+				t.Errorf("parseRetryAfterAt(%q) = %v, want %v", tc.header, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestWrapError_RetryAfter(t *testing.T) {
+	headerWith := func(val string) http.Header {
+		h := make(http.Header)
+		h.Set("Retry-After", val)
+		return h
+	}
+
+	cases := []struct {
+		name   string
+		apiErr *anthropic.Error
+		want   time.Duration
+	}{
+		{
+			name:   "nil_response",
+			apiErr: &anthropic.Error{StatusCode: http.StatusTooManyRequests},
+			want:   0,
+		},
+		{
+			name:   "nil_header",
+			apiErr: newAnthropicErrorWithMessage(t, http.StatusTooManyRequests, "rate_limit_error", "slow down", nil),
+			want:   0,
+		},
+		{
+			name:   "delta_seconds",
+			apiErr: newAnthropicErrorWithMessage(t, http.StatusTooManyRequests, "rate_limit_error", "slow down", headerWith("9")),
+			want:   9 * time.Second,
+		},
+		{
+			name:   "invalid_header",
+			apiErr: newAnthropicErrorWithMessage(t, http.StatusTooManyRequests, "rate_limit_error", "slow down", headerWith("invalid")),
+			want:   0,
+		},
+		{
+			name:   "negative_header",
+			apiErr: newAnthropicErrorWithMessage(t, http.StatusTooManyRequests, "rate_limit_error", "slow down", headerWith("-4")),
+			want:   0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wrapped := wrapError(tc.apiErr)
+			llmErr, ok := llm.AsError(wrapped)
+			if !ok {
+				t.Fatalf("wrapError = %T, want *llm.Error", wrapped)
+			}
+			if llmErr.Kind != llm.KindRateLimit {
+				t.Errorf("kind = %q, want %q", llmErr.Kind, llm.KindRateLimit)
+			}
+			if llmErr.RetryAfter != tc.want {
+				t.Errorf("RetryAfter = %v, want %v", llmErr.RetryAfter, tc.want)
+			}
+		})
+	}
+}
+
+func TestWrapError_HTTPIntegration(t *testing.T) {
+	t.Run("http_400_prompt_too_long", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 213462 tokens > 200000 maximum"}}`))
+		}))
+		t.Cleanup(server.Close)
+
+		client := anthropic.NewClient(
+			option.WithAPIKey("test-key"),
+			option.WithBaseURL(server.URL),
+			option.WithMaxRetries(0),
+		)
+		model, err := New(context.Background(), Config{Model: "claude-test", Client: &client})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_, err = model.Generate(context.Background(), &llm.Request{
+			Messages: []llm.Message{llm.UserMessage("hi")},
+		})
+		llmErr, ok := llm.AsError(err)
+		if !ok {
+			t.Fatalf("Generate err = %T, want *llm.Error", err)
+		}
+		if llmErr.Kind != llm.KindContextOverflow || llmErr.StatusCode != http.StatusBadRequest {
+			t.Fatalf("llmErr = %+v, want kind=%q status=400", llmErr, llm.KindContextOverflow)
+		}
+	})
+
+	t.Run("http_429_retry_after", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Retry-After", "11")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"type":"error","error":{"type":"rate_limit_error","message":"rate limited"}}`))
+		}))
+		t.Cleanup(server.Close)
+
+		client := anthropic.NewClient(
+			option.WithAPIKey("test-key"),
+			option.WithBaseURL(server.URL),
+			option.WithMaxRetries(0),
+		)
+		model, err := New(context.Background(), Config{Model: "claude-test", Client: &client})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_, err = model.Generate(context.Background(), &llm.Request{
+			Messages: []llm.Message{llm.UserMessage("hi")},
+		})
+		llmErr, ok := llm.AsError(err)
+		if !ok {
+			t.Fatalf("Generate err = %T, want *llm.Error", err)
+		}
+		if llmErr.Kind != llm.KindRateLimit || llmErr.RetryAfter != 11*time.Second {
+			t.Fatalf("llmErr = %+v, want kind=%q retry_after=11s", llmErr, llm.KindRateLimit)
+		}
+	})
+}
+
 func TestWrapError(t *testing.T) {
 	if got := wrapError(nil); got != nil {
 		t.Fatalf("wrapError(nil) = %v, want nil", got)
@@ -108,6 +433,9 @@ func TestWrapError(t *testing.T) {
 	}
 	if llmErr.Kind != llm.KindRateLimit || llmErr.StatusCode != 429 {
 		t.Fatalf("llmErr = %+v, want Kind=%q StatusCode=429", llmErr, llm.KindRateLimit)
+	}
+	if !llmErr.Retryable() {
+		t.Fatalf("rate limit error should be retryable")
 	}
 	if !errors.Is(wrapped, apiErr) {
 		t.Fatalf("wrapped error does not wrap original *anthropic.Error")
