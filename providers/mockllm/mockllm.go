@@ -4,19 +4,42 @@ package mockllm
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
 	"github.com/ijaidev/gojent/core/llm"
 )
 
+const defaultResponseText = "Mock LLM response"
+
+// Turn describes one scripted model response.
+type Turn struct {
+	// Text is the assistant text content emitted for this turn.
+	Text string
+	// Reasoning is the reasoning trace emitted before text content.
+	Reasoning string
+	// ToolCalls are the tool calls requested in this turn.
+	ToolCalls []llm.ToolCall
+	// Usage overrides the model's default usage for this turn when non-zero.
+	Usage llm.Usage
+	// FinishReason overrides the default finish reason when non-empty.
+	// When empty, it defaults to llm.FinishReasonTool when ToolCalls is
+	// non-empty, otherwise llm.FinishReasonStop. Non-stop/non-tool finish
+	// reasons (such as llm.FinishReasonLength or llm.FinishReasonContentFilter)
+	// report llm.MessageStatusIncomplete, matching real provider adapters.
+	FinishReason llm.FinishReason
+	// Err, when non-nil, is returned directly by both Generate and Stream.
+	Err error
+}
+
 // Model is a thread-safe mock implementation of llm.Model and llm.Streamer.
 type Model struct {
 	mu             sync.RWMutex
 	modelID        string
 	responses      []string
+	turns          []Turn
 	callIndex      int
 	calls          []llm.Request
 	customFn       func(ctx context.Context, req *llm.Request) (*llm.Response, error)
@@ -84,7 +107,21 @@ func WithReasoning(text string) Option {
 
 // WithToolCalls configures tool calls returned on generation.
 func WithToolCalls(calls ...llm.ToolCall) Option {
-	return func(m *Model) { m.toolCalls = cloneCalls(calls) }
+	cloned := cloneCalls(calls)
+	return func(m *Model) { m.toolCalls = cloneCalls(cloned) }
+}
+
+// WithTurns configures an ordered sequence of scripted model turns. Each
+// Generate or Stream call consumes the next turn and repeats the final turn
+// once exhausted. Passing no turns clears scripted turns so calls fall back to
+// the text responses supplied to New. Applying WithTurns rewinds the turn index
+// to 0.
+func WithTurns(turns ...Turn) Option {
+	cloned := cloneTurns(turns)
+	return func(m *Model) {
+		m.turns = cloneTurns(cloned)
+		m.callIndex = 0
+	}
 }
 
 // WithProviderMetadata attaches provider metadata to the first response part.
@@ -103,9 +140,9 @@ func WithFeatures(features llm.Features) Option {
 
 // New creates a Model that cycles through the supplied text responses.
 func New(texts ...string) *Model {
-	responses := texts
+	responses := slices.Clone(texts)
 	if len(responses) == 0 {
-		responses = []string{"Mock LLM response"}
+		responses = []string{defaultResponseText}
 	}
 	return &Model{
 		modelID:   "mock-llm",
@@ -125,7 +162,9 @@ func (m *Model) ApplyOptions(opts ...Option) *Model {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, opt := range opts {
-		opt(m)
+		if opt != nil {
+			opt(m)
+		}
 	}
 	return m
 }
@@ -152,6 +191,19 @@ func (m *Model) Info() llm.Info {
 	}
 }
 
+type resolvedTurn struct {
+	text          string
+	reasoning     string
+	toolCalls     []llm.ToolCall
+	usage         llm.Usage
+	finishReason  llm.FinishReason
+	err           error
+	provider      string
+	providerValue any
+	modelID       string
+	index         int
+}
+
 // Generate implements llm.Model.
 func (m *Model) Generate(ctx context.Context, req *llm.Request) (*llm.Response, error) {
 	if err := ctx.Err(); err != nil {
@@ -161,46 +213,40 @@ func (m *Model) Generate(ctx context.Context, req *llm.Request) (*llm.Response, 
 	m.mu.Lock()
 	m.calls = append(m.calls, cloneRequest(req))
 	custom := m.customFn
-	var text string
+	var step resolvedTurn
 	if custom == nil {
-		text = m.nextText()
+		step = m.nextResolvedTurnLocked()
 	}
-	usage := m.usage
-	reasoning := m.reasoning
-	toolCalls := cloneCalls(m.toolCalls)
-	provider, providerValue := m.provider, m.providerValue
-	modelID := m.modelID
-	index := m.callIndex
 	m.mu.Unlock()
 
 	if custom != nil {
 		return custom(ctx, req)
 	}
-
-	parts := buildParts(text, reasoning, toolCalls)
-	if len(parts) == 0 {
-		parts = []llm.Part{llm.NewTextPart("Mock LLM response")}
+	if step.err != nil {
+		return nil, step.err
 	}
-	if provider != "" {
-		if err := parts[0].Meta().Set(provider, providerValue); err != nil {
+
+	parts := buildParts(step.text, step.reasoning, step.toolCalls)
+	if len(parts) == 0 {
+		parts = []llm.Part{llm.NewTextPart(defaultResponseText)}
+	}
+	if step.provider != "" {
+		if err := parts[0].Meta().Set(step.provider, step.providerValue); err != nil {
 			return nil, fmt.Errorf("mockllm: set provider metadata: %w", err)
 		}
 	}
+	status := messageStatus(step.finishReason)
 	message := llm.AssistantMessageWithParts(parts...)
-	message.Status = llm.MessageStatusCompleted
+	message.Status = status
 
-	finish := llm.FinishReasonStop
-	if len(toolCalls) > 0 {
-		finish = llm.FinishReasonTool
-	}
 	return &llm.Response{
-		ID:              fmt.Sprintf("mock-%d", index),
-		Model:           modelID,
+		ID:              fmt.Sprintf("mock-%d", step.index),
+		Model:           step.modelID,
 		Message:         message,
-		Status:          llm.MessageStatusCompleted,
-		FinishReason:    finish,
-		RawFinishReason: rawFinishReason(finish),
-		Usage:           usage,
+		Status:          status,
+		FinishReason:    step.finishReason,
+		RawFinishReason: rawFinishReason(step.finishReason),
+		Usage:           step.usage,
 	}, nil
 }
 
@@ -213,38 +259,73 @@ func (m *Model) Stream(ctx context.Context, req *llm.Request) (llm.Stream, error
 	m.mu.Lock()
 	m.calls = append(m.calls, cloneRequest(req))
 	custom := m.customStreamFn
-	var text string
+	var step resolvedTurn
 	if custom == nil {
-		text = m.nextText()
+		step = m.nextResolvedTurnLocked()
 	}
-	usage := m.usage
-	reasoning := m.reasoning
-	toolCalls := cloneCalls(m.toolCalls)
-	provider, providerValue := m.provider, m.providerValue
-	modelID := m.modelID
-	index := m.callIndex
 	m.mu.Unlock()
 
 	if custom != nil {
 		return custom(ctx, req)
 	}
-	events, err := buildEvents(text, reasoning, toolCalls, usage, provider, providerValue, modelID, index)
+	if step.err != nil {
+		return nil, step.err
+	}
+
+	events, err := buildEvents(step)
 	if err != nil {
 		return nil, err
 	}
 	return llm.NewSliceStream(ctx, events), nil
 }
 
-func (m *Model) nextText() string {
-	if len(m.responses) == 0 {
-		return ""
+func (m *Model) nextResolvedTurnLocked() resolvedTurn {
+	step := resolvedTurn{
+		usage:         m.usage,
+		provider:      m.provider,
+		providerValue: m.providerValue,
+		modelID:       m.modelID,
 	}
-	if m.callIndex < len(m.responses) {
-		text := m.responses[m.callIndex]
-		m.callIndex++
-		return text
+	idx := m.callIndex
+	m.callIndex++
+	if len(m.turns) > 0 {
+		turn := m.turns[min(idx, len(m.turns)-1)]
+		step.text = turn.Text
+		step.reasoning = turn.Reasoning
+		step.toolCalls = cloneCalls(turn.ToolCalls)
+		if turn.Usage != (llm.Usage{}) {
+			step.usage = turn.Usage
+		}
+		step.finishReason = turn.FinishReason
+		step.err = turn.Err
+	} else {
+		if len(m.responses) > 0 {
+			step.text = m.responses[min(idx, len(m.responses)-1)]
+		}
+		step.reasoning = m.reasoning
+		step.toolCalls = cloneCalls(m.toolCalls)
 	}
-	return m.responses[len(m.responses)-1]
+	if step.finishReason == "" {
+		if len(step.toolCalls) > 0 {
+			step.finishReason = llm.FinishReasonTool
+		} else {
+			step.finishReason = llm.FinishReasonStop
+		}
+	}
+	step.index = m.callIndex
+	return step
+}
+
+// messageStatus maps a terminal finish reason to canonical message status.
+// Only a normal stop or a tool request counts as a completed turn, matching
+// the real provider adapters.
+func messageStatus(reason llm.FinishReason) llm.MessageStatus {
+	switch reason {
+	case llm.FinishReasonStop, llm.FinishReasonTool, "":
+		return llm.MessageStatusCompleted
+	default:
+		return llm.MessageStatusIncomplete
+	}
 }
 
 func rawFinishReason(reason llm.FinishReason) string {
@@ -270,26 +351,26 @@ func buildParts(text, reasoning string, calls []llm.ToolCall) []llm.Part {
 	return parts
 }
 
-func buildEvents(text, reasoning string, calls []llm.ToolCall, usage llm.Usage, provider string, providerValue any, modelID string, index int) ([]llm.StreamEvent, error) {
-	if text == "" && reasoning == "" && len(calls) == 0 {
-		text = "Mock LLM response"
+func buildEvents(step resolvedTurn) ([]llm.StreamEvent, error) {
+	if step.text == "" && step.reasoning == "" && len(step.toolCalls) == 0 {
+		step.text = defaultResponseText
 	}
 	events := []llm.StreamEvent{llm.MessageStart{
-		ID:    fmt.Sprintf("mock-%d", index),
-		Model: modelID,
+		ID:    fmt.Sprintf("mock-%d", step.index),
+		Model: step.modelID,
 	}}
 
 	next := 0
 	attachMetadata := func(slot int, part llm.Part) (llm.Part, error) {
-		if slot == 0 && provider != "" {
-			if err := part.Meta().Set(provider, providerValue); err != nil {
+		if slot == 0 && step.provider != "" {
+			if err := part.Meta().Set(step.provider, step.providerValue); err != nil {
 				return nil, fmt.Errorf("mockllm: set provider metadata: %w", err)
 			}
 		}
 		return part, nil
 	}
 
-	if reasoning != "" {
+	if step.reasoning != "" {
 		slot := next
 		next++
 		part, err := attachMetadata(slot, llm.NewReasoningPart(""))
@@ -297,12 +378,12 @@ func buildEvents(text, reasoning string, calls []llm.ToolCall, usage llm.Usage, 
 			return nil, err
 		}
 		events = append(events, llm.PartStart{Index: slot, Part: part})
-		for _, fragment := range fragments(reasoning) {
+		for _, fragment := range fragments(step.reasoning) {
 			events = append(events, llm.PartDelta{Index: slot, Kind: llm.PartTypeReasoning, Text: fragment})
 		}
 		events = append(events, llm.PartEnd{Index: slot})
 	}
-	if text != "" {
+	if step.text != "" {
 		slot := next
 		next++
 		part, err := attachMetadata(slot, llm.NewTextPart(""))
@@ -310,12 +391,12 @@ func buildEvents(text, reasoning string, calls []llm.ToolCall, usage llm.Usage, 
 			return nil, err
 		}
 		events = append(events, llm.PartStart{Index: slot, Part: part})
-		for _, fragment := range fragments(text) {
+		for _, fragment := range fragments(step.text) {
 			events = append(events, llm.PartDelta{Index: slot, Kind: llm.PartTypeText, Text: fragment})
 		}
 		events = append(events, llm.PartEnd{Index: slot})
 	}
-	for _, call := range calls {
+	for _, call := range step.toolCalls {
 		slot := next
 		next++
 		canonical := llm.NewToolCallPart(call)
@@ -338,22 +419,18 @@ func buildEvents(text, reasoning string, calls []llm.ToolCall, usage llm.Usage, 
 					ItemID:        canonical.ItemID,
 					CallID:        canonical.CallID,
 					Name:          canonical.Name,
-					InputSnapshot: append(json.RawMessage(nil), canonical.Input...),
+					InputSnapshot: slices.Clone(canonical.Input),
 				},
 			})
 		}
 		events = append(events, llm.PartEnd{Index: slot})
 	}
 
-	finish := llm.FinishReasonStop
-	if len(calls) > 0 {
-		finish = llm.FinishReasonTool
-	}
 	events = append(events, llm.MessageEnd{
-		Status:          llm.MessageStatusCompleted,
-		FinishReason:    finish,
-		RawFinishReason: rawFinishReason(finish),
-		Usage:           usage,
+		Status:          messageStatus(step.finishReason),
+		FinishReason:    step.finishReason,
+		RawFinishReason: rawFinishReason(step.finishReason),
+		Usage:           step.usage,
 	})
 	return events, nil
 }
@@ -415,7 +492,19 @@ func (m *Model) SetToolCalls(calls ...llm.ToolCall) {
 	m.toolCalls = cloneCalls(calls)
 }
 
-// Reset clears recorded calls and the response index.
+// SetTurns replaces the scripted turn sequence and rewinds the turn index to 0
+// without clearing recorded call history. Passing no turns clears scripted turns
+// so future calls fall back to the text responses supplied to New.
+func (m *Model) SetTurns(turns ...Turn) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.turns = cloneTurns(turns)
+	m.callIndex = 0
+}
+
+// Reset clears recorded calls, any tool calls configured via WithToolCalls or
+// SetToolCalls, and rewinds the response and turn index to 0. Configured text
+// responses and scripted turns are preserved for replay.
 func (m *Model) Reset() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -436,6 +525,21 @@ func cloneCalls(calls []llm.ToolCall) []llm.ToolCall {
 		return nil
 	}
 	out := make([]llm.ToolCall, len(calls))
-	copy(out, calls)
+	for i, call := range calls {
+		call.Input = slices.Clone(call.Input)
+		out[i] = call
+	}
+	return out
+}
+
+func cloneTurns(turns []Turn) []Turn {
+	if len(turns) == 0 {
+		return nil
+	}
+	out := make([]Turn, len(turns))
+	for i := range turns {
+		out[i] = turns[i]
+		out[i].ToolCalls = cloneCalls(turns[i].ToolCalls)
+	}
 	return out
 }

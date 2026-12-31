@@ -10,6 +10,13 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 ## [Unreleased]
 
+### Added
+
+- `providers/mockllm`: add `mockllm.Turn`, `mockllm.WithTurns`, and
+  `(*mockllm.Model).SetTurns` for declarative multi-turn, tool-call,
+  per-turn usage/finish-reason, and error scripting across both `Generate`
+  and `Stream`, with deep-cloned tool-call inputs and replayable `Reset()`.
+
 ### Fixed
 
 - `tools/exec`: normalize `Config.BaseDir` and enforce symlink-resolved
