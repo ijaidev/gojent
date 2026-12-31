@@ -172,6 +172,47 @@ func TestWrapError_ContextOverflow(t *testing.T) {
 			wantKind: llm.KindInvalid,
 			wantCode: http.StatusBadRequest,
 		},
+		{
+			name: "non_overflow_input_token_count_too_small",
+			err: &genai.APIError{
+				Code:    http.StatusBadRequest,
+				Status:  "INVALID_ARGUMENT",
+				Message: "Cached content is too small. Total input token count must be at least 32768.",
+			},
+			wantKind: llm.KindInvalid,
+			wantCode: http.StatusBadRequest,
+		},
+		{
+			name: "non_overflow_input_token_count_uncomputable",
+			err: &genai.APIError{
+				Code:    http.StatusBadRequest,
+				Status:  "INVALID_ARGUMENT",
+				Message: "Unable to compute input token count for unsupported MIME type.",
+			},
+			wantKind: llm.KindInvalid,
+			wantCode: http.StatusBadRequest,
+		},
+		{
+			name: "http_429_not_overridden_by_invalid_argument_status",
+			err: &genai.APIError{
+				Code:    http.StatusTooManyRequests,
+				Status:  "INVALID_ARGUMENT",
+				Message: "Request contains too many tokens per minute.",
+			},
+			wantKind:  llm.KindRateLimit,
+			wantCode:  http.StatusTooManyRequests,
+			retryable: true,
+		},
+		{
+			name: "nested_wrapped_value_error",
+			err: fmt.Errorf("inner: %w", genai.APIError{
+				Code:    http.StatusBadRequest,
+				Status:  "INVALID_ARGUMENT",
+				Message: "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).",
+			}),
+			wantKind: llm.KindContextOverflow,
+			wantCode: http.StatusBadRequest,
+		},
 	}
 
 	for _, tc := range cases {
@@ -199,6 +240,15 @@ func TestWrapError_ContextOverflow(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("typed_nil_api_error_pointer_no_panic", func(t *testing.T) {
+		var nilAPI *genai.APIError
+		err := fmt.Errorf("wrapped: %w", nilAPI)
+		got := wrapError(err)
+		if _, ok := llm.AsError(got); ok {
+			t.Fatalf("typed nil *genai.APIError should not wrap as *llm.Error: %+v", got)
+		}
+	})
 }
 
 func TestParseRetryInfo(t *testing.T) {
@@ -236,6 +286,16 @@ func TestParseRetryInfo(t *testing.T) {
 				},
 			},
 			want: 1500 * time.Millisecond,
+		},
+		{
+			name: "retry_info_nanosecond_precision",
+			details: []map[string]any{
+				{
+					"@type":      "type.googleapis.com/google.rpc.RetryInfo",
+					"retryDelay": "33.491082112s",
+				},
+			},
+			want: 33*time.Second + 491082112*time.Nanosecond,
 		},
 		{
 			name: "retry_info_milliseconds_and_whitespace",
@@ -327,6 +387,36 @@ func TestParseRetryInfo(t *testing.T) {
 				{
 					"@type":      "type.googleapis.com/google.rpc.BadRequest",
 					"retryDelay": "10s",
+				},
+			},
+			want: 0,
+		},
+		{
+			name: "lookalike_retry_info_type_ignored",
+			details: []map[string]any{
+				{
+					"@type":      "type.googleapis.com/example.CustomRetryInfo",
+					"retryDelay": "10s",
+				},
+			},
+			want: 0,
+		},
+		{
+			name: "non_string_type_ignored",
+			details: []map[string]any{
+				{
+					"@type":      123,
+					"retryDelay": "10s",
+				},
+			},
+			want: 0,
+		},
+		{
+			name: "overflowing_duration_ignored",
+			details: []map[string]any{
+				{
+					"@type":      "type.googleapis.com/google.rpc.RetryInfo",
+					"retryDelay": "999999999999999s",
 				},
 			},
 			want: 0,
@@ -439,6 +529,42 @@ func TestWrapError_RetryInfoAndHTTPIntegration(t *testing.T) {
 		}
 		if llmErr.Kind != llm.KindRateLimit || llmErr.RetryAfter != 8*time.Second {
 			t.Fatalf("llmErr = %+v, want kind=%q retry_after=8s", llmErr, llm.KindRateLimit)
+		}
+	})
+
+	t.Run("stream_http_400_token_overflow", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":400,"message":"The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).","status":"INVALID_ARGUMENT"}}`))
+		}))
+		t.Cleanup(server.Close)
+
+		model, err := New(context.Background(), Config{
+			Model:  "gemini-test",
+			APIKey: "test-key",
+			ClientConfig: &genai.ClientConfig{
+				HTTPOptions: genai.HTTPOptions{BaseURL: server.URL},
+			},
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		stream, err := model.Stream(context.Background(), &llm.Request{
+			Messages: []llm.Message{llm.UserMessage("hi")},
+		})
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		defer func() { _ = stream.Close() }()
+
+		_, err = stream.Recv()
+		llmErr, ok := llm.AsError(err)
+		if !ok {
+			t.Fatalf("Stream Recv err = %T (%v), want *llm.Error", err, err)
+		}
+		if llmErr.Kind != llm.KindContextOverflow || llmErr.StatusCode != http.StatusBadRequest {
+			t.Fatalf("llmErr = %+v, want kind=%q status=400", llmErr, llm.KindContextOverflow)
 		}
 	})
 }

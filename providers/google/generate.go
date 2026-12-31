@@ -776,7 +776,7 @@ func apiError(err error) (genai.APIError, bool) {
 }
 
 func classifyAPIError(apiErr genai.APIError) llm.Kind {
-	if (apiErr.Code == http.StatusBadRequest || strings.EqualFold(apiErr.Status, "INVALID_ARGUMENT")) &&
+	if (apiErr.Code == http.StatusBadRequest || (apiErr.Code == 0 && strings.EqualFold(apiErr.Status, "INVALID_ARGUMENT"))) &&
 		isContextOverflowMessage(apiErr.Message) {
 		return llm.KindContextOverflow
 	}
@@ -793,10 +793,10 @@ func isContextOverflowMessage(message string) bool {
 	lower := strings.ToLower(message)
 	for _, phrase := range []string{
 		"exceeds the maximum number of tokens",
-		"input token count",
 		"maximum context length",
 		"context length exceeded",
 		"exceeds the context window",
+		"exceeds context window",
 		"context window exceeded",
 		"too many tokens",
 	} {
@@ -804,7 +804,28 @@ func isContextOverflowMessage(message string) bool {
 			return true
 		}
 	}
+	if strings.Contains(lower, "input token count") {
+		for _, signal := range []string{
+			"exceed",
+			"maximum",
+			"too large",
+			"too long",
+			"too many",
+			"over limit",
+			"over the limit",
+			"above the limit",
+		} {
+			if strings.Contains(lower, signal) {
+				return true
+			}
+		}
+	}
 	return false
+}
+
+// isRetryInfoType reports whether typeURL names google.rpc.RetryInfo.
+func isRetryInfoType(typeURL string) bool {
+	return typeURL == "google.rpc.RetryInfo" || strings.HasSuffix(typeURL, "/google.rpc.RetryInfo")
 }
 
 // parseRetryInfo extracts a positive RetryInfo retryDelay from Google RPC
@@ -814,12 +835,21 @@ func parseRetryInfo(details []map[string]any) time.Duration {
 		if detail == nil {
 			continue
 		}
-		typeURL, hasType := detail["@type"].(string)
-		if hasType && typeURL != "" && !strings.Contains(typeURL, "RetryInfo") {
-			continue
+		typed := false
+		if rawType, exists := detail["@type"]; exists {
+			typeURL, ok := rawType.(string)
+			if !ok {
+				continue
+			}
+			if typeURL != "" {
+				if !isRetryInfoType(typeURL) {
+					continue
+				}
+				typed = true
+			}
 		}
 		raw, ok := detail["retryDelay"].(string)
-		if !ok && strings.Contains(typeURL, "RetryInfo") {
+		if !ok && typed {
 			raw, ok = detail["retry_delay"].(string)
 		}
 		if !ok {

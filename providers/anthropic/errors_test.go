@@ -134,6 +134,20 @@ func TestClassifyAPIError_ContextOverflow(t *testing.T) {
 			want:    llm.KindContextOverflow,
 		},
 		{
+			name:    "exceeds_the_context_limit",
+			status:  http.StatusBadRequest,
+			errType: "invalid_request_error",
+			message: "Input exceeds the context limit for this model.",
+			want:    llm.KindContextOverflow,
+		},
+		{
+			name:    "sse_200_request_too_large_type",
+			status:  http.StatusOK,
+			errType: "request_too_large",
+			message: "Request exceeds the maximum size.",
+			want:    llm.KindContextOverflow,
+		},
+		{
 			name:    "context_length_exceeded_mixed_case",
 			status:  http.StatusBadRequest,
 			errType: "invalid_request_error",
@@ -252,6 +266,29 @@ func TestClassifyAPIError_ContextOverflow(t *testing.T) {
 			t.Fatalf("kind = %q, want %q", got, llm.KindInvalid)
 		}
 	})
+
+	t.Run("truncated_json_400_body_no_panic", func(t *testing.T) {
+		apiErr := &anthropic.Error{StatusCode: http.StatusBadRequest}
+		if err := apiErr.UnmarshalJSON([]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 210000`)); err != nil {
+			t.Fatalf("UnmarshalJSON: %v", err)
+		}
+		if got := classifyAPIError(apiErr); got != llm.KindContextOverflow {
+			t.Fatalf("kind = %q, want %q", got, llm.KindContextOverflow)
+		}
+	})
+
+	t.Run("empty_body_ignores_url_and_metadata", func(t *testing.T) {
+		apiErr := &anthropic.Error{
+			StatusCode:  http.StatusBadRequest,
+			Request:     httptest.NewRequest(http.MethodPost, "https://proxy.example.com/v1/messages?note=prompt+is+too+long", http.NoBody),
+			Response:    &http.Response{StatusCode: http.StatusBadRequest},
+			RequestID:   "req-too-many-tokens",
+			WorkspaceID: "ws-too many tokens",
+		}
+		if got := classifyAPIError(apiErr); got != llm.KindInvalid {
+			t.Fatalf("kind = %q, want %q", got, llm.KindInvalid)
+		}
+	})
 }
 
 func TestParseRetryAfterAt(t *testing.T) {
@@ -271,7 +308,12 @@ func TestParseRetryAfterAt(t *testing.T) {
 		{name: "plus_sign_rejected", header: "+5", want: 0},
 		{name: "fractional_rejected", header: "2.5", want: 0},
 		{name: "invalid_string", header: "later", want: 0},
+		{name: "max_exact_seconds", header: "9223372036", want: 9223372036 * time.Second},
+		{name: "max_plus_one_clamped", header: "9223372037", want: math.MaxInt64},
 		{name: "overflow_clamped", header: "999999999999999", want: math.MaxInt64},
+		{name: "uint64_overflow_clamped", header: "99999999999999999999999", want: math.MaxInt64},
+		{name: "negative_uint64_overflow_rejected", header: "-99999999999999999999999", want: 0},
+		{name: "huge_digits_with_suffix_rejected", header: "99999999999999999999999abc", want: 0},
 		{
 			name:   "http_date_future",
 			header: now.Add(45 * time.Second).Format(http.TimeFormat),
@@ -416,6 +458,41 @@ func TestWrapError_HTTPIntegration(t *testing.T) {
 		}
 		if llmErr.Kind != llm.KindRateLimit || llmErr.RetryAfter != 11*time.Second {
 			t.Fatalf("llmErr = %+v, want kind=%q retry_after=11s", llmErr, llm.KindRateLimit)
+		}
+	})
+
+	t.Run("sse_200_error_event_prompt_too_long", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 213462 tokens > 200000 maximum\"}}\n\n"))
+		}))
+		t.Cleanup(server.Close)
+
+		client := anthropic.NewClient(
+			option.WithAPIKey("test-key"),
+			option.WithBaseURL(server.URL),
+			option.WithMaxRetries(0),
+		)
+		model, err := New(context.Background(), Config{Model: "claude-test", Client: &client})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		stream, err := model.Stream(context.Background(), &llm.Request{
+			Messages: []llm.Message{llm.UserMessage("hi")},
+		})
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		defer func() { _ = stream.Close() }()
+
+		_, err = stream.Recv()
+		llmErr, ok := llm.AsError(err)
+		if !ok {
+			t.Fatalf("Stream Recv err = %T (%v), want *llm.Error", err, err)
+		}
+		if llmErr.Kind != llm.KindContextOverflow || llmErr.StatusCode != http.StatusOK {
+			t.Fatalf("llmErr = %+v, want kind=%q status=200", llmErr, llm.KindContextOverflow)
 		}
 	})
 }

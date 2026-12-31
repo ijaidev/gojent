@@ -203,6 +203,42 @@ func TestWrapError_ContextOverflowAndCodes(t *testing.T) {
 			retryable: true,
 		},
 		{
+			name: "http_401_not_overridden_by_code",
+			apiErr: &sdk.Error{
+				StatusCode: http.StatusUnauthorized,
+				Code:       "invalid_prompt",
+				Message:    "Incorrect API key provided.",
+			},
+			wantKind: llm.KindAuth,
+		},
+		{
+			name: "http_403_not_overridden_by_code",
+			apiErr: &sdk.Error{
+				StatusCode: http.StatusForbidden,
+				Code:       "invalid_prompt",
+				Message:    "Access denied.",
+			},
+			wantKind: llm.KindAuth,
+		},
+		{
+			name: "http_429_not_overridden_by_code",
+			apiErr: &sdk.Error{
+				StatusCode: http.StatusTooManyRequests,
+				Code:       "invalid_prompt",
+				Message:    "Too many requests.",
+			},
+			wantKind:  llm.KindRateLimit,
+			retryable: true,
+		},
+		{
+			name: "compat_exceeds_context_window_without_the",
+			apiErr: &sdk.Error{
+				StatusCode: http.StatusBadRequest,
+				Message:    "Request exceeds context window for this model.",
+			},
+			wantKind: llm.KindContextOverflow,
+		},
+		{
 			name: "non_overflow_400_invalid_model",
 			apiErr: &sdk.Error{
 				StatusCode: http.StatusBadRequest,
@@ -286,7 +322,12 @@ func TestParseRetryAfterAt(t *testing.T) {
 		{name: "plus_sign_rejected", header: "+5", want: 0},
 		{name: "fractional_rejected", header: "1.5", want: 0},
 		{name: "invalid_string", header: "soon", want: 0},
+		{name: "max_exact_seconds", header: "9223372036", want: 9223372036 * time.Second},
+		{name: "max_plus_one_clamped", header: "9223372037", want: math.MaxInt64},
 		{name: "overflow_clamped", header: "999999999999999", want: math.MaxInt64},
+		{name: "uint64_overflow_clamped", header: "99999999999999999999999", want: math.MaxInt64},
+		{name: "negative_uint64_overflow_rejected", header: "-99999999999999999999999", want: 0},
+		{name: "huge_digits_with_suffix_rejected", header: "99999999999999999999999abc", want: 0},
 		{
 			name:   "http_date_future",
 			header: now.Add(30 * time.Second).Format(http.TimeFormat),
@@ -418,6 +459,136 @@ func TestWrapError_HTTPIntegration(t *testing.T) {
 			t.Fatalf("llmErr = %+v, want kind=%q retry_after=12s", llmErr, llm.KindRateLimit)
 		}
 	})
+
+	t.Run("chat_completions_400_context_length_exceeded", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"This model's maximum context length is 8192 tokens.","type":"invalid_request_error","code":"context_length_exceeded"}}`))
+		}))
+		t.Cleanup(server.Close)
+
+		client := sdk.NewClient(
+			option.WithAPIKey("test-key"),
+			option.WithBaseURL(server.URL),
+			option.WithMaxRetries(0),
+		)
+		model, err := NewChatCompletion(context.Background(), ChatCompletionConfig{Model: "gpt-test", Client: &client})
+		if err != nil {
+			t.Fatalf("NewChatCompletion: %v", err)
+		}
+		_, err = model.Generate(context.Background(), &llm.Request{
+			Messages: []llm.Message{llm.UserMessage("hi")},
+		})
+		llmErr, ok := llm.AsError(err)
+		if !ok {
+			t.Fatalf("Generate err = %T, want *llm.Error", err)
+		}
+		if llmErr.Kind != llm.KindContextOverflow || llmErr.StatusCode != http.StatusBadRequest {
+			t.Fatalf("llmErr = %+v, want kind=%q status=400", llmErr, llm.KindContextOverflow)
+		}
+	})
+
+	t.Run("chat_completions_stream_midstream_overflow", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("data: {\"error\":{\"message\":\"This model's maximum context length is 8192 tokens.\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}\n\n"))
+		}))
+		t.Cleanup(server.Close)
+
+		client := sdk.NewClient(
+			option.WithAPIKey("test-key"),
+			option.WithBaseURL(server.URL),
+			option.WithMaxRetries(0),
+		)
+		model, err := NewChatCompletion(context.Background(), ChatCompletionConfig{Model: "gpt-test", Client: &client})
+		if err != nil {
+			t.Fatalf("NewChatCompletion: %v", err)
+		}
+		stream, err := model.Stream(context.Background(), &llm.Request{
+			Messages: []llm.Message{llm.UserMessage("hi")},
+		})
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		defer func() { _ = stream.Close() }()
+
+		_, err = stream.Recv()
+		llmErr, ok := llm.AsError(err)
+		if !ok {
+			t.Fatalf("Stream Recv err = %T (%v), want *llm.Error", err, err)
+		}
+		if llmErr.Kind != llm.KindContextOverflow {
+			t.Fatalf("llmErr = %+v, want kind=%q", llmErr, llm.KindContextOverflow)
+		}
+	})
+}
+
+func TestWrapError_StreamPayloadErrors(t *testing.T) {
+	cases := []struct {
+		name     string
+		err      error
+		wantKind llm.Kind
+		wantWrap bool
+	}{
+		{
+			name:     "overflow_by_code",
+			err:      errors.New(`received error while streaming: {"code":"context_length_exceeded","message":"too long","type":"invalid_request_error"}`),
+			wantKind: llm.KindContextOverflow,
+			wantWrap: true,
+		},
+		{
+			name:     "overflow_by_message_null_code",
+			err:      errors.New(`received error while streaming: {"code":null,"message":"Your input exceeds the context window of this model.","type":"invalid_request_error"}`),
+			wantKind: llm.KindContextOverflow,
+			wantWrap: true,
+		},
+		{
+			name:     "rate_limit_type_not_overridden_by_tokens_message",
+			err:      errors.New(`received error while streaming: {"message":"Too many tokens per minute","type":"rate_limit_error"}`),
+			wantKind: llm.KindRateLimit,
+			wantWrap: true,
+		},
+		{
+			name:     "invalid_request_non_overflow",
+			err:      errors.New(`received error while streaming: {"message":"invalid model","type":"invalid_request_error"}`),
+			wantKind: llm.KindInvalid,
+			wantWrap: true,
+		},
+		{
+			name:     "non_json_payload_left_unwrapped",
+			err:      errors.New(`received error while streaming: plain failure`),
+			wantWrap: false,
+		},
+		{
+			name:     "empty_object_left_unwrapped",
+			err:      errors.New(`received error while streaming: {}`),
+			wantWrap: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := wrapError(tc.err)
+			llmErr, ok := llm.AsError(got)
+			if ok != tc.wantWrap {
+				t.Fatalf("AsError(%v) ok = %v, want %v", got, ok, tc.wantWrap)
+			}
+			if !tc.wantWrap {
+				if !errors.Is(got, tc.err) {
+					t.Fatalf("got = %v, want original error", got)
+				}
+				return
+			}
+			if llmErr.Kind != tc.wantKind {
+				t.Errorf("kind = %q, want %q", llmErr.Kind, tc.wantKind)
+			}
+			if !errors.Is(got, tc.err) {
+				t.Errorf("wrapped error does not preserve original error")
+			}
+		})
+	}
 }
 
 func TestStreamErrorClassifiesCode(t *testing.T) {

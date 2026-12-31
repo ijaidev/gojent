@@ -48,6 +48,8 @@ func classifyAPIError(err *anthropic.Error) llm.Kind {
 			return llm.KindContextOverflow
 		}
 		return llm.KindInvalid
+	case shared.ErrorType("request_too_large"):
+		return llm.KindContextOverflow
 	case shared.ErrorTypeNotFoundError:
 		return llm.KindInvalid
 	case shared.ErrorTypeAuthenticationError, shared.ErrorTypePermissionError, shared.ErrorTypeBillingError:
@@ -70,27 +72,24 @@ func apiErrorMessage(apiErr *anthropic.Error) string {
 		return ""
 	}
 	raw := strings.TrimSpace(apiErr.RawJSON())
-	if raw != "" {
-		var envelope struct {
-			Error struct {
-				Message string `json:"message"`
-			} `json:"error"`
+	if raw == "" {
+		return ""
+	}
+	var envelope struct {
+		Error struct {
 			Message string `json:"message"`
-		}
-		if json.Unmarshal([]byte(raw), &envelope) == nil {
-			if envelope.Error.Message != "" {
-				return envelope.Error.Message
-			}
-			if envelope.Message != "" {
-				return envelope.Message
-			}
-		}
-		return raw
+		} `json:"error"`
+		Message string `json:"message"`
 	}
-	if apiErr.Request != nil && apiErr.Response != nil {
-		return apiErr.Error()
+	if json.Unmarshal([]byte(raw), &envelope) == nil {
+		if envelope.Error.Message != "" {
+			return envelope.Error.Message
+		}
+		if envelope.Message != "" {
+			return envelope.Message
+		}
 	}
-	return ""
+	return raw
 }
 
 // isContextOverflowMessage reports whether an Anthropic invalid_request_error
@@ -101,7 +100,10 @@ func isContextOverflowMessage(message string) bool {
 		"prompt is too long",
 		"exceed context limit",
 		"exceeds context limit",
+		"exceed the context limit",
+		"exceeds the context limit",
 		"exceeds the context window",
+		"exceeds context window",
 		"context window exceeded",
 		"context length exceeded",
 		"maximum context length",
@@ -149,13 +151,14 @@ func parseRetryAfterAt(header string, now time.Time) time.Duration {
 	if header == "" {
 		return 0
 	}
-	const maxRetryAfterSeconds = uint64(math.MaxInt64 / time.Second)
-	if secs, err := strconv.ParseUint(header, 10, 64); err == nil {
+	if isASCIIDigits(header) {
+		const maxRetryAfterSeconds = uint64(math.MaxInt64 / time.Second)
+		secs, err := strconv.ParseUint(header, 10, 64)
+		if err != nil || secs > maxRetryAfterSeconds {
+			return math.MaxInt64
+		}
 		if secs == 0 {
 			return 0
-		}
-		if secs > maxRetryAfterSeconds {
-			return math.MaxInt64
 		}
 		return time.Duration(secs) * time.Second
 	}
@@ -167,4 +170,16 @@ func parseRetryAfterAt(header string, now time.Time) time.Duration {
 		return delay
 	}
 	return 0
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }

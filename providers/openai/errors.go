@@ -2,6 +2,7 @@ package openai
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -38,14 +39,75 @@ func wrapError(err error) error {
 		return &llm.Error{Kind: llm.KindTimeout, Err: err}
 	case errors.Is(err, context.Canceled):
 		return &llm.Error{Kind: llm.KindCanceled, Err: err}
-	default:
-		return err
 	}
+	if kind, ok := classifyStreamPayloadError(err.Error()); ok {
+		return &llm.Error{Kind: kind, Err: err}
+	}
+	return err
 }
 
-// classifyAPIError prefers explicit API error codes, checks HTTP 400 error
-// messages for context-window overflows, and otherwise falls back to status.
+// streamPayloadErrorPrefix is the prefix openai-go's ssestream emits when an
+// SSE data event contains a top-level "error" JSON payload instead of an HTTP
+// error response.
+const streamPayloadErrorPrefix = "received error while streaming: "
+
+// classifyStreamPayloadError classifies mid-stream SSE error payloads returned
+// by openai-go's ssestream as plain formatted errors. Unrecognized or non-JSON
+// errors report ok=false so wrapError leaves them unchanged.
+func classifyStreamPayloadError(errText string) (llm.Kind, bool) {
+	raw, ok := strings.CutPrefix(errText, streamPayloadErrorPrefix)
+	if !ok {
+		return "", false
+	}
+	raw = strings.TrimSpace(raw)
+	if !strings.HasPrefix(raw, "{") {
+		return "", false
+	}
+	var payload struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+		Type    string `json:"type"`
+	}
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		return "", false
+	}
+	if payload.Code == "" && payload.Message == "" && payload.Type == "" {
+		return "", false
+	}
+	return classifyStreamPayload(payload.Code, payload.Type, payload.Message), true
+}
+
+func classifyStreamPayload(code, errType, message string) llm.Kind {
+	if kind := classifyCode(code); kind != llm.KindProvider {
+		return kind
+	}
+	switch errType {
+	case "rate_limit_error":
+		return llm.KindRateLimit
+	case "authentication_error", "permission_error":
+		return llm.KindAuth
+	case "invalid_request_error":
+		if isContextOverflowMessage(message) {
+			return llm.KindContextOverflow
+		}
+		return llm.KindInvalid
+	}
+	if isContextOverflowMessage(message) {
+		return llm.KindContextOverflow
+	}
+	return llm.KindProvider
+}
+
+// classifyAPIError preserves HTTP auth and rate-limit statuses, then prefers
+// explicit API error codes, checks HTTP 400 error messages for context-window
+// overflows, and otherwise falls back to status.
 func classifyAPIError(apiErr *sdk.Error) llm.Kind {
+	switch apiErr.StatusCode {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return llm.KindAuth
+	case http.StatusTooManyRequests:
+		return llm.KindRateLimit
+	}
 	if kind := classifyCode(apiErr.Code); kind != llm.KindProvider {
 		return kind
 	}
@@ -123,6 +185,7 @@ func isContextOverflowMessage(message string) bool {
 		"context length exceeded",
 		"context_length_exceeded",
 		"exceeds the context window",
+		"exceeds context window",
 		"context window exceeded",
 		"too many tokens",
 	} {
@@ -149,13 +212,14 @@ func parseRetryAfterAt(header string, now time.Time) time.Duration {
 	if header == "" {
 		return 0
 	}
-	const maxRetryAfterSeconds = uint64(math.MaxInt64 / time.Second)
-	if secs, err := strconv.ParseUint(header, 10, 64); err == nil {
+	if isASCIIDigits(header) {
+		const maxRetryAfterSeconds = uint64(math.MaxInt64 / time.Second)
+		secs, err := strconv.ParseUint(header, 10, 64)
+		if err != nil || secs > maxRetryAfterSeconds {
+			return math.MaxInt64
+		}
 		if secs == 0 {
 			return 0
-		}
-		if secs > maxRetryAfterSeconds {
-			return math.MaxInt64
 		}
 		return time.Duration(secs) * time.Second
 	}
@@ -167,4 +231,16 @@ func parseRetryAfterAt(header string, now time.Time) time.Duration {
 		return delay
 	}
 	return 0
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
