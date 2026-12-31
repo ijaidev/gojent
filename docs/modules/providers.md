@@ -125,6 +125,80 @@ func TestMockRequests(t *testing.T) {
 }
 ```
 
+### Script multi-turn tool calls and error recovery
+
+Use `mockllm.WithTurns` (or `(*mockllm.Model).SetTurns`) with `mockllm.Turn` values to script multi-step loops without writing custom stream handlers. Each `Generate` or `Stream` call advances to the next turn, repeats the final turn once exhausted, and records the request in `Calls()` even when `Turn.Err` is non-nil. `Reset()` clears call history and rewinds the script to turn 0 while keeping the configured turns for replay.
+
+```go
+package example
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/ijaidev/gojent/core/agent"
+	"github.com/ijaidev/gojent/core/llm"
+	"github.com/ijaidev/gojent/core/tool"
+	"github.com/ijaidev/gojent/providers/mockllm"
+)
+
+func TestMockScriptedTurns(t *testing.T) {
+	type lookupInput struct {
+		Key string `json:"key"`
+	}
+	type lookupOutput struct {
+		Value string `json:"value"`
+	}
+
+	lookup := tool.MustNew(tool.Config[lookupInput, lookupOutput]{
+		ID:          "lookup",
+		Description: "Look up a configuration value.",
+		Execute: func(_ context.Context, in lookupInput) (lookupOutput, error) {
+			return lookupOutput{Value: in.Key + "=ready"}, nil
+		},
+	})
+
+	model := mockllm.New().ApplyOptions(mockllm.WithTurns(
+		mockllm.Turn{Err: &llm.Error{Kind: llm.KindRateLimit, StatusCode: 429}},
+		mockllm.Turn{
+			ToolCalls: []llm.ToolCall{{
+				CallID: "call-1",
+				Name:   "lookup",
+				Input:  json.RawMessage(`{"key":"status"}`),
+			}},
+		},
+		mockllm.Turn{Text: "Service status is ready."},
+	))
+
+	assistant, err := agent.New(agent.Config{
+		Name:  "ops-agent",
+		Model: model,
+		Tools: []tool.Tool{lookup},
+		Retry: agent.RetryPolicy{
+			MaxAttempts:  2,
+			InitialDelay: time.Millisecond,
+			MaxDelay:     time.Millisecond,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := assistant.Generate(t.Context(), "Check the service status.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Text != "Service status is ready." {
+		t.Fatalf("reply = %q, want %q", resp.Text, "Service status is ready.")
+	}
+	if got := model.CallCount(); got != 3 {
+		t.Fatalf("call count = %d, want 3", got)
+	}
+}
+```
+
 ## Headers, dynamic per-call headers, and custom endpoints
 
 Every provider adapter accepts static `Headers` and dynamic `HeaderFunc` on its `Config`:
