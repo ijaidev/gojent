@@ -20,14 +20,18 @@ import (
 // pointed at it.
 func newTestChatModel(t *testing.T, handler http.HandlerFunc) *ChatCompletionModel {
 	t.Helper()
+	return newTestChatModelWithConfig(t, ChatCompletionConfig{}, handler)
+}
+
+func newTestChatModelWithConfig(t *testing.T, cfg ChatCompletionConfig, handler http.HandlerFunc) *ChatCompletionModel {
+	t.Helper()
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 
-	model, err := NewChatCompletion(context.Background(), ChatCompletionConfig{
-		Model:   "gpt-test",
-		APIKey:  "test-key",
-		BaseURL: server.URL,
-	})
+	cfg.Model = "gpt-test"
+	cfg.APIKey = "test-key"
+	cfg.BaseURL = server.URL
+	model, err := NewChatCompletion(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("NewChatCompletion: %v", err)
 	}
@@ -377,6 +381,63 @@ func TestChatCompletionRequestShape(t *testing.T) {
 	stop, _ := captured["stop"].([]any)
 	if len(stop) != 1 || stop[0] != "END" {
 		t.Errorf("stop = %#v", captured["stop"])
+	}
+}
+
+func TestChatCompletionMaxTokens(t *testing.T) {
+	for _, tc := range []struct {
+		cfg  ChatCompletionConfig
+		want string
+		omit string
+	}{
+		{ChatCompletionConfig{}, "max_tokens", "max_completion_tokens"},
+		{ChatCompletionConfig{UseMaxCompletionTokens: true}, "max_completion_tokens", "max_tokens"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			message := map[string]any{"role": "assistant", "content": "done"}
+			model := newTestChatModelWithConfig(t, tc.cfg, func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("decode request: %v", err)
+					http.Error(w, "decode failed", http.StatusBadRequest)
+					return
+				}
+				if got := body[tc.want]; got != float64(128) {
+					t.Errorf("%s = %v, want 128", tc.want, got)
+				}
+				if _, ok := body[tc.omit]; ok {
+					t.Errorf("expected %s to be omitted", tc.omit)
+				}
+				if body["stream"] == true {
+					writeChatSSE(t, w, chatChunk(message, "stop"), chatUsageChunk())
+					return
+				}
+				writeJSON(t, w, chatCompletionFixture(message, "stop"))
+			})
+
+			llmtest.RunCase(t, model, llmtest.Case{
+				Request: &llm.Request{Messages: []llm.Message{llm.UserMessage("hi")}, MaxTokens: intPtr(128)},
+				Text:    "done",
+			})
+		})
+	}
+}
+
+func TestChatCompletionRejectsNonPositiveMaxCompletionTokens(t *testing.T) {
+	cfg := ChatCompletionConfig{UseMaxCompletionTokens: true}
+	model := newTestChatModelWithConfig(t, cfg, func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("unexpected HTTP request")
+		http.Error(w, "unexpected", http.StatusBadRequest)
+	})
+
+	for _, limit := range []int{0, -1} {
+		req := &llm.Request{Messages: []llm.Message{llm.UserMessage("hi")}, MaxTokens: intPtr(limit)}
+		if _, err := model.Generate(t.Context(), req); !errors.Is(err, llm.ErrUnsupported) {
+			t.Errorf("Generate with MaxTokens = %d: got %v, want ErrUnsupported", limit, err)
+		}
+		if _, err := model.Stream(t.Context(), req); !errors.Is(err, llm.ErrUnsupported) {
+			t.Errorf("Stream with MaxTokens = %d: got %v, want ErrUnsupported", limit, err)
+		}
 	}
 }
 

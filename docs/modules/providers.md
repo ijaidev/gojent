@@ -207,6 +207,8 @@ Every provider adapter accepts static `Headers` and dynamic `HeaderFunc` on its 
 - **Dynamic `HeaderFunc`:** `func(ctx context.Context) (http.Header, error)` runs once per `Generate` or `Stream` call after request validation and before network I/O. Returned values override static `Headers` with the same name, making it safe to inject per-run correlation or session headers derived from `ctx`.
 - **Custom base URLs and clients:** `openai.Config` and `openai.ChatCompletionConfig` accept `BaseURL` (for OpenAI-compatible gateways, proxies, or local servers such as Ollama/LM Studio) or a custom `*openai.Client`; `anthropic.Config` accepts `BaseURL` or `*anthropic.Client`; `google.Config` accepts `ClientConfig` (including Vertex AI settings or HTTP options) or a pre-configured `*genai.Client`.
 
+OpenAI Chat Completions sends `llm.Request.MaxTokens` as `max_tokens` by default for compatibility with existing gateways. For models that require `max_completion_tokens`, set `openai.ChatCompletionConfig.UseMaxCompletionTokens` to `true`. The limit then covers both visible output and reasoning tokens in `Generate` and `Stream`.
+
 ## Capabilities and error classification
 
 Capabilities are explicit rather than silently ignored:
