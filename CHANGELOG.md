@@ -12,6 +12,12 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 ### Fixed
 
+- `tools/web`: clone `FetchConfig.DefaultHeader` in `NewWebFetchTool` so
+  later mutations of the caller's map cannot affect or race with `web_fetch`,
+  reject URLs without an `http`/`https` scheme or host and negative
+  `timeout_seconds` with `tool.ErrInvalidInput`, and cap `timeout_seconds`
+  at 300.
+
 - `tools/exec`: normalize `Config.BaseDir` and enforce symlink-resolved
   working-directory containment in foreground `NewExecuteCommandTool`,
   returning `exec.ErrWorkingDirOutsideBase` for escaping paths while preserving

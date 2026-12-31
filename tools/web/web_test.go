@@ -3,11 +3,13 @@ package web_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ijaidev/gojent/core/tool"
 	"github.com/ijaidev/gojent/tools/web"
@@ -202,5 +204,103 @@ func TestWebTools_Annotations(t *testing.T) {
 				t.Errorf("Annotations = %+v, want %+v", spec.Annotations, want)
 			}
 		})
+	}
+}
+
+func TestWebFetchTool_RejectsInvalidInput(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	fetch, err := web.NewWebFetchTool(web.FetchConfig{Client: server.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		input web.FetchInput
+	}{
+		{name: "empty url", input: web.FetchInput{}},
+		{name: "missing host", input: web.FetchInput{URL: "https://"}},
+		{name: "ftp scheme", input: web.FetchInput{URL: "ftp://example.com/file"}},
+		{name: "file scheme", input: web.FetchInput{URL: "file:///etc/passwd"}},
+		{name: "no scheme", input: web.FetchInput{URL: "example.com/page"}},
+		{name: "negative timeout", input: web.FetchInput{URL: server.URL, TimeoutSeconds: -1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args, err := json.Marshal(tc.input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fetch.Execute(t.Context(), tool.Call{Arguments: args}); !errors.Is(err, tool.ErrInvalidInput) {
+				t.Fatalf("expected tool.ErrInvalidInput, got %v", err)
+			}
+		})
+	}
+	if requests != 0 {
+		t.Fatalf("invalid input issued %d HTTP requests, want 0", requests)
+	}
+}
+
+func TestWebFetchTool_DefaultHeaderIsCloned(t *testing.T) {
+	var got string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("X-Source")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	headers := map[string]string{"X-Source": "original"}
+	fetch, err := web.NewWebFetchTool(web.FetchConfig{Client: server.Client(), DefaultHeader: headers})
+	if err != nil {
+		t.Fatal(err)
+	}
+	headers["X-Source"] = "mutated"
+	headers["X-Extra"] = "added later"
+
+	args, err := json.Marshal(web.FetchInput{URL: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fetch.Execute(t.Context(), tool.Call{Arguments: args}); err != nil {
+		t.Fatal(err)
+	}
+	if got != "original" {
+		t.Fatalf("X-Source = %q, want the value at construction time", got)
+	}
+}
+
+func TestWebFetchTool_OversizedTimeoutIsCapped(t *testing.T) {
+	var untilDeadline time.Duration
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		deadline, ok := r.Context().Deadline()
+		if !ok {
+			t.Error("expected a context deadline on the request")
+		} else {
+			untilDeadline = time.Until(deadline)
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("ok")),
+			Request:    r,
+		}, nil
+	})
+	fetch, err := web.NewWebFetchTool(web.FetchConfig{Client: &http.Client{Transport: transport}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	args, err := json.Marshal(web.FetchInput{URL: "https://example.com", TimeoutSeconds: 3600})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fetch.Execute(t.Context(), tool.Call{Arguments: args}); err != nil {
+		t.Fatal(err)
+	}
+	if untilDeadline <= 290*time.Second || untilDeadline > 300*time.Second {
+		t.Fatalf("deadline in %v, want the 300s cap", untilDeadline)
 	}
 }
