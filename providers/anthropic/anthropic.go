@@ -161,10 +161,8 @@ func (m *Model) ModelID() string {
 
 // Info reports static model metadata. Limits and pricing are unknown because
 // they vary by model and deployment.
-//
-// StrictJSONSchema is false: the runner uses that bit to gate response-format
-// requests, and Messages has no response format. Strict tool input schemas are
-// still forwarded per definition.
+// StrictJSONSchema enables schema-constrained output via output_config.format.
+// Schemaless JSON mode remains unsupported.
 func (m *Model) Info() llm.Info {
 	return llm.Info{
 		Provider: providerName,
@@ -173,7 +171,7 @@ func (m *Model) Info() llm.Info {
 			Streaming:          true,
 			Tools:              true,
 			ParallelToolCalls:  true,
-			StrictJSONSchema:   false,
+			StrictJSONSchema:   true,
 			ServerState:        false,
 			HostedTools:        false,
 			MCP:                false,

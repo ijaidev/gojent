@@ -212,7 +212,7 @@ Every provider adapter accepts static `Headers` and dynamic `HeaderFunc` on its 
 Capabilities are explicit rather than silently ignored:
 
 - **`llm.Info`:** Inspect `model.Info().Features` to check `Streaming`, `Tools`, `ParallelToolCalls`, `StrictJSONSchema`, `Reasoning`, `Vision`, `AudioIn`, `Video`, `Documents`, `PromptCaching`, `PromptCacheTTL`, and `PromptCacheKey` before sending a request.
-- **`llm.ErrUnsupported`:** When a request asks for something an adapter cannot honor (for example `StrictJSONSchema` on Anthropic, stop sequences on OpenAI Responses, server-state IDs on stateless adapters, or unsupported prompt-cache TTLs/keys), the adapter returns `llm.ErrUnsupported`.
+- **`llm.ErrUnsupported`:** When a request asks for something an adapter cannot honor (for example schemaless `llm.ResponseFormatJSON` on Anthropic, stop sequences on OpenAI Responses, server-state IDs on stateless adapters, or unsupported prompt-cache TTLs/keys), the adapter returns `llm.ErrUnsupported`.
 - **`*llm.Error` and `llm.Kind`:** Provider failures are classified into `KindAuth`, `KindRateLimit`, `KindOverloaded`, `KindInvalid`, `KindContextOverflow`, `KindSafety`, `KindTimeout`, `KindCanceled`, or `KindProvider`. Check `llm.AsError(err)` or `err.Kind` instead of matching vendor error strings; `RetryPolicy` uses `(*llm.Error).Retryable()` automatically.
 
 ## Prompt caching

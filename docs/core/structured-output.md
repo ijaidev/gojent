@@ -101,6 +101,8 @@ func main() {
 
 ## Strict capability enforcement
 
-Because `WithOutputSchema[T]` sets `Strict: true` on `llm.ResponseFormat`, the runner checks `model.Info().Features.StrictJSONSchema` before sending the request. Adapters that do not advertise strict JSON Schema support (such as the current Anthropic Messages adapter) reject the request with `llm.ErrUnsupported` rather than silently dropping the schema.
+Because `WithOutputSchema[T]` sets `Strict: true` on `llm.ResponseFormat`, the runner checks `model.Info().Features.StrictJSONSchema` before sending the request. Adapters that do not advertise strict JSON Schema support reject the request with `llm.ErrUnsupported` rather than silently dropping the schema.
+
+On supported Anthropic models, `GenerateStructured[T]` and `WithOutputSchema[T]` send the schema through the Messages API's `output_config.format`. The adapter returns `llm.ErrUnsupported` for an empty schema or schemaless `llm.ResponseFormatJSON`.
 
 See [pkg.go.dev](https://pkg.go.dev/github.com/ijaidev/gojent/core/agent#GenerateStructured) for `GenerateStructured` and `Response` details.

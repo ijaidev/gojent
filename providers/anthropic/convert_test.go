@@ -198,14 +198,33 @@ func TestRequestStateRequiresReplay(t *testing.T) {
 	}
 }
 
-func TestRequestRejectsResponseFormat(t *testing.T) {
+func TestRequestResponseFormat(t *testing.T) {
 	model := &Model{modelID: "claude-test", maxTokens: DefaultMaxTokens}
-	request := &llm.Request{
-		Messages:       []llm.Message{llm.UserMessage("hi")},
-		ResponseFormat: &llm.ResponseFormat{Type: llm.ResponseFormatJSON},
+	if !model.Info().Features.StrictJSONSchema {
+		t.Error("Info should advertise strict JSON Schema")
 	}
-	if _, err := model.requestParams(request); !errors.Is(err, llm.ErrUnsupported) {
-		t.Fatalf("err = %v, want ErrUnsupported", err)
+	req := &llm.Request{Messages: []llm.Message{llm.UserMessage("hi")}}
+	for _, format := range []*llm.ResponseFormat{nil, {}, {Type: llm.ResponseFormatText}} {
+		req.ResponseFormat = format
+		params, err := model.requestParams(req)
+		if err != nil {
+			t.Errorf("format %+v: %v", format, err)
+			continue
+		}
+		if got, ok := decodeWireRequest(t, params)["output_config"]; ok {
+			t.Errorf("format %+v: unexpected output_config = %v", format, got)
+		}
+	}
+	for _, format := range []*llm.ResponseFormat{
+		{Type: llm.ResponseFormatJSON},
+		{Type: llm.ResponseFormatJSONSchema},
+		{Type: llm.ResponseFormatJSONSchema, Schema: map[string]any{}},
+		{Type: "unknown", Schema: map[string]any{"type": "object"}},
+	} {
+		req.ResponseFormat = format
+		if _, err := model.requestParams(req); !errors.Is(err, llm.ErrUnsupported) {
+			t.Errorf("format %+v: err = %v, want ErrUnsupported", format, err)
+		}
 	}
 }
 

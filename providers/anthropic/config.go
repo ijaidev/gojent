@@ -5,6 +5,7 @@ import (
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/packages/param"
+	"github.com/anthropics/anthropic-sdk-go/shared/constant"
 	"github.com/ijaidev/gojent/core/llm"
 )
 
@@ -70,7 +71,7 @@ func (m *Model) requestParams(req *llm.Request) (anthropic.MessageNewParams, err
 	if err := checkThinkingSampling(req, thinkingEnabled); err != nil {
 		return anthropic.MessageNewParams{}, err
 	}
-	if err := convertResponseFormat(req.ResponseFormat); err != nil {
+	if err := convertResponseFormat(req.ResponseFormat, &params.OutputConfig); err != nil {
 		return anthropic.MessageNewParams{}, err
 	}
 	if err := convertTools(req, &params); err != nil {
@@ -201,13 +202,20 @@ func checkThinkingSampling(req *llm.Request, enabled bool) error {
 	return nil
 }
 
-// convertResponseFormat rejects output formats the Messages API does not
-// support. Plain text is the API default and therefore a no-op.
-func convertResponseFormat(format *llm.ResponseFormat) error {
-	if format == nil || format.Type == llm.ResponseFormatText {
+// convertResponseFormat leaves plain text at the API default. Messages
+// requires a schema for JSON output.
+func convertResponseFormat(format *llm.ResponseFormat, output *anthropic.OutputConfigParam) error {
+	if format == nil || format.Type == "" || format.Type == llm.ResponseFormatText {
 		return nil
 	}
-	return fmt.Errorf("%w: response format %q", llm.ErrUnsupported, format.Type)
+	if format.Type != llm.ResponseFormatJSONSchema || len(format.Schema) == 0 {
+		return fmt.Errorf("%w: response format %q", llm.ErrUnsupported, format.Type)
+	}
+	output.Format = anthropic.JSONOutputFormatParam{
+		Type:   constant.ValueOf[constant.JSONSchema](),
+		Schema: format.Schema,
+	}
+	return nil
 }
 
 func promptCacheControl(cache *llm.PromptCacheConfig) (anthropic.CacheControlEphemeralParam, bool, error) {
