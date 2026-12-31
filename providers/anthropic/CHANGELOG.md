@@ -12,6 +12,13 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 Changes land here until a release. When cutting a version, move the entries
 under a new `## [x.y.z] - YYYY-MM-DD` heading.
 
+### Added
+
+- Support structured output in `Generate` and `Stream` with a non-empty
+  `llm.ResponseFormatJSONSchema` schema. The adapter now advertises
+  `StrictJSONSchema`. Schemaless `llm.ResponseFormatJSON` still returns
+  `llm.ErrUnsupported`.
+
 ## [0.2.1] - 2026-12-31
 
 ### Fixed
