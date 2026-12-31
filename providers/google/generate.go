@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
+	"time"
 
 	"github.com/ijaidev/gojent/core/llm"
 	"google.golang.org/genai"
@@ -742,8 +744,13 @@ func wrapError(err error) error {
 	if err == nil {
 		return nil
 	}
-	if code, ok := apiErrorCode(err); ok {
-		return &llm.Error{Kind: classifyStatus(code), StatusCode: code, Err: err}
+	if apiErr, ok := apiError(err); ok {
+		return &llm.Error{
+			Kind:       classifyAPIError(apiErr),
+			RetryAfter: parseRetryInfo(apiErr.Details),
+			StatusCode: apiErr.Code,
+			Err:        err,
+		}
 	}
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
@@ -754,18 +761,107 @@ func wrapError(err error) error {
 	return err
 }
 
-// apiErrorCode extracts the HTTP status from either form the SDK returns:
-// some paths box genai.APIError by value and others by pointer.
-func apiErrorCode(err error) (int, bool) {
+// apiError extracts genai.APIError from either form the SDK returns: some paths
+// box genai.APIError by value and others by pointer.
+func apiError(err error) (genai.APIError, bool) {
 	var pointer *genai.APIError
 	if errors.As(err, &pointer) && pointer != nil {
-		return pointer.Code, true
+		return *pointer, true
 	}
 	var value genai.APIError
 	if errors.As(err, &value) {
-		return value.Code, true
+		return value, true
 	}
-	return 0, false
+	return genai.APIError{}, false
+}
+
+func classifyAPIError(apiErr genai.APIError) llm.Kind {
+	if (apiErr.Code == http.StatusBadRequest || (apiErr.Code == 0 && strings.EqualFold(apiErr.Status, "INVALID_ARGUMENT"))) &&
+		isContextOverflowMessage(apiErr.Message) {
+		return llm.KindContextOverflow
+	}
+	if kind := classifyStatus(apiErr.Code); kind != llm.KindProvider {
+		return kind
+	}
+	if strings.EqualFold(apiErr.Status, "INVALID_ARGUMENT") {
+		return llm.KindInvalid
+	}
+	return llm.KindProvider
+}
+
+func isContextOverflowMessage(message string) bool {
+	lower := strings.ToLower(message)
+	for _, phrase := range []string{
+		"exceeds the maximum number of tokens",
+		"maximum context length",
+		"context length exceeded",
+		"exceeds the context window",
+		"exceeds context window",
+		"context window exceeded",
+		"too many tokens",
+	} {
+		if strings.Contains(lower, phrase) {
+			return true
+		}
+	}
+	if strings.Contains(lower, "input token count") {
+		for _, signal := range []string{
+			"exceed",
+			"maximum",
+			"too large",
+			"too long",
+			"too many",
+			"over limit",
+			"over the limit",
+			"above the limit",
+		} {
+			if strings.Contains(lower, signal) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isRetryInfoType reports whether typeURL names google.rpc.RetryInfo.
+func isRetryInfoType(typeURL string) bool {
+	return typeURL == "google.rpc.RetryInfo" || strings.HasSuffix(typeURL, "/google.rpc.RetryInfo")
+}
+
+// parseRetryInfo extracts a positive RetryInfo retryDelay from Google RPC
+// error details.
+func parseRetryInfo(details []map[string]any) time.Duration {
+	for _, detail := range details {
+		if detail == nil {
+			continue
+		}
+		typed := false
+		if rawType, exists := detail["@type"]; exists {
+			typeURL, ok := rawType.(string)
+			if !ok {
+				continue
+			}
+			if typeURL != "" {
+				if !isRetryInfoType(typeURL) {
+					continue
+				}
+				typed = true
+			}
+		}
+		raw, ok := detail["retryDelay"].(string)
+		if !ok && typed {
+			raw, ok = detail["retry_delay"].(string)
+		}
+		if !ok {
+			continue
+		}
+		delay, err := time.ParseDuration(strings.TrimSpace(raw))
+		if err != nil || delay <= 0 {
+			continue
+		}
+		return delay
+	}
+	return 0
 }
 
 func classifyStatus(code int) llm.Kind {
@@ -776,6 +872,8 @@ func classifyStatus(code int) llm.Kind {
 		return llm.KindAuth
 	case 408:
 		return llm.KindTimeout
+	case 413:
+		return llm.KindContextOverflow
 	case 429:
 		return llm.KindRateLimit
 	case 500, 502, 503, 504:

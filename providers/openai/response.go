@@ -361,14 +361,18 @@ func responseFailure(response *responses.Response) error {
 	if message == "" {
 		message = "response failed"
 	}
+	kind := classifyCode(code)
+	if kind == llm.KindProvider && isContextOverflowMessage(message) {
+		kind = llm.KindContextOverflow
+	}
 	if code != "" {
 		return &llm.Error{
-			Kind: classifyCode(code),
+			Kind: kind,
 			Err:  fmt.Errorf("openai: response %q failed (%s): %s", response.ID, code, message),
 		}
 	}
 	return &llm.Error{
-		Kind: llm.KindProvider,
+		Kind: kind,
 		Err:  fmt.Errorf("openai: response %q failed: %s", response.ID, message),
 	}
 }

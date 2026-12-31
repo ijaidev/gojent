@@ -9,8 +9,11 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 ## [Unreleased]
 
-Changes land here until a release. When cutting a version, move the entries
-under a new `## [x.y.z] - YYYY-MM-DD` heading.
+### Fixed
+
+- Classify `invalid_request_error` and HTTP 400 context-window overflow
+  messages as `llm.KindContextOverflow`, and populate `llm.Error.RetryAfter`
+  from RFC 9110 `Retry-After` response headers (delta-seconds and HTTP-date).
 
 ## [0.2.0] - 2026-12-08
 

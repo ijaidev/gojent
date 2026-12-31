@@ -11,6 +11,9 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 ### Fixed
 
+- Classify HTTP 413 and HTTP 400 / `INVALID_ARGUMENT` token-limit overflow
+  messages as `llm.KindContextOverflow`, and populate `llm.Error.RetryAfter`
+  from `google.rpc.RetryInfo` `retryDelay` error details.
 - Reject duplicate tool names with `llm.ErrInvalidToolCall`, reject conflicting
   or undeclared named `ToolChoice` configurations with `llm.ErrUnsupported`,
   and reject `ReasoningConfig.BudgetTokens > math.MaxInt32` with
