@@ -10,6 +10,11 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 ## [Unreleased]
 
+Changes land here until a release. When cutting a version, move the entries
+under a new `## [x.y.z] - YYYY-MM-DD` heading.
+
+## [0.8.0] - 2026-12-31
+
 ### Added
 
 - `providers/mockllm`: add `mockllm.Turn`, `mockllm.WithTurns`, and
@@ -32,6 +37,9 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 - `tools/web`, `tools/exec`: set `ReadOnly: true, OpenWorld: true` annotations on
   `web_fetch` and `web_search`, and set `Destructive: true, OpenWorld: true` with
   `tool.ExecutionSequential` on foreground `execute_command`.
+- `providers/mockllm`: attach configured provider metadata only to the first
+  streamed part and return metadata encoding errors from `Stream` consistently
+  with `Generate`.
 
 ## [0.7.0] - 2026-12-12
 
@@ -248,7 +256,8 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
   contracts, typed tools, the session store contract, ready-made tools, and the
   deterministic mock provider.
 
-[Unreleased]: https://github.com/ijaidev/gojent/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/ijaidev/gojent/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/ijaidev/gojent/releases/tag/v0.8.0
 [0.7.0]: https://github.com/ijaidev/gojent/releases/tag/v0.7.0
 [0.6.0]: https://github.com/ijaidev/gojent/releases/tag/v0.6.0
 [0.5.0]: https://github.com/ijaidev/gojent/releases/tag/v0.5.0
