@@ -9,6 +9,11 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 
 ## [Unreleased]
 
+Changes land here until a release. When cutting a version, move the entries
+under a new `## [x.y.z] - YYYY-MM-DD` heading.
+
+## [0.2.1] - 2026-12-31
+
 ### Fixed
 
 - Classify HTTP 413 and HTTP 400 / `INVALID_ARGUMENT` token-limit overflow
@@ -51,7 +56,8 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
   tool calls, thought signature replay, multimodal inputs, structured outputs,
   static and dynamic HTTP headers, and canonical `llm.Error` classification.
 
-[Unreleased]: https://github.com/ijaidev/gojent/compare/providers/google/v0.2.0...HEAD
+[Unreleased]: https://github.com/ijaidev/gojent/compare/providers/google/v0.2.1...HEAD
+[0.2.1]: https://github.com/ijaidev/gojent/releases/tag/providers/google/v0.2.1
 [0.2.0]: https://github.com/ijaidev/gojent/releases/tag/providers/google/v0.2.0
 [0.1.1]: https://github.com/ijaidev/gojent/releases/tag/providers/google/v0.1.1
 [0.1.0]: https://github.com/ijaidev/gojent/releases/tag/providers/google/v0.1.0
