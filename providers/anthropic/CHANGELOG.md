@@ -12,6 +12,12 @@ Until v1, minor releases may include breaking changes; call them out explicitly.
 Changes land here until a release. When cutting a version, move the entries
 under a new `## [x.y.z] - YYYY-MM-DD` heading.
 
+### Fixed
+
+- Fail closed with `llm.ErrUnsupported` when a forced `ToolChoice.Name` does not
+  match a declared tool, and when `ToolChoice.Mode` is unrecognized while
+  `req.Tools` is empty, instead of forwarding the invalid choice to the API.
+
 ## [0.2.1] - 2026-12-31
 
 ### Fixed

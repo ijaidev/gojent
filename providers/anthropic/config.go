@@ -288,7 +288,12 @@ func attachBlockCacheControl(block *anthropic.ContentBlockParamUnion, cc anthrop
 // adapter never asks the API to run one.
 func convertTools(req *llm.Request, params *anthropic.MessageNewParams) error {
 	if len(req.Tools) == 0 {
-		if req.ToolChoice.Mode == llm.ToolChoiceRequired || req.ToolChoice.Name != "" {
+		switch req.ToolChoice.Mode {
+		case "", llm.ToolChoiceAuto, llm.ToolChoiceNone:
+		default:
+			return fmt.Errorf("%w: tool choice %q without tools", llm.ErrUnsupported, req.ToolChoice.Mode)
+		}
+		if req.ToolChoice.Name != "" {
 			return fmt.Errorf("%w: tool choice without tools", llm.ErrUnsupported)
 		}
 		return nil
@@ -329,7 +334,7 @@ func convertTools(req *llm.Request, params *anthropic.MessageNewParams) error {
 	if req.ToolChoice.Mode == "" && req.ToolChoice.Name == "" {
 		return nil
 	}
-	choice, err := convertToolChoice(req.ToolChoice)
+	choice, err := convertToolChoice(req.ToolChoice, names)
 	if err != nil {
 		return err
 	}
@@ -396,13 +401,18 @@ func schemaStrings(value any) ([]string, error) {
 }
 
 // convertToolChoice maps canonical tool choice onto the Messages API unions.
-func convertToolChoice(choice llm.ToolChoice) (anthropic.ToolChoiceUnionParam, error) {
+// A forced choice must name one of the declared tools.
+func convertToolChoice(choice llm.ToolChoice, names map[string]struct{}) (anthropic.ToolChoiceUnionParam, error) {
 	if choice.Name != "" {
 		switch choice.Mode {
 		case "", llm.ToolChoiceAuto, llm.ToolChoiceRequired:
 		default:
 			return anthropic.ToolChoiceUnionParam{}, fmt.Errorf(
 				"%w: tool choice mode %q with a forced tool", llm.ErrUnsupported, choice.Mode)
+		}
+		if _, declared := names[choice.Name]; !declared {
+			return anthropic.ToolChoiceUnionParam{}, fmt.Errorf(
+				"%w: tool choice %q is not a declared tool", llm.ErrUnsupported, choice.Name)
 		}
 		return anthropic.ToolChoiceUnionParam{
 			OfTool: &anthropic.ToolChoiceToolParam{Name: choice.Name},
