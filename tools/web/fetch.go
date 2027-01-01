@@ -97,7 +97,7 @@ func NewWebFetchTool(cfg ...FetchConfig) (tool.Tool, error) {
 				return FetchOutput{}, fmt.Errorf("web_fetch: url cannot be empty: %w", tool.ErrInvalidInput)
 			}
 			parsed, err := url.Parse(in.URL)
-			if err != nil || parsed.Host == "" ||
+			if err != nil || parsed.Hostname() == "" ||
 				(!strings.EqualFold(parsed.Scheme, "http") && !strings.EqualFold(parsed.Scheme, "https")) {
 				return FetchOutput{}, fmt.Errorf("web_fetch: url must be an http or https URL with a host: %w", tool.ErrInvalidInput)
 			}

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -208,9 +209,9 @@ func TestWebTools_Annotations(t *testing.T) {
 }
 
 func TestWebFetchTool_RejectsInvalidInput(t *testing.T) {
-	requests := 0
+	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		requests++
+		requests.Add(1)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer server.Close()
@@ -225,6 +226,7 @@ func TestWebFetchTool_RejectsInvalidInput(t *testing.T) {
 	}{
 		{name: "empty url", input: web.FetchInput{}},
 		{name: "missing host", input: web.FetchInput{URL: "https://"}},
+		{name: "port only host", input: web.FetchInput{URL: "http://:8080/"}},
 		{name: "ftp scheme", input: web.FetchInput{URL: "ftp://example.com/file"}},
 		{name: "file scheme", input: web.FetchInput{URL: "file:///etc/passwd"}},
 		{name: "no scheme", input: web.FetchInput{URL: "example.com/page"}},
@@ -240,15 +242,15 @@ func TestWebFetchTool_RejectsInvalidInput(t *testing.T) {
 			}
 		})
 	}
-	if requests != 0 {
-		t.Fatalf("invalid input issued %d HTTP requests, want 0", requests)
+	if got := requests.Load(); got != 0 {
+		t.Fatalf("invalid input issued %d HTTP requests, want 0", got)
 	}
 }
 
 func TestWebFetchTool_DefaultHeaderIsCloned(t *testing.T) {
-	var got string
+	got := make(chan http.Header, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got = r.Header.Get("X-Source")
+		got <- r.Header.Clone()
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer server.Close()
@@ -268,19 +270,22 @@ func TestWebFetchTool_DefaultHeaderIsCloned(t *testing.T) {
 	if _, err := fetch.Execute(t.Context(), tool.Call{Arguments: args}); err != nil {
 		t.Fatal(err)
 	}
-	if got != "original" {
-		t.Fatalf("X-Source = %q, want the value at construction time", got)
+	header := <-got
+	if header.Get("X-Source") != "original" {
+		t.Fatalf("X-Source = %q, want the value at construction time", header.Get("X-Source"))
+	}
+	if header.Get("X-Extra") != "" {
+		t.Fatalf("X-Extra = %q, want it absent (added after construction)", header.Get("X-Extra"))
 	}
 }
 
 func TestWebFetchTool_OversizedTimeoutIsCapped(t *testing.T) {
-	var untilDeadline time.Duration
+	var deadline time.Time
 	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		deadline, ok := r.Context().Deadline()
+		var ok bool
+		deadline, ok = r.Context().Deadline()
 		if !ok {
 			t.Error("expected a context deadline on the request")
-		} else {
-			untilDeadline = time.Until(deadline)
 		}
 		return &http.Response{
 			StatusCode: http.StatusOK,
@@ -297,10 +302,11 @@ func TestWebFetchTool_OversizedTimeoutIsCapped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	before := time.Now()
 	if _, err := fetch.Execute(t.Context(), tool.Call{Arguments: args}); err != nil {
 		t.Fatal(err)
 	}
-	if untilDeadline <= 290*time.Second || untilDeadline > 300*time.Second {
-		t.Fatalf("deadline in %v, want the 300s cap", untilDeadline)
+	if deadline.Before(before.Add(300*time.Second)) || deadline.After(time.Now().Add(300*time.Second)) {
+		t.Fatalf("deadline %v, want the 300s cap from %v", deadline, before)
 	}
 }
