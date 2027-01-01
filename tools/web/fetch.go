@@ -5,7 +5,9 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -15,6 +17,7 @@ import (
 
 const (
 	defaultFetchTimeout  = 15 * time.Second
+	maxFetchTimeout      = 300 * time.Second
 	defaultMaxFetchBytes = 2 * 1024 * 1024 // 2MB
 )
 
@@ -29,7 +32,7 @@ type FetchConfig struct {
 type FetchInput struct {
 	URL            string            `json:"url" description:"The HTTP or HTTPS URL to fetch"`
 	Headers        map[string]string `json:"headers,omitempty" description:"Optional HTTP headers to send with the request"`
-	TimeoutSeconds int               `json:"timeout_seconds,omitempty" description:"Optional timeout in seconds (default 15)"`
+	TimeoutSeconds int               `json:"timeout_seconds,omitempty" description:"Optional timeout in seconds (default 15, max 300)"`
 	ExtractText    bool              `json:"extract_text,omitempty" description:"If true, strips HTML tags to return clean readable text"`
 }
 
@@ -78,6 +81,9 @@ func NewWebFetchTool(cfg ...FetchConfig) (tool.Tool, error) {
 	if maxBytes <= 0 {
 		maxBytes = defaultMaxFetchBytes
 	}
+	// Clone the caller's map so later mutations cannot affect or race with
+	// Execute, which reads it on every fetch.
+	defaultHeader := maps.Clone(c.DefaultHeader)
 
 	return tool.New(tool.Config[FetchInput, FetchOutput]{
 		ID:          "web_fetch",
@@ -88,12 +94,20 @@ func NewWebFetchTool(cfg ...FetchConfig) (tool.Tool, error) {
 		},
 		Execute: func(ctx context.Context, in FetchInput) (FetchOutput, error) {
 			if in.URL == "" {
-				return FetchOutput{}, fmt.Errorf("web_fetch: url cannot be empty")
+				return FetchOutput{}, fmt.Errorf("web_fetch: url cannot be empty: %w", tool.ErrInvalidInput)
+			}
+			parsed, err := url.Parse(in.URL)
+			if err != nil || parsed.Hostname() == "" ||
+				(!strings.EqualFold(parsed.Scheme, "http") && !strings.EqualFold(parsed.Scheme, "https")) {
+				return FetchOutput{}, fmt.Errorf("web_fetch: url must be an http or https URL with a host: %w", tool.ErrInvalidInput)
+			}
+			if in.TimeoutSeconds < 0 {
+				return FetchOutput{}, fmt.Errorf("web_fetch: timeout_seconds cannot be negative: %w", tool.ErrInvalidInput)
 			}
 
 			timeout := defaultFetchTimeout
 			if in.TimeoutSeconds > 0 {
-				timeout = time.Duration(in.TimeoutSeconds) * time.Second
+				timeout = time.Duration(min(in.TimeoutSeconds, int(maxFetchTimeout/time.Second))) * time.Second
 			}
 
 			reqCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -105,7 +119,7 @@ func NewWebFetchTool(cfg ...FetchConfig) (tool.Tool, error) {
 			}
 
 			req.Header.Set("User-Agent", "Gojent-Bot/1.0 (+https://github.com/ijaidev/gojent)")
-			for k, v := range c.DefaultHeader {
+			for k, v := range defaultHeader {
 				req.Header.Set(k, v)
 			}
 			for k, v := range in.Headers {
